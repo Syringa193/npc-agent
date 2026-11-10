@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 虚拟环境
+.venv/
+venv/
+
+# demo 运行时产生的存档（历史归游戏存档侧，不进版本库）
+saves/
+
+# IDE
+.idea/
+.vscode/

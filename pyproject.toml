@@ -1,0 +1,16 @@
+[project]
+name = "npc-agent"
+version = "0.1.0"
+description = "可扩展的游戏 NPC 对话 agent 骨架（管线为骨、单步循环为核）"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+llm = ["openai>=1.0"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["npc_agent*"]
