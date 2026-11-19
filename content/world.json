@@ -1,15 +1,21 @@
 {
   "lore": "石炉村是大陆边缘山脚下的小村庄，以锻造业闻名，村中央广场终年回荡着打铁声。最近铁匠的学徒汤姆失踪了，村民们人心惶惶。村长橡叔是位睿智的老人，知道村庄的历史与禁忌森林的传说。村北的禁忌森林禁止村民进入，据说那里曾有古代遗迹。",
   "initial_state": {
+    "day": 1,
     "time_of_day": "day",
     "player_location": "village_square",
-    "locations": ["village_square", "forge", "elder_house", "village_gate"],
-    "npc_locations": {
-      "blacksmith": "forge",
-      "elder": "elder_house"
-    },
+    "locations": [
+      "village_square",
+      "forge",
+      "elder_house",
+      "village_gate"
+    ],
     "quest_flags": {
       "apprentice_missing": true
+    },
+    "role_locations": {
+      "blacksmith": "forge",
+      "elder": "elder_house"
     }
   }
 }

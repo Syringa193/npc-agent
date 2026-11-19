@@ -1,7 +1,7 @@
 [project]
 name = "npc-agent"
-version = "0.1.0"
-description = "可扩展的游戏 NPC 对话 agent 骨架（管线为骨、单步循环为核）"
+version = "0.32.0"
+description = "可扩展的游戏角色对话 agent 骨架（类型化消息 + 图调度 + 三层插件/钩子）"
 requires-python = ">=3.10"
 dependencies = []
 

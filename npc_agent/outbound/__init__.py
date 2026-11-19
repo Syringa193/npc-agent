@@ -6,6 +6,6 @@
 """
 
 from .dispatcher import ActionDispatcher
-from .port import GameOutputPort
+from .ports import GameOutputPort
 
 __all__ = ["ActionDispatcher", "GameOutputPort"]

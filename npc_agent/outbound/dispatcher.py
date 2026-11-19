@@ -7,20 +7,30 @@ LLM 输出是不可信输入，永远不能绕过这两道检查直接驱动游�
 
 import logging
 
-from npc_agent.outbound.port import GameOutputPort
-from npc_agent.shared.actions import Action, NpcResponse, Say
-from npc_agent.shared.hooks import HookBus
+from npc_agent.interfaces import ActionContext, BoundaryHooks
+from npc_agent.outbound.ports import GameOutputPort
+from npc_agent.shared.actions import Action, Say
+from npc_agent.shared.events import EventStream
+from npc_agent.shared.response import RoleResponse
 from npc_agent.shared.turn import ActionExecuted, ActionRejected
 
 log = logging.getLogger(__name__)
 
 
 class ActionDispatcher:
-    def __init__(self, game: GameOutputPort, hooks: HookBus) -> None:
-        self._game = game
-        self._hooks = hooks
+    def __init__(
+        self,
+        game_output: GameOutputPort,
+        boundary: BoundaryHooks,
+        events: EventStream,
+    ) -> None:
+        self._game_output = game_output
+        self._boundary = boundary
+        self._events = events
 
-    async def dispatch(self, npc_id: str, response: NpcResponse) -> list[Action]:
+    async def dispatch(
+        self, role_id: str, response: RoleResponse, turn_id: str = ""
+    ) -> list[Action]:
         planned: list[Action] = []
         if response.say:
             planned.append(Say(response.say))
@@ -28,13 +38,21 @@ class ActionDispatcher:
 
         executed: list[Action] = []
         for action in planned:
-            if not await self._hooks.gate("before_action_dispatch", (npc_id, action)):
-                await self._hooks.emit(ActionRejected(npc_id, action, by="gate"))
+            if not await self._boundary.before_action_dispatch(
+                ActionContext(role_id, action)
+            ):
+                await self._events.emit(
+                    ActionRejected(role_id, action, by="gate", turn_id=turn_id)
+                )
                 continue  # 被闸门否决
-            if await self._game.execute(npc_id, action):
+            if await self._game_output.execute(role_id, action):
                 executed.append(action)
-                await self._hooks.emit(ActionExecuted(npc_id, action))
+                await self._events.emit(
+                    ActionExecuted(role_id, action, turn_id=turn_id)
+                )
             else:
-                log.warning("[%s] 游戏侧拒绝动作: %r", npc_id, action)
-                await self._hooks.emit(ActionRejected(npc_id, action, by="game"))
+                log.warning("[%s] 游戏侧拒绝动作: %r", role_id, action)
+                await self._events.emit(
+                    ActionRejected(role_id, action, by="game", turn_id=turn_id)
+                )
         return executed
