@@ -1,0 +1,79 @@
+"""调度规则：ORDER（队列顺序）+ READY（是否可派发）。
+
+排序与就绪是两项独立策略：多个 ORDER 按注册顺序依次稳定排序，多个 READY
+必须全部通过。核心默认规则是纯 FIFO + 全部就绪，extension 仍可直接替换
+整条 SchedulerRule。
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from conversation.types import TurnRequest
+
+log = logging.getLogger(__name__)
+
+SchedulerOrder = Callable[[list["TurnRequest"]], list["TurnRequest"]]
+SchedulerReadiness = Callable[["TurnRequest"], bool]
+
+
+@runtime_checkable
+class SchedulerRule(Protocol):
+    """调度规则协议：排序 + 就绪判定。"""
+
+    def order(self, requests: list["TurnRequest"]) -> list["TurnRequest"]:
+        """返回排队请求的派发候选顺序。"""
+        ...
+
+    def is_ready(self, request: "TurnRequest") -> bool:
+        """判断一个请求此刻是否就绪（可否派发）。"""
+        ...
+
+
+class FifoRule:
+    """默认规则：按全局回合序号 FIFO，全部就绪。"""
+
+    def order(self, requests: list["TurnRequest"]) -> list["TurnRequest"]:
+        """按 turn_seq 排序。"""
+        return sorted(requests, key=lambda r: r.token.turn_seq)
+
+    def is_ready(self, request: "TurnRequest") -> bool:
+        """默认全部就绪。"""
+        return True
+
+
+class CompositeRule:
+    """把多个排序与就绪策略组合成一条调度规则。"""
+
+    def __init__(
+        self,
+        orders: Iterable[SchedulerOrder] = (),
+        readiness: Iterable[SchedulerReadiness] = (),
+    ) -> None:
+        """保存独立策略链。"""
+        self._orders = list(orders)
+        self._readiness = list(readiness)
+
+    def order(self, requests: list["TurnRequest"]) -> list["TurnRequest"]:
+        """先 FIFO，再按注册顺序应用各个稳定排序策略。"""
+        ordered = sorted(requests, key=lambda request: request.token.turn_seq)
+        for order in self._orders:
+            try:
+                ordered = order(ordered)
+            except Exception:
+                log.exception("调度排序策略失败（保留当前顺序）")
+        return ordered
+
+    def is_ready(self, request: "TurnRequest") -> bool:
+        """全部就绪策略通过才允许派发；异常按未就绪处理。"""
+        for readiness in self._readiness:
+            try:
+                if not readiness(request):
+                    return False
+            except Exception:
+                log.exception("调度就绪策略失败（请求保持持留）")
+                return False
+        return True

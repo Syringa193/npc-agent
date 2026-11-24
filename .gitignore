@@ -9,7 +9,7 @@ __pycache__/
 venv/
 
 # demo 运行时产生的存档（历史归游戏存档侧，不进版本库）
-saves/
+tests/examples/saves/
 
 # IDE
 .idea/

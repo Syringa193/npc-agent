@@ -1,0 +1,30 @@
+{
+  "lore": "灰港镇靠守夜灯和晨星火种抵挡雾潮。长夜祭当夜，守夜灯熄灭，老祭司死在塔里，火种失窃，雾潮围城。镇长、铁匠、守门人、酒馆老板和守灯学徒都只知道真相的一部分。",
+  "initial_state": {
+    "locations": [
+      "gate",
+      "square",
+      "chapel",
+      "smithy",
+      "tavern",
+      "mill",
+      "tower",
+      "townhall",
+      "barracks",
+      "inn",
+      "tunnel"
+    ],
+    "role_locations": {
+      "eileen": "chapel",
+      "garen": "smithy",
+      "thomas": "gate",
+      "vera": "tavern",
+      "aldric": "townhall",
+      "mara": "gate",
+      "silas": "inn",
+      "roy": "gate",
+      "lea": "mill"
+    },
+    "time_of_day": "长夜祭"
+  }
+}
