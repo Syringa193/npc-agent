@@ -1,0 +1,512 @@
+"""Studio 的声明式项目合同：角色、通道、事实、场景与回放脚本。"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from conversation.role.types import RoleCard
+from conversation.types import Activation
+
+PROJECT_VERSION = 2
+PROFILE_NAMES = ("speech", "reactive", "causal", "full")
+PROJECT_MODES = ("game", "narrative")
+
+
+def parse_activation(value: Any, label: str = "activation") -> Activation:
+    """把 Studio 配置或 HTTP 输入解析为激活三态。"""
+    if isinstance(value, Activation):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"{label} 必须是 never/auto/force")
+    try:
+        return Activation(value.lower())
+    except ValueError as exc:
+        raise ValueError(f"{label} 必须是 never/auto/force") from exc
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    """模型或脚本 provider 的项目配置。"""
+
+    kind: str = "mock"
+    model: str = "mock"
+    responses: tuple[str, ...] = ()
+    temperature: float = 0.7
+
+
+@dataclass(frozen=True)
+class RoleSpec:
+    """Studio 中可编辑的角色定义。"""
+
+    id: str
+    name: str = ""
+    persona: str = ""
+    goals: tuple[str, ...] = ()
+    data: dict[str, Any] = field(default_factory=dict)
+    context: dict[str, Any] = field(default_factory=dict)
+    tools: dict[str, Any] = field(default_factory=dict)
+    plugin_config: dict[str, Any] = field(default_factory=dict)
+
+    def to_card(self) -> RoleCard:
+        """转换为框架角色卡；剧情秘密统一由事实台账管理。"""
+        return RoleCard(
+            id=self.id,
+            name=self.name or self.id,
+            persona=self.persona,
+            data=copy.deepcopy(self.data),
+            goals=self.goals,
+            context_config=copy.deepcopy(self.context),
+            tool_config=copy.deepcopy(self.tools),
+            plugin_config=copy.deepcopy(self.plugin_config),
+        )
+
+
+@dataclass(frozen=True)
+class ChannelSpec:
+    """一条显式的角色通道及权限配置。"""
+
+    source: str
+    target: str
+    config: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class FactSpec:
+    """一条可逐步揭示的中性事实。"""
+
+    id: str
+    text: str
+    public_version: str = ""
+    known_by: tuple[str, ...] = ()
+    reveal_to: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出事实定义。"""
+        return {
+            "id": self.id,
+            "text": self.text,
+            "public_version": self.public_version,
+            "known_by": list(self.known_by),
+            "reveal_to": list(self.reveal_to),
+            "tags": list(self.tags),
+        }
+
+
+@dataclass(frozen=True)
+class SceneSpec:
+    """一个可手动触发的场景或叙事节拍。"""
+
+    id: str
+    name: str
+    description: str = ""
+    participants: tuple[str, ...] = ()
+    event: dict[str, Any] = field(default_factory=dict)
+    reveals: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ScriptStep:
+    """自动回放中的一条玩家或世界输入。"""
+
+    audience: str
+    text: str
+    intent: str = "reply"
+    source_id: str = "player"
+    activation: Activation = Activation.AUTO
+    reveals: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class StudioProject:
+    """一个可独立运行、编辑和回放的 Studio 项目。"""
+
+    name: str
+    mode: str = "game"
+    profile: str = "reactive"
+    description: str = ""
+    provider: ProviderSpec = field(default_factory=ProviderSpec)
+    lore: str = ""
+    state: dict[str, Any] = field(default_factory=dict)
+    role_views: dict[str, dict[str, Any]] = field(default_factory=dict)
+    roles: tuple[RoleSpec, ...] = ()
+    channels: tuple[ChannelSpec, ...] = ()
+    facts: tuple[FactSpec, ...] = ()
+    scenes: tuple[SceneSpec, ...] = ()
+    script: tuple[ScriptStep, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "StudioProject":
+        """校验并构造项目；错误信息面向配置文件使用者。"""
+        root = _dict(data, "project")
+        version = int(root.get("version", PROJECT_VERSION))
+        if version != PROJECT_VERSION:
+            raise ValueError(f"不支持的项目版本: {version}")
+        name = _text(root.get("name"), "project.name")
+        if not name:
+            raise ValueError("project.name 不能为空")
+        mode = _text(root.get("mode", "game"), "project.mode")
+        if mode not in PROJECT_MODES:
+            raise ValueError(f"未知项目模式: {mode}")
+        profile = _text(root.get("profile", "reactive"), "project.profile")
+        if profile not in PROFILE_NAMES:
+            raise ValueError(f"未知策略模板: {profile}")
+        roles = tuple(_role(item) for item in _list(root.get("roles", []), "roles"))
+        _unique_ids(roles, "role")
+        role_ids = {role.id for role in roles}
+        if not role_ids:
+            raise ValueError("项目至少需要一个角色")
+        channels = tuple(
+            _channel(item) for item in _list(root.get("channels", []), "channels")
+        )
+        for channel in channels:
+            if channel.source not in role_ids or channel.target not in role_ids:
+                raise ValueError(
+                    f"通道 {channel.source} -> {channel.target} 引用了未知角色"
+                )
+        facts = tuple(_fact(item) for item in _list(root.get("facts", []), "facts"))
+        _unique_ids(facts, "fact")
+        fact_ids = {fact.id for fact in facts}
+        for fact in facts:
+            _known_roles(fact.known_by, role_ids, f"fact {fact.id}.known_by")
+            _known_roles(fact.reveal_to, role_ids, f"fact {fact.id}.reveal_to")
+        scenes = tuple(
+            _scene(item) for item in _list(root.get("scenes", []), "scenes")
+        )
+        _unique_ids(scenes, "scene")
+        for scene in scenes:
+            _known_roles(scene.participants, role_ids, f"scene {scene.id}.participants")
+            _known_ids(scene.reveals, fact_ids, f"scene {scene.id}.reveals")
+        script = tuple(
+            _script_step(item)
+            for item in _list(root.get("script", []), "script")
+        )
+        for step in script:
+            if step.audience not in {"all", *role_ids}:
+                raise ValueError(f"脚本受众 {step.audience!r} 不存在")
+            _known_ids(step.reveals, fact_ids, "script.reveals")
+        provider = _provider(root.get("provider", {}))
+        role_views = _dict(root.get("role_views", {}), "role_views")
+        for role_id, view in role_views.items():
+            if role_id not in role_ids:
+                raise ValueError(f"role_views 包含未知角色: {role_id}")
+            if not isinstance(view, dict):
+                raise ValueError(f"role_views.{role_id} 必须是对象")
+        return cls(
+            name=name,
+            mode=mode,
+            profile=profile,
+            description=_text(root.get("description", ""), "project.description"),
+            provider=provider,
+            lore=_text(root.get("lore", ""), "project.lore"),
+            state=_dict(root.get("state", {}), "project.state"),
+            role_views=copy.deepcopy(role_views),
+            roles=roles,
+            channels=channels,
+            facts=facts,
+            scenes=scenes,
+            script=script,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出为可编辑的 JSON 兼容字典。"""
+        return {
+            "version": PROJECT_VERSION,
+            "name": self.name,
+            "mode": self.mode,
+            "profile": self.profile,
+            "description": self.description,
+            "provider": {
+                "kind": self.provider.kind,
+                "model": self.provider.model,
+                "responses": list(self.provider.responses),
+                "temperature": self.provider.temperature,
+            },
+            "lore": self.lore,
+            "state": copy.deepcopy(self.state),
+            "role_views": copy.deepcopy(self.role_views),
+            "roles": [
+                {
+                    "id": role.id,
+                    "name": role.name,
+                    "persona": role.persona,
+                    "goals": list(role.goals),
+                    "data": copy.deepcopy(role.data),
+                    "context": copy.deepcopy(role.context),
+                    "tools": copy.deepcopy(role.tools),
+                    "plugin_config": copy.deepcopy(role.plugin_config),
+                }
+                for role in self.roles
+            ],
+            "channels": [
+                {
+                    "source": channel.source,
+                    "target": channel.target,
+                    **copy.deepcopy(channel.config),
+                }
+                for channel in self.channels
+            ],
+            "facts": [
+                {
+                    "id": fact.id,
+                    "text": fact.text,
+                    "public_version": fact.public_version,
+                    "known_by": list(fact.known_by),
+                    "reveal_to": list(fact.reveal_to),
+                    "tags": list(fact.tags),
+                }
+                for fact in self.facts
+            ],
+            "scenes": [
+                {
+                    "id": scene.id,
+                    "name": scene.name,
+                    "description": scene.description,
+                    "participants": list(scene.participants),
+                    "event": copy.deepcopy(scene.event),
+                    "reveals": list(scene.reveals),
+                }
+                for scene in self.scenes
+            ],
+            "script": [
+                {
+                    "audience": step.audience,
+                    "text": step.text,
+                    "intent": step.intent,
+                    "source_id": step.source_id,
+                    "activation": step.activation.value,
+                    "reveals": list(step.reveals),
+                }
+                for step in self.script
+            ],
+        }
+
+    def role_map(self) -> dict[str, RoleSpec]:
+        """返回角色 id 到定义的索引。"""
+        return {role.id: role for role in self.roles}
+
+    def scene_map(self) -> dict[str, SceneSpec]:
+        """返回场景 id 到定义的索引。"""
+        return {scene.id: scene for scene in self.scenes}
+
+    def fact_map(self) -> dict[str, FactSpec]:
+        """返回事实 id 到定义的索引。"""
+        return {fact.id: fact for fact in self.facts}
+
+
+def load_project(path: str | Path) -> StudioProject:
+    """从项目文件或包含 project.json 的目录加载项目。"""
+    import json
+    from pathlib import Path
+
+    source = Path(path)
+    if source.is_dir():
+        source = source / "project.json"
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ValueError(f"项目文件不存在: {source}") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"项目 JSON 解析失败: {source}:{exc.lineno}:{exc.msg}"
+        ) from exc
+    return StudioProject.from_dict(data)
+
+
+def save_project(project: StudioProject, path: str | Path) -> None:
+    """把项目原子写入目标文件所在的目录。"""
+    import json
+    import os
+    import tempfile
+    from pathlib import Path
+
+    target = Path(path)
+    if target.is_dir():
+        target = target / "project.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(project.to_dict(), ensure_ascii=False, indent=2) + "\n"
+    handle, temporary = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _dict(value: Any, label: str) -> dict[str, Any]:
+    """要求值是字典并返回独立副本。"""
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} 必须是对象")
+    return copy.deepcopy(value)
+
+
+def _list(value: Any, label: str) -> list[Any]:
+    """要求值是列表。"""
+    if not isinstance(value, list):
+        raise ValueError(f"{label} 必须是数组")
+    return value
+
+
+def _text(value: Any, label: str) -> str:
+    """要求值是字符串。"""
+    if not isinstance(value, str):
+        raise ValueError(f"{label} 必须是字符串")
+    return value
+
+
+def _text_tuple(value: Any, label: str) -> tuple[str, ...]:
+    """把字符串或字符串数组收敛为元组。"""
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return (value,)
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"{label} 必须是字符串或字符串数组")
+    return tuple(value)
+
+
+def _provider(value: Any) -> ProviderSpec:
+    """解析 provider 配置。"""
+    data = _dict(value, "provider")
+    kind = _text(data.get("kind", "mock"), "provider.kind")
+    if kind not in {"mock", "scripted", "openai"}:
+        raise ValueError(f"未知 provider: {kind}")
+    responses = _text_tuple(data.get("responses", []), "provider.responses")
+    if kind == "scripted" and not responses:
+        raise ValueError("scripted provider 至少需要一条 responses")
+    temperature = float(data.get("temperature", 0.7))
+    if not 0.0 <= temperature <= 2.0:
+        raise ValueError("provider.temperature 必须在 0 到 2 之间")
+    return ProviderSpec(
+        kind=kind,
+        model=_text(data.get("model", kind), "provider.model"),
+        responses=responses,
+        temperature=temperature,
+    )
+
+
+def _role(value: Any) -> RoleSpec:
+    """解析单个角色。"""
+    data = _dict(value, "role")
+    role_id = _text(data.get("id"), "role.id")
+    _safe_id(role_id, "role.id")
+    return RoleSpec(
+        id=role_id,
+        name=_text(data.get("name", role_id), f"role {role_id}.name"),
+        persona=_text(data.get("persona", ""), f"role {role_id}.persona"),
+        goals=_text_tuple(data.get("goals", []), f"role {role_id}.goals"),
+        data=_dict(data.get("data", {}), f"role {role_id}.data"),
+        context=_dict(data.get("context", {}), f"role {role_id}.context"),
+        tools=_dict(data.get("tools", {}), f"role {role_id}.tools"),
+        plugin_config=_dict(
+            data.get("plugin_config", {}), f"role {role_id}.plugin_config"
+        ),
+    )
+
+
+def _channel(value: Any) -> ChannelSpec:
+    """解析单条通道。"""
+    data = _dict(value, "channel")
+    source = _text(data.get("source"), "channel.source")
+    target = _text(data.get("target"), "channel.target")
+    config = {
+        key: copy.deepcopy(item)
+        for key, item in data.items()
+        if key not in {"source", "target"}
+    }
+    return ChannelSpec(source=source, target=target, config=config)
+
+
+def _fact(value: Any) -> FactSpec:
+    """解析单条事实。"""
+    data = _dict(value, "fact")
+    fact_id = _text(data.get("id"), "fact.id")
+    _safe_id(fact_id, "fact.id")
+    text = _text(data.get("text"), f"fact {fact_id}.text")
+    if not text:
+        raise ValueError(f"fact {fact_id}.text 不能为空")
+    return FactSpec(
+        id=fact_id,
+        text=text,
+        public_version=_text(
+            data.get("public_version", ""), f"fact {fact_id}.public_version"
+        ),
+        known_by=_text_tuple(data.get("known_by", []), f"fact {fact_id}.known_by"),
+        reveal_to=_text_tuple(data.get("reveal_to", []), f"fact {fact_id}.reveal_to"),
+        tags=_text_tuple(data.get("tags", []), f"fact {fact_id}.tags"),
+    )
+
+
+def _scene(value: Any) -> SceneSpec:
+    """解析单个场景。"""
+    data = _dict(value, "scene")
+    scene_id = _text(data.get("id"), "scene.id")
+    _safe_id(scene_id, "scene.id")
+    name = _text(data.get("name", scene_id), f"scene {scene_id}.name")
+    return SceneSpec(
+        id=scene_id,
+        name=name,
+        description=_text(
+            data.get("description", ""), f"scene {scene_id}.description"
+        ),
+        participants=_text_tuple(
+            data.get("participants", []), f"scene {scene_id}.participants"
+        ),
+        event=_dict(data.get("event", {}), f"scene {scene_id}.event"),
+        reveals=_text_tuple(data.get("reveals", []), f"scene {scene_id}.reveals"),
+    )
+
+
+def _script_step(value: Any) -> ScriptStep:
+    """解析单条回放输入。"""
+    data = _dict(value, "script step")
+    audience = _text(data.get("audience", "all"), "script.audience")
+    text = _text(data.get("text"), "script.text")
+    if not text:
+        raise ValueError("script.text 不能为空")
+    return ScriptStep(
+        audience=audience,
+        text=text,
+        intent=_text(data.get("intent", "reply"), "script.intent"),
+        source_id=_text(data.get("source_id", "player"), "script.source_id"),
+        activation=parse_activation(
+            data.get("activation", "auto"), "script.activation"
+        ),
+        reveals=_text_tuple(data.get("reveals", []), "script.reveals"),
+    )
+
+
+def _safe_id(value: str, label: str) -> None:
+    """拒绝会破坏文件映射或界面选择的值。"""
+    if not value or any(char in value for char in "/\\"):
+        raise ValueError(f"{label} 必须是非空且不含路径分隔符的字符串")
+
+
+def _unique_ids(items: tuple[Any, ...], label: str) -> None:
+    """检查同一集合内 id 唯一。"""
+    seen: set[str] = set()
+    for item in items:
+        if item.id in seen:
+            raise ValueError(f"重复的 {label} id: {item.id}")
+        seen.add(item.id)
+
+
+def _known_roles(values: tuple[str, ...], role_ids: set[str], label: str) -> None:
+    """检查角色引用存在。"""
+    for value in values:
+        if value not in role_ids:
+            raise ValueError(f"{label} 引用了未知角色: {value}")
+
+
+def _known_ids(values: tuple[str, ...], known: set[str], label: str) -> None:
+    """检查事实引用存在。"""
+    for value in values:
+        if value not in known:
+            raise ValueError(f"{label} 引用了未知事实: {value}")

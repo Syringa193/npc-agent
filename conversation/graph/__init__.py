@@ -1,17 +1,21 @@
-"""graph：静态关系图。
+"""graph：静态拓扑、边信息修改、speech 传播与会话私有子图。
 
-- topology：角色成员、边、邻接查询（无时间/状态/插件）；
-- edges：Edge / EdgeSet。
-
-核心没有图消息层：节点间交流是插件（propagation）经 effect 投递实现的。
-角色运行时的动态状态在 conversation/runtime/role_runtime.py；投递、插件、传播都在 conversation 层。
+边增删只归 edges，权限/可见性/受众修改只归 routing，提交后传递只归 propagation；
+单角色默认不启用路由与传播，节点不持有拓扑或调度状态。
 """
 
 from .edges import Edge, EdgeSet
+from .propagation import SpeechPropagation
+from .routing import ChannelRouting, parse_permission
+from .subgraph import GraphScope
 from .topology import GraphTopology
 
 __all__ = [
+    "ChannelRouting",
     "Edge",
     "EdgeSet",
+    "GraphScope",
     "GraphTopology",
+    "SpeechPropagation",
+    "parse_permission",
 ]

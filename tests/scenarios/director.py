@@ -7,7 +7,7 @@
 import tempfile
 
 from inbound import direct_event
-from conversation.types import LLMRequest, LLMResponse
+from conversation.role.types import LLMRequest, LLMResponse
 from conversation.turn_events import TurnCompleted
 
 from tests.support.harness import build
@@ -52,7 +52,7 @@ async def run() -> dict:
         h = await build(
             provider,
             save_dir=d,
-            intake_overrides={
+            activation_overrides={
                 "blacksmith": {"threshold": 0.5, "cooldown_seconds": 0},
                 "elder": {"threshold": 0.5, "cooldown_seconds": 0},
             },

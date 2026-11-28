@@ -10,7 +10,7 @@ import inspect
 import logging
 from collections.abc import Callable
 
-from conversation.hook_bus import HookBus
+from conversation.role.hooks.hook_bus import HookBus
 from conversation.types import InboundDrop
 from interfaces.types import ActionContext
 
@@ -18,7 +18,11 @@ log = logging.getLogger(__name__)
 
 
 class BoundaryHooks:
-    """输入/输出边界的两组闸门。"""
+    """输入 middleware 与入站/出站 bool 闸门的边界宿主。
+
+    middleware 按注册快照顺序变换并短路；gate 必须严格返回 bool，None/0/异常
+    都 fail-closed，避免插件拼写错误把不可信输入或动作放行。
+    """
 
     def __init__(self) -> None:
         """创建边界闸门与输入中间件表。"""
@@ -37,7 +41,11 @@ class BoundaryHooks:
         return remove
 
     async def inbound(self, event: object) -> object | InboundDrop:
-        """依次变换外部信号；丢弃决定终止本次输入。"""
+        """按注册快照依次变换外部信号，丢弃决定终止本次输入。
+
+        None 表示不修改，InboundDrop 显式丢弃；异常记录原因后丢弃。当前发行
+        不受回调退订或新增 middleware 影响。
+        """
         for middleware in list(self._inbound_middlewares):
             try:
                 result = middleware(event)
@@ -52,9 +60,28 @@ class BoundaryHooks:
                 event = result
         return event
 
+    @staticmethod
+    def _adapt_gate(fn: Callable) -> Callable:
+        """把边界回调限制为同步或异步 bool 闸门。
+
+        非 bool 结果抛 TypeError，由 HookBus 统一按 fail-closed 否决；不能把
+        None/0 等误当成“没有意见”。
+        """
+
+        async def invoke(payload: object) -> bool:
+            """执行边界回调并拒绝非 bool 结果。"""
+            result = fn(payload)
+            if inspect.isawaitable(result):
+                result = await result
+            if not isinstance(result, bool):
+                raise TypeError("边界闸门必须返回 bool")
+            return result
+
+        return invoke
+
     def on_event_received(self, fn: Callable) -> Callable[[], None]:
         """注册入站事件闸门，返回退订函数。"""
-        return self._bus.on_gate("event_received", fn)
+        return self._bus.on_gate("event_received", self._adapt_gate(fn))
 
     async def event_received(self, event: object) -> bool:
         """询问入站信号是否允许进入对话层。"""
@@ -62,7 +89,7 @@ class BoundaryHooks:
 
     def on_before_action_dispatch(self, fn: Callable) -> Callable[[], None]:
         """注册出站动作闸门，返回退订函数。"""
-        return self._bus.on_gate("before_action_dispatch", fn)
+        return self._bus.on_gate("before_action_dispatch", self._adapt_gate(fn))
 
     async def before_action_dispatch(self, context: ActionContext) -> bool:
         """询问动作是否允许交给游戏执行。"""

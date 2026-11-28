@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NPC Studio</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">S</div>
+      <div>
+        <div class="eyebrow">NPC AGENT WORKBENCH</div>
+        <h1 id="project-title">NPC Studio</h1>
+      </div>
+    </div>
+    <div class="topbar-status">
+      <span id="running-badge" class="badge">连接中</span>
+      <button id="refresh-button" class="button ghost" type="button">刷新</button>
+      <button id="save-button" class="button ghost" type="button">保存项目</button>
+      <button id="reset-button" class="button danger" type="button">重置运行</button>
+      <button id="export-button" class="button primary" type="button">导出状态</button>
+    </div>
+  </header>
+
+  <div id="app" class="layout">
+    <aside class="sidebar">
+      <section class="panel">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">PROJECT</div>
+            <h2 id="project-name">—</h2>
+          </div>
+        </div>
+        <p id="project-description" class="muted"></p>
+        <label class="field">
+          <span>策略模板</span>
+          <select id="profile-select"></select>
+        </label>
+        <p id="profile-description" class="hint"></p>
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">
+          <h2>角色</h2>
+          <span id="role-count" class="counter">0</span>
+        </div>
+        <div id="role-list" class="stack"></div>
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">
+          <h2>事实台账</h2>
+          <span id="fact-count" class="counter">0</span>
+        </div>
+        <div id="fact-list" class="stack"></div>
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">
+          <h2>场景</h2>
+          <button id="run-script-button" class="button small ghost" type="button">回放脚本</button>
+        </div>
+        <div id="scene-list" class="stack"></div>
+      </section>
+    </aside>
+
+    <main class="workspace">
+      <section class="panel composer">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">INPUT</div>
+            <h2>提交输入</h2>
+          </div>
+          <span class="badge subtle">游戏权威驱动</span>
+        </div>
+        <form id="submit-form">
+          <div class="form-grid">
+            <label class="field">
+              <span>受众</span>
+              <select id="audience-select" name="audience"></select>
+            </label>
+            <label class="field">
+              <span>来源</span>
+              <input id="source-input" name="source_id" value="player" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>意图</span>
+              <select id="intent-select" name="intent">
+                <option value="reply">直接对话</option>
+                <option value="react">环境感知</option>
+                <option value="initiate">主动发起</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>激活</span>
+              <select id="activation-select" name="activation">
+                <option value="auto">AUTO · 闸门裁决</option>
+                <option value="force">FORCE · 强制回应</option>
+                <option value="never">NEVER · 只记录</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">
+            <span>输入内容</span>
+            <textarea id="text-input" name="text" rows="4" placeholder="输入玩家台词或世界事件……" required></textarea>
+          </label>
+          <fieldset class="reveal-fieldset">
+            <legend>本次揭示的事实</legend>
+            <div id="reveal-options" class="check-grid"></div>
+          </fieldset>
+          <div class="form-actions">
+            <span class="hint">提交顺序有保证，角色之间仍可并行执行。</span>
+            <button class="button primary" type="submit">提交并等待</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">OUTPUT</div>
+            <h2>对话与动作</h2>
+          </div>
+          <span id="output-count" class="counter">0</span>
+        </div>
+        <div id="output-list" class="output-list"></div>
+      </section>
+
+      <div class="editor-grid">
+        <section class="panel">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">ROLE</div>
+              <h2>角色编辑</h2>
+            </div>
+          </div>
+          <form id="role-form">
+            <label class="field">
+              <span>角色</span>
+              <select id="role-select"></select>
+            </label>
+            <label class="field">
+              <span>名称</span>
+              <input id="role-name" required>
+            </label>
+            <label class="field">
+              <span>人设</span>
+              <textarea id="role-persona" rows="4"></textarea>
+            </label>
+            <label class="field">
+              <span>目标（每行一个）</span>
+              <textarea id="role-goals" rows="3"></textarea>
+            </label>
+            <button class="button primary" type="submit">应用角色修改</button>
+          </form>
+        </section>
+
+        <section class="panel">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">SCENE</div>
+              <h2>场景编辑</h2>
+            </div>
+          </div>
+          <form id="scene-form">
+            <div class="form-grid">
+              <label class="field">
+                <span>场景 ID</span>
+                <input id="scene-id" placeholder="new_scene" required>
+              </label>
+              <label class="field">
+                <span>场景名称</span>
+                <input id="scene-name" required>
+              </label>
+            </div>
+            <label class="field">
+              <span>描述</span>
+              <textarea id="scene-description" rows="2"></textarea>
+            </label>
+            <label class="field">
+              <span>参与者（逗号分隔）</span>
+              <input id="scene-participants" placeholder="blacksmith, elder">
+            </label>
+            <label class="field">
+              <span>事件文本</span>
+              <input id="scene-text" placeholder="钟声响了">
+            </label>
+            <label class="field">
+              <span>揭示事实（逗号分隔）</span>
+              <input id="scene-reveals" placeholder="broken_axle">
+            </label>
+            <button class="button primary" type="submit">保存场景</button>
+          </form>
+        </section>
+      </div>
+    </main>
+
+    <aside class="tracebar">
+      <section class="panel trace-panel">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">TRACE</div>
+            <h2>事件流</h2>
+          </div>
+          <span id="event-count" class="counter">0</span>
+        </div>
+        <div id="event-list" class="event-list"></div>
+      </section>
+      <section class="panel">
+        <div class="section-heading">
+          <h2>最近提交</h2>
+        </div>
+        <div id="submission-list" class="stack"></div>
+      </section>
+    </aside>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

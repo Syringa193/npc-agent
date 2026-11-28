@@ -6,11 +6,14 @@
 
 import tempfile
 
-from conversation.role.types import ContextContributor
+from conversation.role.types import (
+    ContextBuilt,
+    LLMRequest,
+    LLMResponse,
+    Message,
+    StabilityTier,
+)
 from inbound import direct_event
-from conversation.types import StabilityTier
-from conversation.types import LLMRequest, LLMResponse, Message
-from conversation.turn_events import ContextBuilt
 
 from tests.support.harness import build
 

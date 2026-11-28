@@ -1,0 +1,257 @@
+"""Studio 本地 HTTP 服务与网页工作台 API。
+
+ThreadingHTTPServer 只处理线程侧 IO，所有协程通过 run_coroutine_threadsafe 回到
+同一个事件循环串行执行；请求体有大小限制，静态资源使用白名单路径。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from studio.engine import open_runtime
+
+_MAX_BODY_BYTES = 1_048_576
+_WEB_ROOT = Path(__file__).resolve().parent / "web"
+
+
+class StudioService:
+    """把 Studio 运行时能力收敛为网页 API 服务。"""
+
+    def __init__(self, path: str | Path, *, save_dir: str | Path | None = None) -> None:
+        """加载项目但不立即启动会话。"""
+        self._runtime = open_runtime(path, save_dir=save_dir)
+
+    async def start(self) -> None:
+        """启动底层会话。"""
+        await self._runtime.start()
+
+    async def close(self) -> None:
+        """停止底层会话。"""
+        await self._runtime.stop()
+
+    async def snapshot(self) -> dict[str, Any]:
+        """返回工作台状态。"""
+        return self._runtime.snapshot()
+
+    async def submit(self, data: dict[str, Any]) -> dict[str, Any]:
+        """提交玩家或世界输入。"""
+        text = data.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text 必须是非空字符串")
+        reveals = data.get("reveals", [])
+        if not isinstance(reveals, list) or not all(
+            isinstance(item, str) for item in reveals
+        ):
+            raise ValueError("reveals 必须是字符串数组")
+        return await self._runtime.submit(
+            str(data.get("audience", "all")),
+            text.strip(),
+            intent=str(data.get("intent", "reply")),
+            source_id=str(data.get("source_id", "player")),
+            activation=data.get("activation", "auto"),
+            reveals=tuple(reveals),
+        )
+
+    async def run_scene(self, data: dict[str, Any]) -> dict[str, Any]:
+        """触发指定场景。"""
+        return await self._runtime.run_scene(str(data.get("scene_id", "")))
+
+    async def run_script(self) -> list[dict[str, Any]]:
+        """回放项目脚本。"""
+        return await self._runtime.run_script()
+
+    async def set_profile(self, data: dict[str, Any]) -> dict[str, Any]:
+        """切换策略模板。"""
+        await self._runtime.set_profile(str(data.get("profile", "")))
+        return self._runtime.snapshot()
+
+    async def update_role(self, data: dict[str, Any]) -> dict[str, Any]:
+        """更新角色内容。"""
+        updates = data.get("updates")
+        if not isinstance(updates, dict):
+            raise ValueError("updates 必须是对象")
+        await self._runtime.update_role(str(data.get("role_id", "")), updates)
+        return self._runtime.snapshot()
+
+    async def save_scene(self, data: dict[str, Any]) -> dict[str, Any]:
+        """新增或覆盖场景。"""
+        scene = data.get("scene")
+        if not isinstance(scene, dict):
+            raise ValueError("scene 必须是对象")
+        await self._runtime.save_scene(scene)
+        return self._runtime.snapshot()
+
+    async def save(self) -> dict[str, Any]:
+        """保存项目文件。"""
+        self._runtime.save()
+        return {"ok": True}
+
+    async def reset(self) -> dict[str, Any]:
+        """重置当前运行。"""
+        await self._runtime.reset()
+        return self._runtime.snapshot()
+
+    async def export(self) -> dict[str, Any]:
+        """导出空闲点状态。"""
+        return await self._runtime.export_state()
+
+
+class StudioHTTPServer(ThreadingHTTPServer):
+    """携带服务与事件循环的本地 HTTP 服务器。"""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        address: tuple[str, int],
+        service: StudioService,
+        loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        """绑定本地服务与异步循环。"""
+        self.service = service
+        self.loop = loop
+        super().__init__(address, StudioRequestHandler)
+
+
+class StudioRequestHandler(BaseHTTPRequestHandler):
+    """提供固定静态页面与 JSON API 的请求处理器。"""
+
+    server: StudioHTTPServer
+
+    def do_GET(self) -> None:
+        """返回 API 状态或静态资源。"""
+        path = urlsplit(self.path).path
+        try:
+            if path == "/api/state":
+                self._send_json(200, self._call(self.server.service.snapshot()))
+            elif path == "/api/project":
+                snapshot = self._call(self.server.service.snapshot())
+                self._send_json(200, snapshot["project"])
+            elif path == "/api/export":
+                self._send_json(200, self._call(self.server.service.export()))
+            elif path in {"/", "/index.html"}:
+                self._send_file("index.html", "text/html; charset=utf-8")
+            elif path == "/app.js":
+                self._send_file("app.js", "text/javascript; charset=utf-8")
+            elif path == "/styles.css":
+                self._send_file("styles.css", "text/css; charset=utf-8")
+            else:
+                self._send_json(404, {"error": "not found"})
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+        except Exception as exc:
+            self.log_error("GET %s failed: %s", path, exc)
+            self._send_json(500, {"error": "internal server error"})
+
+    def do_POST(self) -> None:
+        """执行工作台命令并返回最新状态。"""
+        path = urlsplit(self.path).path
+        try:
+            data = self._read_json()
+            if path == "/api/submit":
+                result = self._call(self.server.service.submit(data))
+            elif path == "/api/scene/run":
+                result = self._call(self.server.service.run_scene(data))
+            elif path == "/api/script/run":
+                result = self._call(self.server.service.run_script())
+            elif path == "/api/profile":
+                result = self._call(self.server.service.set_profile(data))
+            elif path == "/api/role":
+                result = self._call(self.server.service.update_role(data))
+            elif path == "/api/scene/save":
+                result = self._call(self.server.service.save_scene(data))
+            elif path == "/api/project/save":
+                result = self._call(self.server.service.save())
+            elif path == "/api/reset":
+                result = self._call(self.server.service.reset())
+            else:
+                self._send_json(404, {"error": "not found"})
+                return
+            self._send_json(200, result)
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+        except Exception as exc:
+            self.log_error("POST %s failed: %s", path, exc)
+            self._send_json(500, {"error": "internal server error"})
+
+    def _read_json(self) -> dict[str, Any]:
+        """读取有大小限制的 JSON 对象。"""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise ValueError("invalid Content-Length") from exc
+        if length < 0 or length > _MAX_BODY_BYTES:
+            raise ValueError("request body too large")
+        payload = self.rfile.read(length)
+        try:
+            data = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("invalid JSON body") from exc
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
+
+    def _call(self, coroutine: Any) -> Any:
+        """把协程提交到服务事件循环并等待结果。"""
+        future = asyncio.run_coroutine_threadsafe(coroutine, self.server.loop)
+        try:
+            return future.result(timeout=90)
+        except TimeoutError as exc:
+            future.cancel()
+            raise RuntimeError("studio operation timed out") from exc
+
+    def _send_json(self, status: int, data: Any) -> None:
+        """发送 JSON 响应。"""
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _send_file(self, name: str, content_type: str) -> None:
+        """发送白名单静态文件。"""
+        payload = (_WEB_ROOT / name).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """保留基础错误日志但关闭每条请求的输出。"""
+        if format.startswith("code"):
+            super().log_message(format, *args)
+
+
+async def serve(
+    path: str | Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    save_dir: str | Path | None = None,
+) -> None:
+    """启动本地工作台并等待进程结束。"""
+    service = StudioService(path, save_dir=save_dir)
+    server = None
+    try:
+        await service.start()
+        loop = asyncio.get_running_loop()
+        server = StudioHTTPServer((host, port), service, loop)
+        thread = asyncio.to_thread(server.serve_forever)
+        actual_host, actual_port = server.server_address[:2]
+        print(f"Studio 工作台: http://{actual_host}:{actual_port}")
+        await thread
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        await service.close()

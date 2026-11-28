@@ -6,25 +6,29 @@ import sys
 import traceback
 
 from . import (
-    dialogue,
     director,
     greyhaven,
+    greyhaven_beacon_testimony,
     greyhaven_chain,
     greyhaven_save,
     memory,
+    meeting,
+    meeting_lab,
     proactive,
     causal_propagation,
     village,
 )
 
 SCENARIOS = [
-    ("单角色对话 / 工具 / 存档", dialogue.run),
     ("村庄广播 / 传播 / 并行", village.run),
     ("A/B 多轮对话（因果传播驱动）", director.run),
-    ("因果传播 G/H/I/J/K（扇入 / 时间轴 / 死锁 / 配额 / 改图对账）", causal_propagation.run),
+    ("因果传播（延迟合并 / 改图对账 / 深度预算）", causal_propagation.run),
     ("上下文扩展 E/F（历史窗口 / contributor 注入知识）", memory.run),
+    ("多角色会议（结构化 act / 私有可见性 / 因果顺序）", meeting.run),
+    ("会议实验（双会并行 / 外界剪边 / 私有投影 / 会话隔离）", meeting_lab.run),
     ("主动发起（角色卡目标 / 人格自检闸门）", proactive.run),
     ("灰港第 1 幕（记忆 / 秘密门控 / 离屏信息）", greyhaven.run),
+    ("灰港短故事《黎明前的证词》（会议 / 私有证词 / 外界剪边 / 黎明公议）", greyhaven_beacon_testimony.run),
     ("灰港五幕游戏导演（主路径 + 关键分支）", greyhaven_chain.run),
     ("灰港组合存档（游戏状态 + 历史 + MemoryStore）", greyhaven_save.run),
 ]

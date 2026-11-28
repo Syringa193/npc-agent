@@ -1,8 +1,8 @@
 """边集：拓扑里的纯关系。
 
 边只表示 source 可以把消息传给 target；target_id 可以是 "*"。
-权限、可见性、激活语义、改写与丢弃全部由 runtime 的插件相位处理，
-边本身不携带任何语义。
+边的增删由 EdgeSet 负责；权限、可见性、激活语义、改写与丢弃全部由
+graph/routing.py 的路由层处理，边本身不携带任何语义。
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ class Edge:
 
 @dataclass
 class EdgeSet:
-    """边集。只做查询，不记账；角色存在性由 runtime 维护。"""
+    """边集：负责边增删与查询；不持有时间、权限或角色状态。"""
 
     _edges: dict[tuple[str, str], Edge] = field(default_factory=dict)
 

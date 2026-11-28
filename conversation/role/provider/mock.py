@@ -1,16 +1,12 @@
-"""离线替身 provider：按简单规则生成合法 JSON 信封。
+"""离线规则 provider：无需密钥即可生成对话与只读工具信封。
 
-用途：不花钱、不需要 key 就能跑通管线和测试（mock 数据明确标注为 mock）。
-接真实模型时换成 OpenAICompatProvider 即可，循环零改动。这是通用测试替身，
-不含任何具体游戏剧情；场景需要固定台词时自备 ScriptedProvider。
-
-工具演示：玩家说“看看/查看/周围”时会先输出 look 工具调用；看到
-[工具结果] 后给出最终回复。真实模型是否调用工具由提示词和模型决定。
+规则只服务测试和演示，不代表真实模型能力。固定剧情场景应自备 ScriptedProvider；
+看到文本工具结果后 MockProvider 返回最终台词。
 """
 
 import json
 
-from conversation.types import LLMRequest, LLMResponse
+from conversation.role.types import LLMRequest, LLMResponse
 
 _TOOL_HINTS = ("看看", "查看", "周围", "观察", "look")
 _TIME_HINTS = ("几点", "时间", "time")

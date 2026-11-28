@@ -14,9 +14,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from conversation.role.hooks.defaults.memory import MemoryStore
-from conversation.role.store import JsonRoleStore
-from conversation.types import Effect, HistoryEntry
+from conversation.role.store.memory import MemoryStore
+from conversation.role.store.json_store import JsonRoleStore
+from conversation.role.types import HistoryEntry
+from conversation.types import Effect
 
 from .greyhaven_chain import (
     GreyhavenHarness,
@@ -47,6 +48,7 @@ def _payload(card: Any, history) -> dict[str, Any]:
                 "payload": entry.payload,
                 "source_id": entry.source_id,
                 "meta": dict(entry.meta),
+                "seq": entry.seq,
             }
             for entry in history
         ],
@@ -100,6 +102,7 @@ async def load_combined(
                     dict(item.get("payload") or {}),
                     source_id=item.get("source_id"),
                     meta=dict(item.get("meta") or {}),
+                    seq=int(item.get("seq", 0)),
                 )
                 for item in record.get("history", [])
             ],
@@ -158,6 +161,15 @@ async def run() -> dict:
                 json.dumps(entry.payload, ensure_ascii=False, sort_keys=True)
                 for entry in loaded.pipeline.get_role_history("eileen")
             )
+
+    if not (
+        state["flags"]["lea_alive"]
+        and "你看见谁上塔了吗？" in history_text
+        and memory_count > 0
+        and result is not None
+        and result.response.say
+    ):
+        raise AssertionError("灰港组合存档未恢复世界、历史、记忆与后续对话")
 
     return {
         "game_time": state["time"],

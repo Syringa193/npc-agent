@@ -1,55 +1,64 @@
-"""一个已获调度许可的回合执行器：思考 → 提交 → 交付。
+"""一个已叫号的回合：执行状态的唯一所有者。
 
-RoleRuntime 负责激活、顶替与排队；TurnRunner 只负责“这一回合怎么跑完”：
-驱动 RoleAgent、原子提交（校验 generation）、发提交事实、投递响应声明的
-effects、交付输出、记录指标。它不重新请求调度器，也不决定节点状态转换。
+RoleRuntime 负责准入、排队与下一张票；Turn 只负责“这一回合怎么跑完”：
+BUILDING_CONTEXT → REQUESTING_LLM → PARSING → READY → COMMITTING →
+DELIVERING → SETTLING。它在叫号后创建，在 settle 后把控制权交回
+RoleRuntime；不访问调度器，也不决定谁可以开工。
+
+取消权限由 phase 决定：提交点之前可中止；COMMITTING 之后不可撤回，只能
+发补偿事实。Turn 内声明的 effect 只发送、不等待目标回合，避免自锁。
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from conversation.runtime.output import TurnOutput
-from conversation.types import (
-    PreparedTurn,
-    TurnAbortedError,
-    TurnPhase,
-    TurnRequest,
-    TurnResult,
-    TurnToken,
+from conversation.role.types import TurnAbortedError, TurnPhase, TurnToken
+from conversation.runtime.output import ResolvedTurnProduct, TurnOutput
+from conversation.types import PreparedTurn, TurnResult
+from conversation.turn_events import (
+    CompensationNeeded,
+    HistoryCommitted,
+    ResponseParsed,
+    TurnAborted,
+    TurnCompleted,
+    TurnMetrics,
+    TurnSettled,
 )
-from conversation.turn_events import CompensationNeeded, HistoryCommitted, TurnMetrics
 
 if TYPE_CHECKING:
-    from conversation.role.types import AgentTurnOutcome
     from conversation.runtime.role_runtime import RoleRuntime
+    from conversation.types import AdmissionTicket
 
 log = logging.getLogger(__name__)
 
 
 @dataclass
 class TurnState:
-    """角色节点的回合执行态：phase、令牌、任务与中止标志。"""
+    """一回合的执行态：令牌、phase 与中止标志。"""
 
-    phase: TurnPhase = TurnPhase.IDLE
     current_token: TurnToken | None = None
-    current_task: asyncio.Task | None = None
+    phase: TurnPhase = TurnPhase.IDLE
     abort_requested: bool = False
     abort_reason: str = "aborted"
 
     def advance_phase(self, phase: TurnPhase) -> None:
-        """推进本回合的观测相位。"""
+        """推进观测相位。"""
         self.phase = phase
 
-    def precommit(self) -> bool:
-        """当前回合是否仍在提交点之前。"""
-        return self.current_token is not None and self.phase not in (
-            TurnPhase.DISPATCHING,
-            TurnPhase.COMPLETED,
+    def is_precommit(self) -> bool:
+        """当前是否仍在提交点之前；已创建但未开跑也算。"""
+        return self.current_token is not None and self.phase in (
+            TurnPhase.IDLE,
+            TurnPhase.BUILDING_CONTEXT,
+            TurnPhase.REQUESTING_LLM,
+            TurnPhase.PARSING,
+            TurnPhase.READY,
         )
 
     def request_abort(self, reason: str = "aborted") -> None:
@@ -71,16 +80,6 @@ class TurnState:
                 "角色节点的回合被中止", reason=reason, phase=self.phase
             )
 
-    def raise_if_token_invalid(self, token: TurnToken, generation: int) -> None:
-        """令牌被更新或回合已中止时抛出异常。"""
-        if token.generation != generation:
-            raise TurnAbortedError(
-                "角色节点的回合已被更新的触发取代",
-                reason="superseded",
-                phase=self.phase,
-            )
-        self.raise_if_aborted()
-
     def snapshot(self) -> dict:
         """返回回合态的可观测快照。"""
         return {
@@ -92,86 +91,250 @@ class TurnState:
         }
 
 
-class TurnRunner:
-    """已获许可回合的执行器：驱动 RoleAgent 完成提交、交付与观测。"""
+class Turn:
+    """一个已获调度许可的回合，拥有 phase、中止、提交与 settle 状态。
 
-    def __init__(self, role_runtime: "RoleRuntime") -> None:
-        """绑定所属角色运行时。"""
+    RoleRuntime 只负责准入；Turn 在叫号后执行 BUILD→生成→READY→COMMIT→DELIVER→
+    SETTLE。提交前可取消，提交后只能发补偿事实，settle 完成后才归还角色槽位。
+    """
+
+    def __init__(
+        self, role_runtime: "RoleRuntime", ticket: "AdmissionTicket"
+    ) -> None:
+        """绑定准入账本与已批准的取餐票。"""
         self._role_runtime = role_runtime
+        self.ticket = ticket
+        self.token = ticket.token
+        self.state = TurnState(current_token=ticket.token)
+        self.knowledge_upto = 0
+        self._committed = False
+        self.result: TurnResult | None = None
+        self.settled: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._task: asyncio.Task | None = None
 
-    async def execute(self, request: "TurnRequest") -> TurnResult | None:
-        """执行一个回合；扩展覆盖 `_execute` 改写提交/交付顺序。"""
-        return await self._execute(request)
+    @property
+    def role_id(self) -> str:
+        """角色 id。"""
+        return self._role_runtime.id
 
-    async def _execute(self, request: "TurnRequest") -> TurnResult | None:
-        """执行一个回合，完成原子提交、效果投递与输出交付。"""
-        node = self._role_runtime
-        role = node.role
-        if role is None:
-            raise TurnAbortedError("角色不存在", reason="missing_role")
-        token = request.token
-        trigger = node._trigger_for(request.trigger)
-        node.raise_if_token_invalid(token)
+    @property
+    def phase(self) -> TurnPhase:
+        """当前回合相位。"""
+        return self.state.phase
 
-        turn_start = time.perf_counter()
-        outcome = await role.run_turn(
-            request.intent_kind, trigger, token, node
-        )
-        try:
-            node.raise_if_token_invalid(token)
-        except TurnAbortedError:
-            await self._compensate_side_effects(
-                node, token, outcome, "superseded_before_commit"
+    @property
+    def current_token(self) -> TurnToken | None:
+        """当前回合令牌。"""
+        return self.state.current_token
+
+    @property
+    def can_cancel(self) -> bool:
+        """提交点之前可取消。"""
+        return self.state.is_precommit()
+
+    @property
+    def committed(self) -> bool:
+        """历史是否已提交；提交后不可撤回，中断只能发补偿事实。"""
+        return self._committed
+
+    def advance_phase(self, phase: TurnPhase) -> None:
+        """上报本回合的观测相位（AgentTurnHost）。"""
+        self.state.advance_phase(phase)
+
+    def raise_if_aborted(self) -> None:
+        """若回合已中止则抛出协作中止异常（AgentTurnHost）。"""
+        self.state.raise_if_aborted()
+
+    def raise_if_token_invalid(self, token: TurnToken) -> None:
+        """若令牌已被新激活取代则抛出失效异常（AgentTurnHost）。"""
+        if token.generation != self._role_runtime.generation:
+            raise TurnAbortedError(
+                "角色节点的回合已被更新的触发取代",
+                reason="superseded",
+                phase=self.phase,
             )
-            raise
+        self.raise_if_aborted()
 
+    async def execute(self) -> TurnResult | None:
+        """执行本回合，并在 settle 后返回结果；异常统一落为中止或补偿事实。"""
+        self._task = asyncio.create_task(self._run())
+        try:
+            self.result = await self._task
+            return self.result
+        except asyncio.CancelledError:
+            if self._task.cancelled():
+                await self._finish_interrupted("canceled")
+                return None
+            self._task.cancel()
+            if self._committed:
+                await self._finish_interrupted("canceled_postcommit")
+            raise
+        except TurnAbortedError as exc:
+            await self._finish_interrupted(exc.reason, exc.phase)
+            return None
+        except Exception:
+            log.exception("[%s] 回合异常", self.role_id)
+            await self._finish_interrupted("error")
+            return None
+        finally:
+            completed = (
+                self.state.phase == TurnPhase.COMPLETED or self._committed
+            )
+            if not completed and self.state.phase != TurnPhase.ABORTED:
+                self.state.advance_phase(TurnPhase.ABORTED)
+            if completed:
+                self.state.advance_phase(TurnPhase.SETTLING)
+            await self._emit_settled(completed)
+            if completed:
+                self.state.advance_phase(TurnPhase.COMPLETED)
+            if not self.settled.done():
+                self.settled.set_result(self.result)
+
+    async def _finish_interrupted(
+        self, reason: str, phase: TurnPhase | None = None
+    ) -> None:
+        """回合被打断：提交前发中止事实，提交后只发补偿事实。"""
+        if self._committed:
+            self.state.advance_phase(TurnPhase.COMPLETED)
+            await self._role_runtime.events.emit(
+                CompensationNeeded(
+                    role_id=self.role_id,
+                    turn_id=self.token.turn_id,
+                    kind="output_failed",
+                    reason=reason,
+                )
+            )
+        else:
+            await self._emit_aborted(reason, phase)
+
+    def cancel(self, reason: str = "canceled") -> str:
+        """按 phase 取消；返回 canceled / too_late / settled。"""
+        if self.state.current_token is None:
+            return "settled"
+        if not self.state.is_precommit():
+            return "too_late"
+        self.state.request_abort(reason)
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        return "canceled"
+
+    async def _run(self) -> TurnResult | None:
+        """编排一回合：生成 → 提交 → 交付；各相位 helper 可被 extension 覆盖。"""
+        node = self._role_runtime
+        if not node.roles.has(node.id):
+            raise TurnAbortedError("角色不存在", reason="missing_role")
+        token = self.token
+        self.raise_if_token_invalid(token)
+        turn_start = time.perf_counter()
+
+        prepared = await self._generate(node, token)
+        resolved = await self._commit(node, prepared)
+        return await self._deliver(node, prepared, resolved, turn_start)
+
+    async def _generate(
+        self, node: "RoleRuntime", token: TurnToken
+    ) -> PreparedTurn:
+        """BUILD + 模型生成 + S11 提交前审查；返回待提交回合。"""
+        trigger = node._trigger_for(self.ticket.trigger)
+        self.knowledge_upto = node.roles.last_seq(node.id)
+        outcome = await node.roles.run_turn(
+            node.id, self.ticket.intent_kind, trigger, token, self
+        )
+        self.raise_if_token_invalid(token)
         prepared = PreparedTurn(
             role_id=node.id,
             token=token,
-            intent_kind=request.intent_kind,
-            request=request,
-            response=outcome.response,
+            intent_kind=self.ticket.intent_kind,
+            ticket=self.ticket,
+            product=outcome.product,
             blocks=tuple(outcome.blocks),
             metrics=dict(outcome.metrics),
-            side_effects=tuple(outcome.side_effects),
         )
         prepared = await node._precommit_policy.review(prepared)
         if prepared is None:
-            await self._compensate_side_effects(
-                node, token, outcome, "precommit_rejected"
-            )
             raise TurnAbortedError(
-                "提交前策略拒绝回合", reason="precommit_rejected", phase=TurnPhase.READY
+                "提交前策略拒绝回合",
+                reason="precommit_rejected",
+                phase=TurnPhase.READY,
             )
-        try:
-            node.raise_if_token_invalid(token)
-        except TurnAbortedError:
-            await self._compensate_side_effects(
-                node, token, outcome, "superseded_during_precommit"
+        if (
+            prepared.role_id != node.id
+            or prepared.token != token
+            or prepared.ticket != self.ticket
+            or prepared.intent_kind != self.ticket.intent_kind
+        ):
+            raise TurnAbortedError(
+                "提交前策略改写了回合身份",
+                reason="precommit_identity_changed",
+                phase=TurnPhase.READY,
             )
-            raise
-        response = prepared.response
-        spoke = bool(response.say)
+        self.raise_if_token_invalid(token)
+        return prepared
 
-        # 提交点（原子）：校验 generation → 写历史 → 标记 → 交输出。
-        node.turn_state.advance_phase(TurnPhase.DISPATCHING)
-        role.commit_turn(prepared.intent_kind, response)
+    async def _commit(
+        self, node: "RoleRuntime", prepared: PreparedTurn
+    ) -> ResolvedTurnProduct:
+        """提交点：READY 解析并观察，重新校验后才原子应用 RolePatch。
+
+        ResponseParsed 仍可取消；通过 generation/abort 校验后进入 COMMITTING，
+        Role.apply 成功才发 HistoryCommitted，再调用 after_commit。任何保存失败
+        都不能发布提交事实或进入 effect/输出交付。
+        """
+        try:
+            resolved = node.runtime.resolve_turn_product(prepared.product)
+        except Exception as exc:
+            raise TurnAbortedError(
+                "Runtime 回合命令解析失败",
+                reason="runtime_product_invalid",
+                phase=TurnPhase.READY,
+            ) from exc
+        await node.events.emit(
+            ResponseParsed(
+                role_id=node.id,
+                turn_id=self.token.turn_id,
+                response=copy.deepcopy(resolved.response),
+            )
+        )
+        self.raise_if_token_invalid(self.token)
+        self.state.advance_phase(TurnPhase.COMMITTING)
+        try:
+            patch = node.roles.apply(node.id, prepared.product.role_patch)
+        except Exception as exc:
+            raise TurnAbortedError(
+                "角色补丁提交失败",
+                reason="commit_failed",
+                phase=TurnPhase.COMMITTING,
+            ) from exc
+        self._committed = True
         committed = HistoryCommitted(
-            node.id,
-            token.turn_id,
-            spoke,
-            response,
-            request.meta,
+            role_id=node.id,
+            turn_id=self.token.turn_id,
+            patch=patch,
+            trigger=self.ticket.trigger,
+            knowledge_upto=self.knowledge_upto,
         )
         await node.events.emit(committed)
         try:
             await node._after_commit(committed)
         except Exception:
             log.exception("[%s] after_commit 扩展钩子失败（已隔离）", node.id)
+        return resolved
 
+    async def _deliver(
+        self,
+        node: "RoleRuntime",
+        prepared: PreparedTurn,
+        resolved: ResolvedTurnProduct,
+        turn_start: float,
+    ) -> TurnResult:
+        """交付：发送效果、组装结果、输出网关交付与指标。"""
+        token = self.token
+        response = resolved.response
+        spoke = bool(response.say)
+        self.state.advance_phase(TurnPhase.DELIVERING)
         delivered = []
         dropped = 0
-        for proposed in response.effects:
+        for proposed in resolved.effects:
             effect = replace(
                 proposed,
                 source_id=node.id,
@@ -180,7 +343,7 @@ class TurnRunner:
                     "origin_turn_id": token.turn_id,
                 },
             )
-            receipt = await node.runtime.deliver_effect(effect)
+            receipt = await node.send_effect(effect)
             if receipt.accepted:
                 delivered.append(effect)
             else:
@@ -188,7 +351,7 @@ class TurnRunner:
 
         metrics = dict(prepared.metrics)
         metrics["effect_count"] = len(delivered)
-        metrics["effect_attempted"] = len(response.effects)
+        metrics["effect_attempted"] = len(resolved.effects)
         metrics["effect_dropped"] = dropped
         result = TurnResult(
             role_id=node.id,
@@ -197,21 +360,22 @@ class TurnRunner:
             blocks=list(prepared.blocks),
             intent_kind=prepared.intent_kind,
             spoke=spoke,
-            metrics=metrics,
+            metrics=dict(metrics),
             turn_id=token.turn_id,
             turn_seq=token.turn_seq,
             effects=delivered,
+            knowledge_upto=self.knowledge_upto,
         )
-        await node.runtime._output_gateway.dispatch(
-            TurnOutput(token, result)
-        )
-        role.save()
+        await node.runtime._output_gateway.dispatch(TurnOutput(token, result))
         metrics["total_ms"] = round(
             (time.perf_counter() - turn_start) * 1000, 2
         )
-        result.metrics = metrics
-        node.turn_state.advance_phase(TurnPhase.COMPLETED)
-        node.turn_state.reset_abort()
+        result.metrics["total_ms"] = metrics["total_ms"]
+        await node.events.emit(
+            TurnCompleted(role_id=node.id, result=copy.deepcopy(result))
+        )
+        self.state.advance_phase(TurnPhase.COMPLETED)
+        self.state.reset_abort()
         await node.events.emit(
             TurnMetrics(
                 role_id=node.id,
@@ -226,21 +390,26 @@ class TurnRunner:
         )
         return result
 
-    async def _compensate_side_effects(
-        self, node: "RoleRuntime", token: TurnToken, outcome: "AgentTurnOutcome", reason: str
+    async def _emit_aborted(
+        self, reason: str, phase: TurnPhase | None = None
     ) -> None:
-        """回合未提交但已发生工具副作用时发出补偿事实。"""
-        if not outcome.side_effects:
-            return
-        await node.events.emit(
-            CompensationNeeded(
-                node.id,
-                "tool_side_effect",
-                token.turn_id,
-                reason,
-                {
-                    "tools": [call.name for call in outcome.side_effects],
-                    "count": len(outcome.side_effects),
-                },
+        """发出回合中止事实。"""
+        await self._role_runtime.events.emit(
+            TurnAborted(
+                role_id=self.role_id,
+                turn_id=self.token.turn_id,
+                phase=phase or self.state.phase,
+                reason=reason,
+            )
+        )
+
+    async def _emit_settled(self, completed: bool) -> None:
+        """发出 settle 事实；此后 RoleRuntime 才能放行下一张票。"""
+        await self._role_runtime.events.emit(
+            TurnSettled(
+                self.role_id,
+                self.token.turn_id,
+                self.state.phase,
+                completed=completed,
             )
         )

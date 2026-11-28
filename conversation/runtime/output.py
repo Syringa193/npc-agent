@@ -3,26 +3,32 @@
 OutputSink 由输出层实现，把中性响应转成游戏能懂的动作；OutputGateway 负责
 空输出跳过、交付失败补偿与观测事件。dispatch 被回合执行器同步 await：
 先完成先输出，交付即最终结果，失败只能补偿（OutputDispatchFailed 是补偿的
-观测入口）。文本与动作一样按回合原子交付。
+观测入口）。文本与动作属于同一 Turn 的逻辑输出，不承诺跨回合物理串行。
 """
 
 from __future__ import annotations
 
+import copy
 import itertools
 import logging
 from dataclasses import dataclass
 from typing import Protocol
 
 from conversation.actions import Action
-from conversation.events import EventStream
-from conversation.types import RoleResponse, TurnResult, TurnToken
+from conversation.event_stream import EventStream
+from conversation.role.types import TurnProduct, TurnToken
+from conversation.types import (
+    ActionDispatchError,
+    Effect,
+    GameResponse,
+    TurnResult,
+)
 from conversation.turn_events import (
     CompensationNeeded,
     OutputDispatchFailed,
     OutputDispatched,
     OutputQueued,
     OutputSkipped,
-    TurnCompleted,
 )
 
 log = logging.getLogger(__name__)
@@ -36,14 +42,24 @@ class TurnOutput:
     result: TurnResult
 
 
-class OutputSink(Protocol):
-    """对话层唯一的外部输出通道；输出层负责实现。
+@dataclass(frozen=True)
+class ResolvedTurnProduct:
+    """Runtime 已解析动作与效果、可提交交付的回合产物。"""
 
-    交付是原子的：一次 dispatch 就是最终结果，失败只能发补偿事实。
+    product: TurnProduct
+    response: GameResponse
+    effects: tuple[Effect, ...]
+
+
+class OutputSink(Protocol):
+    """对话层唯一的外部输出通道，一次 dispatch 逻辑交付一个 Turn。
+
+    实现可逐项 await，因此不承诺跨回合物理连续；中途失败应抛 ActionDispatchError，
+    携带已经确认的执行前缀，便于网关保留事实并补偿。
     """
 
     async def dispatch(
-        self, role_id: str, response: RoleResponse, turn_id: str = ""
+        self, role_id: str, response: GameResponse, turn_id: str = ""
     ) -> list[Action]:
         """把中性响应交给游戏，返回真正执行的动作。"""
         ...
@@ -70,7 +86,6 @@ class OutputGateway:
             await self._events.emit(
                 OutputSkipped(role_id, token.turn_id, "empty")
             )
-            await self._events.emit(TurnCompleted(role_id, result))
             return []
         output_id = f"out:{next(self._sequence)}"
         await self._events.emit(
@@ -85,6 +100,35 @@ class OutputGateway:
             executed = await self._output_sink.dispatch(
                 role_id, response, turn_id=token.turn_id
             )
+        except ActionDispatchError as exc:
+            log.exception("[%s] 输出交付失败", role_id)
+            executed = copy.deepcopy(list(exc.executed))
+            failed_action = copy.deepcopy(exc.failed_action)
+            result.executed = executed
+            await self._events.emit(
+                OutputDispatchFailed(
+                    output_id,
+                    role_id,
+                    token.turn_id,
+                    str(exc),
+                    tuple(copy.deepcopy(executed)),
+                    failed_action,
+                )
+            )
+            await self._events.emit(
+                CompensationNeeded(
+                    role_id=role_id,
+                    turn_id=token.turn_id,
+                    kind="output_failed",
+                    reason=str(exc),
+                    payload={
+                        "output_id": output_id,
+                        "executed": copy.deepcopy(executed),
+                        "failed_action": copy.deepcopy(failed_action),
+                    },
+                )
+            )
+            return executed
         except Exception as exc:
             log.exception("[%s] 输出交付失败", role_id)
             await self._events.emit(
@@ -92,19 +136,22 @@ class OutputGateway:
             )
             await self._events.emit(
                 CompensationNeeded(
-                    role_id,
-                    "output_failed",
-                    token.turn_id,
-                    str(exc),
-                    {"output_id": output_id},
+                    role_id=role_id,
+                    turn_id=token.turn_id,
+                    kind="output_failed",
+                    reason=str(exc),
+                    payload={"output_id": output_id},
                 )
             )
             result.executed = []
-            await self._events.emit(TurnCompleted(role_id, result))
             return []
         result.executed = executed
         await self._events.emit(
-            OutputDispatched(output_id, role_id, token.turn_id, tuple(executed))
+            OutputDispatched(
+                output_id,
+                role_id,
+                token.turn_id,
+                tuple(copy.deepcopy(executed)),
+            )
         )
-        await self._events.emit(TurnCompleted(role_id, result))
         return executed

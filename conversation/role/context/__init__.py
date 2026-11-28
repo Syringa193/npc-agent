@@ -1,30 +1,26 @@
-"""上下文组装子块：组装器与内置来源；contributor 契约在 role/types.py。"""
+"""上下文能力包：来源负责渲染，builder 负责排序组装与显式压缩相位。
 
-from conversation.role.types import ContextPolicy
+当前 trigger 始终位于消息尾部且不可被压缩删除；未注入 compactor 时不做裁剪，
+来源专属选项由各来源自己拥有。
+"""
+
+from conversation.role.types import ContextBuild
 
 from .builder import ContextBuilder
-from .contributors import (
-    DialogueHistory,
-    GameStateContributor,
-    RoleGoals,
-    RolePersona,
-    RoleSecrets,
-    SystemInstructions,
-    WorldLore,
-    default_contributors,
+from .compaction import (
+    CompactionReport,
+    CompactionRequest,
+    CompactionResult,
+    ContextCompactionError,
 )
 from .trigger import render_trigger
 
 __all__ = [
+    "CompactionReport",
+    "CompactionRequest",
+    "CompactionResult",
+    "ContextBuild",
     "ContextBuilder",
-    "ContextPolicy",
-    "DialogueHistory",
-    "GameStateContributor",
-    "RoleGoals",
-    "RolePersona",
-    "RoleSecrets",
-    "SystemInstructions",
-    "WorldLore",
-    "default_contributors",
+    "ContextCompactionError",
     "render_trigger",
 ]

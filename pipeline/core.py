@@ -7,28 +7,41 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 
 from conversation.actions import ActionRegistry, default_action_registry
-from conversation.events import EventStream
+from conversation.effects import EffectRegistry
+from conversation.event_stream import EventStream, EventStreamView
 from conversation.graph.topology import GraphTopology
-from conversation.plugins.tool_registry import ToolRegistry
-from conversation.role.context.builder import ContextBuilder
-from conversation.role.hooks import RoleHookAPI, RoleHooks
+from conversation.plugins.api import PluginAPI
+from conversation.tool_registry import ToolRegistry
+from conversation.role.hooks import RoleHookAPI
 from conversation.role.manager import RoleManager
-from conversation.role.profile import RoleProfile
-from conversation.role.provider.base import LLMProvider
+from conversation.role.protocols import (
+    ContextPipeline,
+    LLMProvider,
+    MemoryStrategy,
+    RoleHooksStack,
+    RoleStore,
+    ToolGateway,
+)
 from conversation.role.services import RoleServices
-from conversation.role.store.contracts import RoleRecord, RoleStore
-from conversation.role.types import RoleCard, RoleView
-from conversation.runtime import ConversationRuntime
-from conversation.types import (
+from conversation.role.types import (
+    HistoryEntry,
     REACT,
+    RoleCard,
+    RoleRecord,
+    RoleView,
+    default_role_update_registry,
+)
+from conversation.runtime import SingleRuntime
+from conversation.types import (
+    Activation,
     Effect,
     EffectReceipt,
-    EffectRegistry,
-    HistoryEntry,
-    ToolGateway,
+    PerceivedEvent,
+    StateUpdate,
     TurnResult,
 )
 from inbound.input_port import GameInputPort
@@ -38,12 +51,16 @@ from outbound.output_port import GameOutputPort
 
 
 class Pipeline:
-    """系统组合根：连接输入/输出适配器与对话层，不干涉对话语义。"""
+    """系统组合根：装配共享注册表、角色服务与 runtime，只做薄转发。
+
+    Pipeline 不解释剧情或世界语义，也不返回活 Role；外部统一通过门面方法传话，
+    具体准入、提交和交付仍由 SingleRuntime 负责。
+    """
 
     def __init__(
         self,
         llm_provider: LLMProvider,
-        context_builder: ContextBuilder,
+        context_builder: ContextPipeline,
         role_store: RoleStore,
         game_input: GameInputPort | None,
         game_output: GameOutputPort,
@@ -53,9 +70,16 @@ class Pipeline:
         llm_timeout_seconds: float | None = 20.0,
         topology: GraphTopology | None = None,
         tool_gateway: ToolGateway | None = None,
-        runtime_cls: type[ConversationRuntime] = ConversationRuntime,
+        runtime_cls: type[SingleRuntime] = SingleRuntime,
+        memory_strategy: MemoryStrategy | None = None,
+        hooks_factory: Callable[[RoleHooksStack | None], RoleHooksStack] | None = None,
     ) -> None:
-        """创建共享注册表、角色管理器、边界钩子与对话层 runtime。"""
+        """创建共享注册表、角色管理器、边界钩子与对话层 runtime。
+
+        action/effect/tool/role-update 注册表由全角色共享；每个角色通过工厂创建
+        独立 RoleServices 和 hooks。自定义 tool gateway 不自动获得 ToolRegistry
+        的 schema，只有默认 gateway 才同时作为 schema provider。
+        """
         self.events = EventStream()
         self.boundary = BoundaryHooks()
         self.dispatcher = ActionDispatcher(
@@ -63,23 +87,31 @@ class Pipeline:
             boundary=self.boundary,
             events=self.events,
         )
-        self.tools = tool_registry or ToolRegistry()
+        self.tools = tool_registry if tool_registry is not None else ToolRegistry()
         self.effects = EffectRegistry()
+        self.role_updates = default_role_update_registry()
         self.actions: ActionRegistry = default_action_registry()
         self.context_builder = context_builder
-        self.roles = RoleManager(role_store)
+        self.memory_strategy = memory_strategy
+        self._llm_provider = llm_provider
+        self._provider_closed = False
+        self.roles = RoleManager(
+            role_store,
+            hooks_factory=hooks_factory,
+        )
 
-        gateway = tool_gateway or self.tools
+        gateway = tool_gateway if tool_gateway is not None else self.tools
         self.roles.set_services_factory(
-            lambda role: RoleServices(
+            lambda role_id: RoleServices(
                 context=context_builder,
                 provider=llm_provider,
                 store=role_store,
-                hooks=RoleHooks(parent=self.roles.global_hooks),
+                hooks=self.roles.new_hooks(),
                 events=self.events,
                 effects=self.effects,
                 actions=self.actions,
-                role_view_provider=(
+                role_updates=self.role_updates,
+                game_view_provider=(
                     game_input.get_role_view
                     if game_input is not None
                     else lambda role_id: None
@@ -98,6 +130,7 @@ class Pipeline:
             roles=self.roles,
             effects=self.effects,
             action_registry=self.actions,
+            role_updates=self.role_updates,
             tool_registry=self.tools,
             game_input=game_input,
             state_update_handler=getattr(game_input, "apply_state_update", None),
@@ -108,7 +141,7 @@ class Pipeline:
         )
 
     # -- 插件装配 --------------------------------------------------------
-    def make_api(self):
+    def make_api(self) -> PluginAPI:
         """创建表层插件注册 API。"""
         return self.runtime.plugins.api()
 
@@ -120,15 +153,31 @@ class Pipeline:
 
     def interface_api(self) -> InterfaceAPI:
         """创建接口层插件注册 API。"""
-        return InterfaceAPI(events=self.events, boundary=self.boundary)
+        return InterfaceAPI(
+            events=EventStreamView(self.events), boundary=self.boundary
+        )
+
+    def register_inbound_handler(
+        self, event_type: type, handler: Callable
+    ) -> Callable[[], None]:
+        """注册自定义入站信号处理器，返回撤销函数。"""
+        return self.runtime.register_inbound_handler(event_type, handler)
 
     # -- 外部传话（event = 门面方法）-------------------------------------
-    async def submit(self, event) -> TurnResult | None:
+    async def submit(
+        self, event: PerceivedEvent | StateUpdate
+    ) -> TurnResult | None:
         """提交一个外部信号（PerceivedEvent / StateUpdate）。"""
         return await self.runtime.submit(event)
 
-    async def submit_batch(self, events: list) -> list[TurnResult | None]:
-        """提交一批外部信号并保持顺序。"""
+    async def submit_batch(
+        self, events: list[PerceivedEvent | StateUpdate]
+    ) -> list[TurnResult | None]:
+        """按输入顺序提交外部信号，但不串行化角色执行。
+
+        批次只保证门面调用顺序，不创建批次屏障；StateUpdate 与 PerceivedEvent
+        仍走各自边界路径，角色之间默认并行。
+        """
         return await self.runtime.submit_batch(events)
 
     async def perceive_role(
@@ -138,7 +187,7 @@ class Pipeline:
         *,
         source_id: str | None = None,
         intent: str = REACT,
-        can_activate: bool = True,
+        activation: Activation = Activation.AUTO,
         meta: dict | None = None,
     ) -> TurnResult | None:
         """把开放感知载荷交给角色。"""
@@ -147,15 +196,13 @@ class Pipeline:
             payload,
             source_id=source_id,
             intent=intent,
-            can_activate=can_activate,
+            activation=activation,
             meta=meta,
         )
 
-    async def open_role(
-        self, profile: RoleProfile | RoleCard
-    ) -> RoleView:
+    async def open_role(self, card: RoleCard) -> RoleView:
         """打开角色并返回只读视图快照。"""
-        return await self.runtime.open_role(profile)
+        return await self.runtime.open_role(card)
 
     async def close_role(self, role_id: str, reason: str = "") -> None:
         """关闭角色（先取消工作再归档）。"""
@@ -178,7 +225,11 @@ class Pipeline:
         await self.runtime.cancel_role(role_id, reason)
 
     async def deliver_effect(self, effect: Effect) -> EffectReceipt:
-        """投递一条效果（可信入口）并返回受理回执。"""
+        """通过唯一 effect 入口投递可信命令，并返回受理回执。
+
+        accepted 只表示目标 handler 受理，不保证激活或完成回合；自目标在投递
+        入口拒绝，Turn 内发送使用 runtime 的 wait=False 路径避免跨回合同步阻塞。
+        """
         return await self.runtime.deliver_effect(effect)
 
     async def initiate_role(
@@ -186,16 +237,6 @@ class Pipeline:
     ) -> TurnResult | None:
         """让角色尝试主动发起一次回合。"""
         return await self.runtime.initiate_role(role_id, goal, meta=meta)
-
-    async def wait_idle(self) -> None:
-        """等待对话层全部工作结束。"""
-        await self.runtime.wait_idle()
-
-    def register_inbound_handler(
-        self, event_type: type, handler: Callable
-    ) -> Callable[[], None]:
-        """注册自定义入站信号处理器，返回撤销函数。"""
-        return self.runtime.register_inbound_handler(event_type, handler)
 
     # -- 只读查询 --------------------------------------------------------
     def get_role_view(self, role_id: str) -> RoleView | None:
@@ -222,3 +263,24 @@ class Pipeline:
             **self.runtime.snapshot(),
             "plugins": self.runtime.plugins.capabilities(),
         }
+
+    async def wait_idle(self) -> None:
+        """等待对话层全部工作结束。"""
+        await self.runtime.wait_idle()
+
+    async def close(self, reason: str = "pipeline_closed") -> None:
+        """先关闭对话 runtime，再关闭组合根拥有的 provider。
+
+        插件 API 与预设资源由各自装配句柄管理；provider 没有 close 时跳过，
+        close 同步或异步均可，重复关闭不会再次执行。
+        """
+        try:
+            await self.runtime.close(reason)
+        finally:
+            if not self._provider_closed:
+                close = getattr(self._llm_provider, "close", None)
+                if close is not None:
+                    result = close()
+                    if inspect.isawaitable(result):
+                        await result
+                self._provider_closed = True

@@ -1,24 +1,20 @@
-"""本地 JSON 存档实现：每个角色一个文件，写入原子化。
+"""本地 JSON 角色存档：每角色一个文件，原子写入并校验版本。
 
-形如 {"version", "saved_at", "history"}；接真实游戏时
-换成存档系统实现，其余层无感。写入走通用原子 JSON 工具，路径由安全键
-生成；版本迁移入口留在 `_migrate`，格式升级时在这里逐级转换。
+记录形如 version/saved_at/history，路径由安全键生成。当前设计只接受当前
+版本，不提供旧 Message 格式兼容迁移；自定义游戏存档可实现同一 RoleStore 合同。
 """
 
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
-from conversation.role.store.contracts import (
-    ROLE_RECORD_VERSION,
-    RoleRecord,
-)
 from conversation.role.store.json_file import (
     StoreKeyError,
     atomic_write_json,
     read_json,
     safe_key,
 )
-from conversation.types import HistoryEntry
+from conversation.role.types import ROLE_RECORD_VERSION, HistoryEntry, RoleRecord
 
 
 class JsonRoleStore:
@@ -33,13 +29,51 @@ class JsonRoleStore:
         """把角色 id 映射成安全文件名。"""
         return self._dir / f"{safe_key(role_id)}.json"
 
-    def _migrate(self, data: dict, version: int) -> dict:
-        """旧格式升级入口；当前所有历史版本共享 history 结构。"""
-        if version > ROLE_RECORD_VERSION:
+    def _validate_version(self, version: int) -> None:
+        """校验存档版本；当前设计不提供旧格式兼容迁移。"""
+        if version != ROLE_RECORD_VERSION:
             raise ValueError(
-                f"存档版本 {version} 高于当前支持版本 {ROLE_RECORD_VERSION}"
+                f"不支持角色存档版本 {version}，当前版本为 {ROLE_RECORD_VERSION}"
             )
-        return data
+
+    @staticmethod
+    def _parse_history(path: Path, value: object) -> list[HistoryEntry]:
+        """解析并校验带严格递增 seq 的历史列表。
+
+        kind 必须非空，payload/meta 必须为对象，source_id 只能是字符串或 None；
+        bool 不算合法 seq。当前版本不迁移旧格式，任何损坏都拒绝整份存档。
+        """
+        if not isinstance(value, list):
+            raise ValueError(f"角色存档 history 必须是数组: {path}")
+        history: list[HistoryEntry] = []
+        previous_seq = 0
+        for index, item in enumerate(value):
+            if not isinstance(item, dict):
+                raise ValueError(f"角色存档历史项必须是对象: {path}#{index}")
+            kind = item.get("kind")
+            if not isinstance(kind, str) or not kind:
+                raise ValueError(f"角色存档历史项缺少 kind: {path}#{index}")
+            payload = item.get("payload", {})
+            meta = item.get("meta", {})
+            if not isinstance(payload, dict) or not isinstance(meta, dict):
+                raise ValueError(f"角色存档 payload/meta 必须是对象: {path}#{index}")
+            source_id = item.get("source_id")
+            if source_id is not None and not isinstance(source_id, str):
+                raise ValueError(f"角色存档 source_id 必须是字符串: {path}#{index}")
+            seq = item.get("seq")
+            if isinstance(seq, bool) or not isinstance(seq, int) or seq <= previous_seq:
+                raise ValueError(f"角色存档 seq 必须严格递增: {path}#{index}")
+            history.append(
+                HistoryEntry(
+                    kind,
+                    dict(payload),
+                    source_id=source_id,
+                    meta=dict(meta),
+                    seq=seq,
+                )
+            )
+            previous_seq = seq
+        return history
 
     def load(self, role_id: str) -> RoleRecord:
         """读取角色历史；文件缺失时返回空记录。"""
@@ -50,22 +84,17 @@ class JsonRoleStore:
         if not isinstance(data, dict):
             raise ValueError(f"角色存档格式错误: {path}")
         version = int(data.get("version", 0))
-        data = self._migrate(data, version)
+        self._validate_version(version)
+        saved_at = data.get("saved_at")
+        if saved_at is not None and not isinstance(saved_at, (int, float)):
+            raise ValueError(f"角色存档 saved_at 必须是数字: {path}")
         return RoleRecord(
-            history=[
-                HistoryEntry(
-                    item["kind"],
-                    dict(item.get("payload") or {}),
-                    source_id=item.get("source_id"),
-                    meta=dict(item.get("meta") or {}),
-                )
-                for item in data.get("history", [])
-            ],
-            version=version or ROLE_RECORD_VERSION,
-            saved_at=data.get("saved_at"),
+            history=self._parse_history(path, data.get("history", [])),
+            version=version,
+            saved_at=saved_at,
         )
 
-    def save(self, role_id: str, history: list[HistoryEntry]) -> None:
+    def save(self, role_id: str, history: Sequence[HistoryEntry]) -> None:
         """原子写入角色历史与版本信息。"""
         atomic_write_json(
             self._path(role_id),
@@ -78,6 +107,7 @@ class JsonRoleStore:
                         "payload": entry.payload,
                         "source_id": entry.source_id,
                         "meta": entry.meta,
+                        "seq": entry.seq,
                     }
                     for entry in history
                 ],

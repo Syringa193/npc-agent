@@ -1,4 +1,4 @@
-"""灰港 Act 1 的完整链路：游戏状态 → 感知 → runtime → memory → 输出 → 游戏状态。
+"""灰港五幕完整链路：游戏状态 → 感知 → runtime → memory → 输出 → 游戏状态。
 
 不是测试夹具的“手写视图”版本，而是游戏侧自己的 director：
 - GreyhavenGame 实现 GameInputPort / GameOutputPort，持有世界真相、角色位置、
@@ -20,17 +20,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from conversation.role import RoleProfile
 from conversation.role.context.builder import ContextBuilder
-from conversation.role.context.contributors import default_contributors
-from conversation.role.store import JsonRoleStore
+from conversation.role.context.compaction import compact_characters
+from conversation.role.context.sources import dialogue_sources
+from conversation.role.store.json_store import JsonRoleStore
 from inbound import EngineEvent, direct_event
 from pipeline import Pipeline, install_preset
 from tests.support.assets import load_role_cards, load_world
 from conversation.actions import Say
-from conversation.plugins.defaults.default_actions import Emote, MoveTo
-from conversation.types import Effect, PerceivedEvent, REPLY
-from conversation.types import LLMRequest, LLMResponse
+from outbound.output_port import ActionResult
+from conversation.actions import Emote, MoveTo
+from conversation.role.types import LLMRequest, LLMResponse, REPLY
+from conversation.types import Activation, Effect, PerceivedEvent
 
 STORY = Path(__file__).resolve().parent.parent / "content" / "greyhaven"
 SECRET = "我看见镇长把塔钥匙交给了塞拉斯。"
@@ -261,21 +262,21 @@ class GreyhavenGame:
         self.state.update(updates)
 
     # -- GameOutputPort ------------------------------------------------
-    async def execute(self, role_id: str, action: Any) -> bool:
-        """执行动作并记录到游戏侧回执；非法移动返回 False。"""
+    async def execute(self, role_id: str, action: Any) -> ActionResult:
+        """执行动作并返回带原因的结构化回执。"""
         if isinstance(action, Say):
             self.received.append((role_id, action))
-            return True
+            return ActionResult(True)
         if isinstance(action, Emote):
             self.received.append((role_id, action))
-            return True
+            return ActionResult(True)
         if isinstance(action, MoveTo):
             if action.target not in self.state["locations"]:
-                return False
+                return ActionResult(False, "invalid_target")
             self.state["role_locations"][role_id] = action.target
             self.received.append((role_id, action))
-            return True
-        return False
+            return ActionResult(True)
+        return ActionResult(False, "unsupported_action")
 
     # -- 游戏侧状态操作 ------------------------------------------------
     def move_player(self, location: str) -> None:
@@ -471,7 +472,7 @@ class GreyhavenInputAdapter:
                 payload=dict(event.payload),
                 source_id=event.source_id,
                 intent=event.intent,
-                can_activate=event.can_activate,
+                activation=event.activation,
                 meta=dict(event.meta),
             )
             for role_id in targets
@@ -525,6 +526,7 @@ class GreyhavenDirector:
                 "salience": salience,
             },
             intent=REPLY,
+            activation=Activation.AUTO,
         )
         return await self.pipeline.submit_batch(self.adapter.adapt(event))
 
@@ -535,6 +537,7 @@ class GreyhavenDirector:
             source_id="world",
             audience="all",
             payload={"kind": "world_change", "text": text, "salience": 1.0},
+            activation=Activation.AUTO,
         )
         perceived = self.adapter.adapt(event)
         for item in perceived:
@@ -627,6 +630,7 @@ class GreyhavenDirector:
                     "salience": 1.0,
                 },
                 source_id="world",
+                activation=Activation.AUTO,
             ),
             PerceivedEvent(
                 "eileen",
@@ -636,6 +640,7 @@ class GreyhavenDirector:
                     "salience": 0.8,
                 },
                 source_id="world",
+                activation=Activation.AUTO,
             ),
             PerceivedEvent(
                 "vera",
@@ -645,6 +650,7 @@ class GreyhavenDirector:
                     "salience": 0.8,
                 },
                 source_id="rumor",
+                activation=Activation.AUTO,
             ),
             PerceivedEvent(
                 "thomas",
@@ -654,6 +660,7 @@ class GreyhavenDirector:
                     "salience": 0.8,
                 },
                 source_id="rumor",
+                activation=Activation.AUTO,
             ),
         ]
         return await self.pipeline.submit_batch(perceived)
@@ -1147,8 +1154,8 @@ async def build_greyhaven(
     content_dir = Path(content_dir)
     world = load_world(content_dir)
     cards = load_role_cards(content_dir)
-    builder = ContextBuilder()
-    for contributor in default_contributors(world["lore"]):
+    builder = ContextBuilder(compactor=compact_characters)
+    for contributor in dialogue_sources(world["lore"]):
         builder.register(contributor)
     game = GreyhavenGame({card.id: card.name for card in cards}, world)
     pipeline = Pipeline(
@@ -1160,7 +1167,7 @@ async def build_greyhaven(
     )
     stack = install_preset(pipeline, memory_store=memory_store)
     for card in cards:
-        await pipeline.open_role(RoleProfile.from_card(card))
+        await pipeline.open_role(card)
     return GreyhavenHarness(
         pipeline=pipeline,
         game=game,
@@ -1205,6 +1212,15 @@ async def run() -> dict:
         # Act 5：余波、角色演化、最终对话
         epilogue = await h.director.act5_epilogue()
         final_state = h.game.get_world_state()
+
+    if not (
+        act4_state["flags"]["town_saved"]
+        and act4_state["flags"]["beacon_lit"]
+        and act3_state["flags"]["aldric_confessed"]
+        and act3_state["flags"]["silas_defeated"]
+        and not act4_state["dead"]
+    ):
+        raise AssertionError("灰港五幕主路径未达到镇子得救、认罪与无死亡验收")
 
     return {
         "act1": {

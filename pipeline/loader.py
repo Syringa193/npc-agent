@@ -13,6 +13,8 @@
 
 import importlib.util
 import logging
+import sys
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -22,7 +24,12 @@ log = logging.getLogger(__name__)
 
 
 class PluginLoader:
-    """最小插件加载器：导入、两阶段激活、失败隔离与逆序卸载。"""
+    """最小插件加载器：两阶段导入/激活、失败隔离与逆序 teardown。
+
+    先导入全部模块，再按输入顺序 setup，避免 setup 期间触发后续模块导入；
+    UUID 模块名支持 dataclass 等 sys.modules 反射。每个插件独占 API，setup 失败
+    立即关闭该 API。close 只停用与撤销注册，不卸载 sys.modules，也不提供热重载。
+    """
 
     def __init__(
         self,
@@ -42,47 +49,57 @@ class PluginLoader:
         return self.load_files([path]) == 1
 
     def load_files(self, paths: list[str | Path]) -> int:
-        """导入并激活一批插件，返回成功数量。"""
-        staged: list[tuple[Path, object]] = []
+        """导入并激活一批插件，返回成功数量。
+
+        导入失败或缺少 setup 的模块不进入第二阶段；setup 失败只关闭该插件独立
+        API，不影响已加载插件。模块执行前先注册 sys.modules，失败时清理残片。
+        """
+        staged: list[tuple[Path, str, object]] = []
         for raw in paths:
             path = Path(raw)
+            module_name = f"npc_plugin_{path.stem}_{uuid.uuid4().hex}"
             try:
-                spec = importlib.util.spec_from_file_location(
-                    f"npc_plugin_{path.stem}_{len(staged)}", path
-                )
+                spec = importlib.util.spec_from_file_location(module_name, path)
                 if spec is None or spec.loader is None:
                     raise ImportError(f"无法加载插件: {path}")
                 module = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = module
                 spec.loader.exec_module(module)
             except Exception:
+                sys.modules.pop(module_name, None)
                 log.exception("插件导入失败（已跳过）: %s", path)
                 continue
             if not callable(getattr(module, "setup", None)):
+                sys.modules.pop(module_name, None)
                 log.warning("插件没有 setup(api)，已跳过: %s", path)
                 continue
-            staged.append((path, module))
+            staged.append((path, module_name, module))
 
         loaded = 0
-        for path, module in staged:
+        for path, module_name, module in staged:
             kind = getattr(module, "PLUGIN_KIND", "surface")
             if kind == "role":
                 if self._role_api_factory is None:
+                    sys.modules.pop(module_name, None)
                     log.warning("角色钩子插件没有 role_api_factory，已跳过: %s", path)
                     continue
                 api = self._role_api_factory()
             elif kind == "interface":
                 if self._interface_api_factory is None:
+                    sys.modules.pop(module_name, None)
                     log.warning("接口插件没有 interface_api_factory，已跳过: %s", path)
                     continue
                 api = self._interface_api_factory()
             elif kind == "surface":
                 api = self._api_factory()
             else:
+                sys.modules.pop(module_name, None)
                 log.warning("未知插件类型 %r，已跳过: %s", kind, path)
                 continue
             try:
                 module.setup(api)
             except Exception:
+                sys.modules.pop(module_name, None)
                 log.exception("插件 setup 失败（已跳过）: %s", path)
                 api.close()
                 continue
@@ -109,7 +126,11 @@ class PluginLoader:
         return len(self._modules)
 
     def close(self) -> None:
-        """逆序执行 teardown 并撤销每个插件的注册。"""
+        """逆序执行 teardown 并撤销每个插件的注册。
+
+        teardown 异常隔离后仍关闭对应 API；这里的“卸载”只停止插件行为，不删除
+        sys.modules 或回滚模块导入产生的进程级副作用。
+        """
         for module, api in reversed(self._modules):
             teardown = getattr(module, "teardown", None)
             if callable(teardown):

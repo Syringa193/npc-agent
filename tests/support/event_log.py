@@ -11,7 +11,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from conversation.events import EventStream
+from conversation.event_stream import EventStream
 from conversation.turn_events import TURN_EVENTS
 
 

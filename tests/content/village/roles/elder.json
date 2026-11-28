@@ -30,7 +30,7 @@
     "* 橡叔抚着胡须，望向远方。",
     "* 橡叔轻轻咳嗽了一声，示意你稍等。"
   ],
-  "intake": {
+  "activation": {
     "threshold": 0.5,
     "cooldown_seconds": 5.0
   }

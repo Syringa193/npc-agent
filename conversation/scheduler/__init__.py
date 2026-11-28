@@ -1,13 +1,10 @@
-"""scheduler：调度策略（纯调度域，不依赖 role/graph）。
+"""scheduler：单角色 FIFO + N 槽核心与可选多角色规则。
 
-- scheduler.py：单 FIFO + N 匿名槽的调度器；
-- rules.py：SchedulerRule（ORDER + READY）与默认纯 FIFO 规则；
-- TurnRequest 在 conversation/types.py（节点↔调度器合同）。
-
-激活决策由 runtime 节点做出；scheduler 只接收 TurnRequest 并发放执行许可。
+Scheduler 只消费 AdmissionTicket 并发放执行许可，不决定激活或创建 Turn；默认
+FIFO/全部就绪。causal/priority/serial 是显式装配的正交策略，单角色运行时不加载。
 """
 
-from conversation.types import TurnRequest
+from conversation.types import AdmissionTicket
 
 from .rules import (
     CompositeRule,
@@ -25,5 +22,5 @@ __all__ = [
     "SchedulerOrder",
     "SchedulerReadiness",
     "SchedulerRule",
-    "TurnRequest",
+    "AdmissionTicket",
 ]

@@ -8,8 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from conversation.graph import GraphTopology
-from conversation.plugins.defaults.edge_permissions import parse_permission
+from conversation.graph import Edge, GraphTopology, parse_permission
 
 
 def permissions_from_cards(cards: list[Any]) -> dict[tuple[str, str], dict]:
@@ -45,10 +44,10 @@ class ChannelPlan:
 
     def add(self, source: str, target: str, **config: Any) -> None:
         """同时添加边与权限条目。"""
-        self.topology.add_edge(source, target)
+        self.topology.edges.add_edge(Edge(source, target))
         self.permissions[(source, target)] = parse_permission(config)
 
     def remove(self, source: str, target: str) -> None:
         """同时移除边与权限条目。"""
-        self.topology.remove_edge(source, target)
+        self.topology.edges.remove_edge(source, target)
         self.permissions.pop((source, target), None)

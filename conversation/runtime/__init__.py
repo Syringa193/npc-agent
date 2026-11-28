@@ -1,9 +1,9 @@
 """runtime：对话层执行机制（门面、节点外壳、回合执行、输出、视图）。
 
-合同模块在 conversation 根（types/actions/turn_events/events/hook_bus）；
-本包是运行时实现，适配器与插件不可 import（TYPE_CHECKING 纯类型标注除外）。
+本包拥有门面、准入账本、Turn、输出和只读投影；activation 虽为默认策略，仍通过
+PluginAPI 注册。适配器与插件不得 import 本实现包，纯类型标注除外。
 """
 
-from .runtime import ConversationRuntime
+from .runtime import SingleRuntime
 
-__all__ = ["ConversationRuntime"]
+__all__ = ["SingleRuntime"]

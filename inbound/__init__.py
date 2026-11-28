@@ -5,6 +5,7 @@
 """
 
 from .adapters import (
+    AudienceResolver,
     BroadcastAdapter,
     EngineEvent,
     InputAdapter,
@@ -18,6 +19,7 @@ __all__ = [
     "GameInputPort",
     "StateUpdatePort",
     "WorldStatePort",
+    "AudienceResolver",
     "InputAdapter",
     "EngineEvent",
     "BroadcastAdapter",

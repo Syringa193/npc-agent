@@ -12,35 +12,39 @@ from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from conversation.types import TurnRequest
+    from conversation.types import AdmissionTicket
 
 log = logging.getLogger(__name__)
 
-SchedulerOrder = Callable[[list["TurnRequest"]], list["TurnRequest"]]
-SchedulerReadiness = Callable[["TurnRequest"], bool]
+SchedulerOrder = Callable[[list["AdmissionTicket"]], list["AdmissionTicket"]]
+SchedulerReadiness = Callable[["AdmissionTicket"], bool]
 
 
 @runtime_checkable
 class SchedulerRule(Protocol):
     """调度规则协议：排序 + 就绪判定。"""
 
-    def order(self, requests: list["TurnRequest"]) -> list["TurnRequest"]:
-        """返回排队请求的派发候选顺序。"""
+    def order(
+        self, tickets: list["AdmissionTicket"]
+    ) -> list["AdmissionTicket"]:
+        """返回排队票的派发候选顺序。"""
         ...
 
-    def is_ready(self, request: "TurnRequest") -> bool:
-        """判断一个请求此刻是否就绪（可否派发）。"""
+    def is_ready(self, ticket: "AdmissionTicket") -> bool:
+        """判断一张票此刻是否就绪（可否派发）。"""
         ...
 
 
 class FifoRule:
     """默认规则：按全局回合序号 FIFO，全部就绪。"""
 
-    def order(self, requests: list["TurnRequest"]) -> list["TurnRequest"]:
+    def order(
+        self, tickets: list["AdmissionTicket"]
+    ) -> list["AdmissionTicket"]:
         """按 turn_seq 排序。"""
-        return sorted(requests, key=lambda r: r.token.turn_seq)
+        return sorted(tickets, key=lambda r: r.token.turn_seq)
 
-    def is_ready(self, request: "TurnRequest") -> bool:
+    def is_ready(self, ticket: "AdmissionTicket") -> bool:
         """默认全部就绪。"""
         return True
 
@@ -57,9 +61,11 @@ class CompositeRule:
         self._orders = list(orders)
         self._readiness = list(readiness)
 
-    def order(self, requests: list["TurnRequest"]) -> list["TurnRequest"]:
+    def order(
+        self, tickets: list["AdmissionTicket"]
+    ) -> list["AdmissionTicket"]:
         """先 FIFO，再按注册顺序应用各个稳定排序策略。"""
-        ordered = sorted(requests, key=lambda request: request.token.turn_seq)
+        ordered = sorted(tickets, key=lambda ticket: ticket.token.turn_seq)
         for order in self._orders:
             try:
                 ordered = order(ordered)
@@ -67,11 +73,11 @@ class CompositeRule:
                 log.exception("调度排序策略失败（保留当前顺序）")
         return ordered
 
-    def is_ready(self, request: "TurnRequest") -> bool:
+    def is_ready(self, ticket: "AdmissionTicket") -> bool:
         """全部就绪策略通过才允许派发；异常按未就绪处理。"""
         for readiness in self._readiness:
             try:
-                if not readiness(request):
+                if not readiness(ticket):
                     return False
             except Exception:
                 log.exception("调度就绪策略失败（请求保持持留）")

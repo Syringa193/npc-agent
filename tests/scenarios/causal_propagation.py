@@ -1,7 +1,7 @@
 """传播与有序专项场景（新机制，全离线）。
 
 演示三件事：
-- 延迟合并：忙节点收到非紧急影响时不打断，当前回合提交后经 activate 重提交，
+- 延迟合并：忙节点收到非紧急影响时不打断，当前回合提交后AUTO 激活进入 pending，
   新回合因“观察入历史”自然看到之前的信息（软 steer）；
 - 改图对账：传播途中砍边，影响插件返回受影响目标，runtime 取消其提交前回合；
 - 深度预算：互等边不死锁，传播插件的 max_depth 收口循环。
@@ -10,10 +10,9 @@
 import asyncio
 import tempfile
 
-from conversation.plugins.defaults.edge_permissions import parse_permission
 from inbound import direct_event
-from conversation.types import Effect
-from conversation.types import LLMRequest, LLMResponse
+from conversation.types import Activation, Effect
+from conversation.role.types import LLMRequest, LLMResponse
 from conversation.turn_events import TurnAborted, TurnCompleted
 
 from tests.support.harness import build
@@ -76,19 +75,23 @@ async def deferred_merge() -> dict:
             h.pipeline.submit(direct_event("blacksmith", {"text": "占住这一轮"}))
         )
         await provider.started.wait()
-        # 非紧急影响在忙时被缓冲（不打断），提交后重提交。
-        await h.pipeline.deliver_effect(
-            Effect(
-                source_id="elder",
-                target_id="blacksmith",
-                kind="speech",
-                data={"text": "村北有光"},
-                activate=True,
+        # 非紧急影响在忙时被缓冲（不打断），settle 后出票，观察自然合并。
+        speech = asyncio.create_task(
+            h.pipeline.deliver_effect(
+                Effect(
+                    source_id="elder",
+                    target_id="blacksmith",
+                    kind="speech",
+                    data={"text": "村北有光"},
+                    activation=Activation.AUTO,
+                )
             )
         )
+        await asyncio.sleep(0.05)
         assert provider.calls == 1, provider.calls
         provider.release.set()
         await seed
+        await speech
         await h.pipeline.wait_idle()
 
         assert provider.calls == 2, provider.calls
@@ -164,11 +167,11 @@ async def depth_budget() -> dict:
     with tempfile.TemporaryDirectory() as d:
         provider = AlwaysSpeak()
         h = await build(provider, save_dir=d, graph_edit=_mutual)
-        h.edge_permissions._permissions[("elder", "blacksmith")] = parse_permission(
-            {"can_activate": True}
+        h.routing.set_permission(
+            "elder", "blacksmith", {"can_activate": True}
         )
-        h.edge_permissions._permissions[("blacksmith", "elder")] = parse_permission(
-            {"can_activate": True}
+        h.routing.set_permission(
+            "blacksmith", "elder", {"can_activate": True}
         )
         await asyncio.wait_for(
             h.pipeline.submit_batch([direct_event("elder", {"text": "甲"})]),

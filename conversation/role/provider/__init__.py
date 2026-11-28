@@ -1,18 +1,19 @@
-"""LLM provider 适配子块：agent 循环只依赖 LLMProvider 协议。
+"""LLM provider 适配子域：agent 循环只依赖 LLMProvider 协议。
 
-判断器（DecisionProvider 等）是可选默认组件，见
-conversation/plugins/defaults/decision.py，不在核心。
+MockProvider 提供离线规则替身；OpenAICompatProvider 按需导入 SDK；
+RetryingProvider 负责分类重试；RoutingProvider 只在单次请求边界选择模型。
+判断器等语义组件不属于本子域。
 """
 
-from .base import LLMProvider
 from .mock import MockProvider
 from .openai_compat import OpenAICompatProvider
 from .retry import RetryingProvider, is_retryable
+from .model_routing import RoutingProvider
 
 __all__ = [
-    "LLMProvider",
     "MockProvider",
     "OpenAICompatProvider",
     "RetryingProvider",
+    "RoutingProvider",
     "is_retryable",
 ]

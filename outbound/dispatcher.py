@@ -1,24 +1,27 @@
-"""动作分发：中性响应 -> 游戏行为。
+"""动作分发：把 Runtime 已解析的 GameResponse 逐项交给游戏执行。
 
-每个动作先过 gate 钩子（可被插件否决，fail-closed），
-再交给游戏侧执行（游戏负责合理性检查：能不能走到、物品在不在）。
-LLM 输出是不可信输入，永远不能绕过这两道检查直接驱动游戏。
+每个动作先过 fail-closed 边界闸门，再过游戏侧合理性检查；文本 say 也包装为
+Say Action 走同一路径。分发不承诺批次原子性，拒绝项继续，执行异常向上传播。
 """
 
 import logging
 
+from conversation.actions import Action, Say
+from conversation.event_stream import EventStream
+from conversation.types import ActionDispatchError, GameResponse
+from conversation.turn_events import ActionExecuted, ActionRejected
 from interfaces import ActionContext, BoundaryHooks
 from outbound.output_port import GameOutputPort
-from conversation.actions import Action, Say
-from conversation.events import EventStream
-from conversation.types import RoleResponse
-from conversation.turn_events import ActionExecuted, ActionRejected
 
 log = logging.getLogger(__name__)
 
 
 class ActionDispatcher:
-    """把中性响应拆成动作，经过闸门后交给游戏执行。"""
+    """把中性响应拆成动作，经过闸门后交给游戏执行。
+
+    say 先包装为 Say，再按响应动作顺序逐项 gate→execute→事件；gate 拒绝继续
+    后续动作，游戏拒绝记录原因，异常不吞掉。返回真正执行的 Action 列表。
+    """
 
     def __init__(
         self,
@@ -32,7 +35,7 @@ class ActionDispatcher:
         self._events = events
 
     async def dispatch(
-        self, role_id: str, response: RoleResponse, turn_id: str = ""
+        self, role_id: str, response: GameResponse, turn_id: str = ""
     ) -> list[Action]:
         """依次检查并执行 say 与响应动作，返回实际执行项。"""
         planned: list[Action] = []
@@ -46,17 +49,45 @@ class ActionDispatcher:
                 ActionContext(role_id, action)
             ):
                 await self._events.emit(
-                    ActionRejected(role_id, action, by="gate", turn_id=turn_id)
+                    ActionRejected(
+                        role_id=role_id,
+                        turn_id=turn_id,
+                        action=action,
+                        by="gate",
+                    )
                 )
-                continue  # 被闸门否决
-            if await self._game_output.execute(role_id, action):
+                continue
+            try:
+                outcome = await self._game_output.execute(role_id, action)
+            except Exception as exc:
+                raise ActionDispatchError(
+                    str(exc), executed=tuple(executed), failed_action=action
+                ) from exc
+            if outcome.ok:
                 executed.append(action)
                 await self._events.emit(
-                    ActionExecuted(role_id, action, turn_id=turn_id)
+                    ActionExecuted(
+                        role_id=role_id,
+                        turn_id=turn_id,
+                        action=action,
+                        handle=outcome.handle,
+                        data=dict(outcome.data),
+                    )
                 )
             else:
-                log.warning("[%s] 游戏侧拒绝动作: %r", role_id, action)
+                log.warning(
+                    "[%s] 游戏侧拒绝动作: %r（%s）",
+                    role_id,
+                    action,
+                    outcome.reason,
+                )
                 await self._events.emit(
-                    ActionRejected(role_id, action, by="game", turn_id=turn_id)
+                    ActionRejected(
+                        role_id=role_id,
+                        turn_id=turn_id,
+                        action=action,
+                        by="game",
+                        reason=outcome.reason,
+                    )
                 )
         return executed

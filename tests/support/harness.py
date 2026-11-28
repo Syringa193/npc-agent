@@ -5,20 +5,24 @@ from pathlib import Path
 from typing import Callable
 
 from conversation.role.context.builder import ContextBuilder
-from conversation.role.context.contributors import default_contributors
-from conversation.graph import EdgeSet, GraphTopology
-from conversation.role.provider.base import LLMProvider
+from conversation.role.context.compaction import compact_characters
+from conversation.role.context.sources import dialogue_sources
+from conversation.role.context.state import RoleStateContributor
+from conversation.graph import (
+    ChannelRouting,
+    EdgeSet,
+    GraphTopology,
+)
+from conversation.role.protocols import LLMProvider
 from conversation.role.provider.mock import MockProvider
-from conversation.role import RoleProfile
-from conversation.role.store import JsonRoleStore
-from conversation.runtime import ConversationRuntime
+from conversation.role.store.json_store import JsonRoleStore
+from conversation.runtime import SingleRuntime
 from pipeline import Pipeline, PresetStack, install_preset
 from pipeline.channels import ChannelPlan
-from conversation.plugins.defaults.edge_permissions import EdgePermissionsPlugin
 from tests.support.assets import load_role_cards, load_world
 from tests.support.text_game import TextGame
-from conversation.events import EventStream
-from conversation.types import ToolCall, ToolResult
+from conversation.event_stream import EventStreamView
+from conversation.role.types import ToolCall, ToolResult
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -51,14 +55,15 @@ class Harness:
     """场景装配结果：管线、游戏、默认栈与共享组件。"""
 
     pipeline: Pipeline
+    store: JsonRoleStore
     provider: LLMProvider
     stack: PresetStack
     game: TextGame
-    events: EventStream
+    events: EventStreamView
     graph: GraphTopology
     edges: EdgeSet
     cards: list
-    edge_permissions: EdgePermissionsPlugin
+    routing: ChannelRouting
 
 
 async def build(
@@ -66,7 +71,7 @@ async def build(
     *,
     save_dir: str | Path,
     content_dir: str | Path | None = None,
-    intake_overrides: dict[str, dict] | None = None,
+    activation_overrides: dict[str, dict] | None = None,
     graph_edit: Callable[[ChannelPlan], None] | None = None,
     max_concurrent_turns: int = 4,
     decision_provider=None,
@@ -81,23 +86,24 @@ async def build(
     )
     world = load_world(root)
     cards = load_role_cards(root)
-    if intake_overrides:
+    if activation_overrides:
         cards = [
             replace(
                 card,
                 plugin_config={
                     **card.plugin_config,
-                    "intake": intake_overrides.get(
-                        card.id, card.plugin_config.get("intake", {})
+                    "activation": activation_overrides.get(
+                        card.id, card.plugin_config.get("activation", {})
                     ),
                 },
             )
             for card in cards
         ]
 
-    builder = ContextBuilder()
-    for contributor in default_contributors(world["lore"]):
+    builder = ContextBuilder(compactor=compact_characters)
+    for contributor in dialogue_sources(world["lore"]):
         builder.register(contributor)
+    builder.register(RoleStateContributor())
 
     channels = ChannelPlan.from_cards(cards)
     if graph_edit is not None:
@@ -108,39 +114,48 @@ async def build(
         {card.id: card.name for card in cards}, world.get("initial_state")
     )
     provider = provider or MockProvider()
+    store = JsonRoleStore(Path(save_dir))
     pipeline = Pipeline(
         llm_provider=provider,
         context_builder=builder,
-        role_store=JsonRoleStore(Path(save_dir)),
+        role_store=store,
         game_input=game,
         game_output=game,
         topology=graph,
         tool_gateway=GameToolGateway(game),
         max_concurrent_turns=max_concurrent_turns,
-        runtime_cls=runtime_cls or ConversationRuntime,
+        runtime_cls=runtime_cls or SingleRuntime,
     )
     stack = install_preset(pipeline, memory_store=memory_store)
     policy_api = stack.api
     if decision_provider is not None:
-        from conversation.plugins.defaults.decision import install_decision_gates
+        from conversation.runtime.activation import install_decision_gates
 
         install_decision_gates(policy_api, decision_provider)
 
-    for card in cards:
-        await pipeline.open_role(RoleProfile.from_card(card))
+    routing = stack.routing
+    if routing is None:
+        routing = ChannelRouting(
+            permissions=channels.permissions,
+            audience=False,
+            enforce_permissions=True,
+        )
+        routing.install(policy_api)
+    else:
+        routing.enable_permissions(channels.permissions)
 
-    edge_permissions = EdgePermissionsPlugin(
-        permissions=channels.permissions
-    )
-    edge_permissions.install(policy_api)
+    for card in cards:
+        await pipeline.open_role(card)
+
     return Harness(
         pipeline=pipeline,
+        store=store,
         provider=provider,
         stack=stack,
         game=game,
-        events=pipeline.events,
+        events=EventStreamView(pipeline.events),
         graph=graph,
         edges=graph.edges,
         cards=cards,
-        edge_permissions=edge_permissions,
+        routing=routing,
     )

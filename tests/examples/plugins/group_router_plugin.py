@@ -6,7 +6,7 @@ GroupRouter 本身是输入层工具（inbound/groups.py）；本插件演示如
 
 from inbound import GroupRouter
 from conversation.plugins import PluginAPI
-from conversation.types import ToolResult
+from conversation.role.types import ToolResult
 
 router = GroupRouter()
 

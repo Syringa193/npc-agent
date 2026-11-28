@@ -34,30 +34,26 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from conversation.graph import GraphTopology
-from conversation.plugins import ToolRegistry
-from conversation.role import RoleCard, RoleProfile
+from conversation.tool_registry import ToolRegistry
+from conversation.role import RoleCard
 from conversation.role.context.builder import ContextBuilder
-from conversation.role.context.contributors import default_contributors
-from conversation.role.provider.base import LLMProvider
+from conversation.role.context.compaction import compact_characters
+from conversation.role.context.sources import dialogue_sources
+from conversation.role.protocols import LLMProvider
 from conversation.role.provider.mock import MockProvider
-from conversation.role.store import JsonRoleStore
-from inbound import (
-    BroadcastAdapter,
-    EngineEvent,
-    GroupRouter,
-    direct_event,
-    group_resolver,
-)
-from pipeline import Pipeline, install_preset
+from conversation.role.store.json_store import JsonRoleStore
+from inbound import BroadcastAdapter, EngineEvent, group_resolver
+from pipeline import GameSession, build_game_session
 from pipeline.channels import ChannelPlan
 from pipeline.loader import PluginLoader
 from tests.support.assets import load_role_cards, load_world
 from tests.support.event_log import JsonlEventLog
+from tests.support.game_adapters import TextGameAdapter
 from tests.support.text_game import TextGame
-from conversation.types import ToolResult
+from conversation.role.types import REPLY, ToolCompleted, ToolResult
+from conversation.types import Activation
 from conversation.turn_events import (
     EventDropped,
-    ToolCompleted,
     TurnAdmitted,
 )
 
@@ -79,10 +75,9 @@ def make_provider(kind: str) -> LLMProvider:
 
 
 async def repl(
-    pipeline: Pipeline,
+    session: GameSession,
     game: TextGame,
     cards: list[RoleCard],
-    router: GroupRouter,
     graph: GraphTopology,
     start_role_id: str,
 ) -> None:
@@ -112,14 +107,16 @@ async def repl(
                 print(f"没有这个角色，可选: {', '.join(role_names)}")
             continue
         if line == "/wave":
-            # 输入层用组路由器展开；同一外部时刻，各 NPC 独立回合、并行执行
-            events = router.broadcast(
-                "village",
-                lambda role_id: direct_event(
-                    role_id, {"text": "*玩家向大家挥手*"}
-                ),
+            # 统一引擎事件入口：受众解析、输入适配与并行提交由会话编排
+            await session.submit_engine_event(
+                EngineEvent(
+                    source_id="player",
+                    audience="village",
+                    payload={"text": "*玩家向大家挥手*"},
+                    intent=REPLY,
+                    activation=Activation.FORCE,
+                )
             )
-            await pipeline.submit_batch(events)  # 同一外部时刻，并行响应
             continue
         if line.startswith("/notice "):
             # 环境事件：所有 NPC 各自感知，是否开口由各自的激活策略决定
@@ -133,11 +130,7 @@ async def repl(
             except ValueError:
                 print("显著度必须是 0-1 的数字")
                 continue
-            # 环境事件：用默认广播适配器把一条引擎事件展开给村庄组；
-            # 是否开口由各自的激活策略决定（核心不判断）。
-            adapter = BroadcastAdapter(
-                group_resolver({"village": router.members("village")})
-            )
+            # 环境事件通过同一入口广播，是否开口由激活策略决定
             notice = EngineEvent(
                 source_id="world",
                 audience="village",
@@ -146,21 +139,22 @@ async def repl(
                     "text": parts[1],
                     "salience": salience,
                 },
+                activation=Activation.AUTO,
             )
-            await pipeline.submit_batch(adapter.adapt(notice))  # 同一外部时刻广播
+            await session.submit_engine_event(notice)
             continue
         if line == "/state":
             print(json.dumps(game.get_world_state(), ensure_ascii=False, indent=2))
             continue
         if line == "/runtime":
-            print(json.dumps(pipeline.snapshot(), ensure_ascii=False, indent=2))
+            print(json.dumps(session.snapshot(), ensure_ascii=False, indent=2))
             continue
         if line == "/graph":
             print(json.dumps(graph.snapshot(), ensure_ascii=False, indent=2))
             continue
         if line.startswith("/tools "):
             target = line.split(maxsplit=1)[1].strip()
-            view = pipeline.get_role_view(target)
+            view = session.get_role_view(target)
             if view is None:
                 print("没有这个角色，可选: " + ", ".join(role_names))
                 continue
@@ -172,7 +166,15 @@ async def repl(
             )
             continue
         # 普通对话：串行（同一角色的后句依赖前句）
-        await pipeline.submit(direct_event(current_role_id, {"text": line}))
+        await session.submit_engine_event(
+            EngineEvent(
+                source_id="player",
+                audience=current_role_id,
+                payload={"text": line},
+                intent=REPLY,
+                activation=Activation.FORCE,
+            )
+        )
 
 
 async def main() -> None:
@@ -209,8 +211,6 @@ async def main() -> None:
 
     game = TextGame({card.id: card.name for card in cards}, world.get("initial_state"))
     role_names = {card.id: card.name for card in cards}
-    router = GroupRouter()
-    router.add_group("village", role_names)
 
     async def on_admitted(event: TurnAdmitted) -> None:
         """打印触发准入结果。"""
@@ -235,14 +235,13 @@ async def main() -> None:
             f"{role_names.get(event.role_id, event.role_id)}: {event.call.name}"
         )
 
-    context_builder = ContextBuilder()
-    for contributor in default_contributors(world["lore"]):
+    context_builder = ContextBuilder(compactor=compact_characters)
+    for contributor in dialogue_sources(world["lore"]):
         context_builder.register(contributor)
 
     llm_provider = make_provider(args.provider)
 
     # 角色内容与行为策略都在 JSON 里；这里只把内容装配成运行时档案
-    profiles = [RoleProfile.from_card(card) for card in cards]
     channels = ChannelPlan.from_cards(cards)
 
     role_store = JsonRoleStore(Path(args.saves))
@@ -274,17 +273,21 @@ async def main() -> None:
     tool_registry.register("look", _look)
     tool_registry.register("get_time", _get_time)
 
-    pipeline = Pipeline(
+    session = build_game_session(
+        adapter=TextGameAdapter(game),
+        input_adapter=BroadcastAdapter(
+            group_resolver({"village": role_names})
+        ),
         llm_provider=llm_provider,
         context_builder=context_builder,
         role_store=role_store,
-        game_input=game,
-        game_output=game,
         topology=graph,
         tool_registry=tool_registry,
         tool_gateway=tool_registry,
+        edge_permissions=True,
+        channel_permissions=channels.permissions,
     )
-    events = pipeline.events
+    events = session.events
     events.on_event(TurnAdmitted, on_admitted)
     events.on_event(EventDropped, on_dropped)
     events.on_event(ToolCompleted, on_tool)
@@ -293,23 +296,15 @@ async def main() -> None:
     event_log_path = Path(args.saves) / "events.jsonl"
     JsonlEventLog(event_log_path).attach(events)
 
-    # demo 的输入策略：环境事件按角色卡里的 activation 参数粗筛（intake 默认组件）。
-    # 核心不做判断；游戏/输入层可以替换这个闸门。核心动作注册表默认空，
-    # 默认动作 emote/move_to 由装配方注册。
-    stack = install_preset(
-        pipeline,
-        edge_permissions=True,
-        channel_permissions=channels.permissions,
-    )
-    demo_api = stack.api
+    # 默认栈由 build_game_session 安装；游戏侧只提供适配器与内容装配。
 
-    for profile in profiles:
-        await pipeline.open_role(profile)  # 建节点 + 从存档恢复历史
+    for card in cards:
+        await session.open_role(card)  # 建节点 + 从存档恢复历史
 
     plugin_loader = PluginLoader(
-        api_factory=pipeline.make_api,
-        role_api_factory=pipeline.make_role_hooks_api,
-        interface_api_factory=pipeline.interface_api,
+        api_factory=session.make_api,
+        role_api_factory=session.make_role_hooks_api,
+        interface_api_factory=session.interface_api,
     )
     if args.plugin and not plugin_loader.load_file(args.plugin):
         raise SystemExit(f"插件加载失败: {args.plugin}")
@@ -323,8 +318,12 @@ async def main() -> None:
     print("=== 石炉村 demo（MockProvider 为离线替身，输出不代表真实 LLM）===")
     print("试试 /notice 0.9 广场上有人大喊：有贼！ 看哪些 NPC 会主动反应。")
     print(f"事件日志: {event_log_path}")
-    await repl(pipeline, game, cards, router, graph, start_role_id)
-    plugin_loader.close()
+    await session.start()
+    try:
+        await repl(session, game, cards, graph, start_role_id)
+    finally:
+        plugin_loader.close()
+        await session.stop()
     print("再见。历史已保存到", args.saves)
 
 

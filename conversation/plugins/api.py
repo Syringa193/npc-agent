@@ -8,18 +8,21 @@ API 不提供绕过门面对账的加删边入口。
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from conversation.actions import ActionRegistry
-from conversation.events import EventStream
+from conversation.actions import ActionCodec, ActionRegistry
+from conversation.effects import EffectRegistry
+from conversation.event_stream import EventStream
 from conversation.plugins.policy_chains import (
+    BusyPolicyChain,
     GateChain,
     PrecommitChain,
-    ReplacePolicyChain,
 )
-from conversation.plugins.tool_registry import ToolRegistry
-from conversation.types import Effect, EffectDrop, EffectReceipt, EffectRegistry
+from conversation.tool_registry import ToolRegistry
+from conversation.role.types import RoleUpdateRegistry
+from conversation.types import Effect, EffectCodec, EffectDrop, EffectReceipt
 
 
 class PluginAPI:
@@ -33,10 +36,11 @@ class PluginAPI:
         tool_registry: ToolRegistry,
         activation_gate: GateChain,
         initiate_gate: GateChain,
-        replace_policy: ReplacePolicyChain,
+        busy_policy: BusyPolicyChain,
         precommit_policy: PrecommitChain,
         effect_registry: EffectRegistry,
         action_registry: ActionRegistry,
+        role_updates: RoleUpdateRegistry,
         register_scheduler_order: Callable,
         register_scheduler_readiness: Callable,
         register_route_middleware: Callable,
@@ -49,10 +53,11 @@ class PluginAPI:
         self._tool_registry = tool_registry
         self._activation_gate = activation_gate
         self._initiate_gate = initiate_gate
-        self._replace_policy = replace_policy
+        self._busy_policy = busy_policy
         self._precommit_policy = precommit_policy
         self._effect_registry = effect_registry
         self._action_registry = action_registry
+        self._role_updates = role_updates
         self._register_scheduler_order = register_scheduler_order
         self._register_scheduler_readiness = register_scheduler_readiness
         self._register_route_middleware = register_route_middleware
@@ -106,9 +111,9 @@ class PluginAPI:
         """注册主动发起闸门策略（S2）。"""
         self._track(self._initiate_gate.register(policy))
 
-    def register_replace_policy(self, policy: Callable) -> None:
-        """注册忙时顶替策略（S10，先于顶替；返回 replace/defer）。"""
-        self._track(self._replace_policy.register(policy))
+    def register_busy_policy(self, policy: Callable) -> None:
+        """注册忙时准入策略（S10，返回 replace/defer）。"""
+        self._track(self._busy_policy.register(policy))
 
     def register_precommit_policy(self, policy: Callable) -> None:
         """注册提交前策略；返回 PreparedTurn 改写，None 拒绝。"""
@@ -121,10 +126,7 @@ class PluginAPI:
         source_id: str | None = None,
         target_id: str | None = None,
     ) -> None:
-        """注册按边过滤的效果路由中间件（S5，先于投递）。
-
-        返回 Effect 改写，返回 EffectDrop 带原因丢弃，返回 None 无原因丢弃。
-        """
+        """注册按边过滤的效果路由中间件，支持改写或带原因丢弃。"""
         self._track(
             self._register_route_middleware(
                 middleware, source_id=source_id, target_id=target_id
@@ -138,13 +140,9 @@ class PluginAPI:
         description: str = "",
         *,
         declarable: bool = False,
-        codec=None,
+        codec: EffectCodec | None = None,
     ) -> None:
-        """注册一种效果 kind 的处理器与可选模型 codec（S4）。
-
-        declarable=True 才会出现在 LLM 输出 schema 与解析白名单里；核心与
-        内部效果默认不可被模型声明。
-        """
+        """注册效果 handler 与可选 codec，并显式控制模型可声明性。"""
         self._track(
             self._effect_registry.register(
                 kind,
@@ -155,9 +153,13 @@ class PluginAPI:
             )
         )
 
-    def register_action(self, name: str, codec) -> None:
+    def register_action(self, name: str, codec: ActionCodec) -> None:
         """注册一种 LLM 可输出动作的解析 codec 与 schema。"""
         self._track(self._action_registry.register(name, codec))
+
+    def register_role_update(self, kind: str, handler: Callable) -> None:
+        """注册声明式角色更新处理器；在 Turn 提交点同步应用。"""
+        self._track(self._role_updates.register(kind, handler))
 
     def register_scheduler_order(
         self, order: Callable[[list], list]
@@ -178,7 +180,7 @@ class PluginAPI:
         """后台投递 effect；任务由 PluginHost 跟踪，wait_idle 会等待。"""
         return self._spawn(self._deliver_effect(effect))
 
-    def spawn(self, awaitable):
+    def spawn(self, awaitable: Awaitable[Any]) -> asyncio.Future:
         """运行一个可跟踪的后台协程；用于事件回调里派生工作。"""
         return self._spawn(awaitable)
 

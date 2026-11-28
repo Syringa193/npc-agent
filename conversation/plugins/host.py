@@ -2,7 +2,8 @@
 
 插件注册集中在这里，执行由 runtime 在固定相位调用；graph/scheduler/role
 不持有插件注册表，也不 import 本模块。所有依赖都必须由 runtime 显式注入，
-宿主不创建任何静默替身。
+宿主不创建任何静默替身。插件后台任务纳入 wait_idle，关闭时先取消并等待；
+调度 ORDER/READY 撤销后恢复原有基础规则，不覆盖 runtime 的默认策略。
 """
 
 from __future__ import annotations
@@ -14,16 +15,18 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from conversation.actions import ActionRegistry
-from conversation.events import EventStream
+from conversation.effects import EffectRegistry
+from conversation.event_stream import EventStream
 from conversation.plugins.api import PluginAPI
 from conversation.plugins.policy_chains import (
+    BusyPolicyChain,
     GateChain,
     PrecommitChain,
-    ReplacePolicyChain,
 )
-from conversation.plugins.tool_registry import ToolRegistry
+from conversation.tool_registry import ToolRegistry
+from conversation.role.types import RoleUpdateRegistry
 from conversation.scheduler.rules import CompositeRule
-from conversation.types import Effect, EffectDrop, EffectRegistry
+from conversation.types import Effect, EffectDrop
 
 log = logging.getLogger(__name__)
 
@@ -39,10 +42,11 @@ class PluginHost:
         tool_registry: ToolRegistry,
         activation_gate: GateChain,
         initiate_gate: GateChain,
-        replace_policy: ReplacePolicyChain,
+        busy_policy: BusyPolicyChain,
         precommit_policy: PrecommitChain,
         effects: EffectRegistry,
         action_registry: ActionRegistry,
+        role_updates: RoleUpdateRegistry,
     ) -> None:
         """保存 runtime 组件并初始化各类注册表。"""
         self.events = events
@@ -50,10 +54,11 @@ class PluginHost:
         self.tool_registry = tool_registry
         self.activation_gate = activation_gate
         self.initiate_gate = initiate_gate
-        self.replace_policy = replace_policy
+        self.busy_policy = busy_policy
         self.precommit_policy = precommit_policy
         self.effects = effects
         self.action_registry = action_registry
+        self.role_updates = role_updates
         self._route_middlewares: list[tuple[str | None, str | None, Callable]] = []
         self._scheduler_orders: list[Callable] = []
         self._scheduler_readiness: list[Callable] = []
@@ -121,20 +126,34 @@ class PluginHost:
 
         return remove
 
+    # -- API -------------------------------------------------------------
+    def api(self) -> PluginAPI:
+        """创建一个绑定本宿主的独立插件 API。"""
+        return PluginAPI(
+            events=self.events,
+            views=self.runtime.plugin_views,
+            tool_registry=self.tool_registry,
+            activation_gate=self.activation_gate,
+            initiate_gate=self.initiate_gate,
+            busy_policy=self.busy_policy,
+            precommit_policy=self.precommit_policy,
+            effect_registry=self.effects,
+            action_registry=self.action_registry,
+            role_updates=self.role_updates,
+            register_scheduler_order=self.register_scheduler_order,
+            register_scheduler_readiness=self.register_scheduler_readiness,
+            register_route_middleware=self.register_route_middleware,
+            deliver_effect=self.runtime.deliver_effect,
+            spawn=self.spawn,
+        )
+
     # -- runtime 相位调用 ------------------------------------------------
-    def spawn(self, awaitable: Awaitable) -> asyncio.Future:
+    def spawn(self, awaitable: Awaitable[Any]) -> asyncio.Future:
         """跟踪一个插件后台协程；wait_idle 会等待它落地。"""
         task = asyncio.ensure_future(awaitable)
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
         return task
-
-    async def wait_idle(self) -> None:
-        """等待所有已 spawn 的插件后台任务完成。"""
-        while self._background_tasks:
-            await asyncio.gather(
-                *list(self._background_tasks), return_exceptions=True
-            )
 
     async def route(self, effect: Effect) -> Effect | EffectDrop | None:
         """按注册顺序应用路由中间件；EffectDrop/None 表示丢弃。"""
@@ -167,7 +186,7 @@ class PluginHost:
             "scheduler_readiness": len(self._scheduler_readiness),
             "activation_policies": self.activation_gate.count,
             "initiate_policies": self.initiate_gate.count,
-            "replace_policies": self.replace_policy.count,
+            "busy_policies": self.busy_policy.count,
             "precommit_policies": self.precommit_policy.count,
             "route_middlewares": len(self._route_middlewares),
             "effect_kinds": list(self.effects.kinds()),
@@ -175,22 +194,18 @@ class PluginHost:
             "actions": list(self.action_registry.names()),
         }
 
-    # -- API -------------------------------------------------------------
-    def api(self) -> PluginAPI:
-        """创建一个绑定本宿主的独立插件 API。"""
-        return PluginAPI(
-            events=self.events,
-            views=self.runtime.plugin_views,
-            tool_registry=self.tool_registry,
-            activation_gate=self.activation_gate,
-            initiate_gate=self.initiate_gate,
-            replace_policy=self.replace_policy,
-            precommit_policy=self.precommit_policy,
-            effect_registry=self.effects,
-            action_registry=self.action_registry,
-            register_scheduler_order=self.register_scheduler_order,
-            register_scheduler_readiness=self.register_scheduler_readiness,
-            register_route_middleware=self.register_route_middleware,
-            deliver_effect=self.runtime.deliver_effect,
-            spawn=self.spawn,
-        )
+    async def wait_idle(self) -> None:
+        """等待所有已 spawn 的插件后台任务完成。"""
+        while self._background_tasks:
+            await asyncio.gather(
+                *list(self._background_tasks), return_exceptions=True
+            )
+
+    async def close(self) -> None:
+        """取消并等待所有插件后台任务，避免 Runtime 关闭后继续投递。"""
+        tasks = list(self._background_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._background_tasks.clear()

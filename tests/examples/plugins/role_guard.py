@@ -4,9 +4,9 @@ PLUGIN_KIND = "role"：这是第三层角色内部钩子插件，用 after_parse
 解析成功后、入历史/分发前强行改写。表层 PluginAPI 看不到这个钩子。
 """
 
-from conversation.role.hooks import RoleHookAPI
 from conversation.role.types import RoleHookContext
-from conversation.types import RoleResponse
+from conversation.role.hooks import RoleHookAPI
+from conversation.role.types import ModelResponse
 
 PLUGIN_KIND = "role"
 
@@ -24,13 +24,13 @@ def setup(api: RoleHookAPI) -> None:
     """注册破格输出守卫。"""
 
     async def guard(
-        context: RoleHookContext, response: RoleResponse
-    ) -> RoleResponse | None:
+        context: RoleHookContext, response: ModelResponse
+    ) -> ModelResponse | None:
         """命中禁语时改写为角色化回应，否则保持原响应。"""
         if not response.say:
             return None
         if any(phrase in response.say for phrase in FORBIDDEN):
-            return RoleResponse(say="……你在说什么奇怪的话？", actions=[])
+            return ModelResponse(say="……你在说什么奇怪的话？")
         return None
 
     api.on_after_parse(guard)

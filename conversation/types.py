@@ -1,72 +1,51 @@
-"""对话层类型枢纽：跨子域与跨层的中性合同。
+"""对话层合同：runtime / 插件 / 适配器共用的中性数据与插件接缝载荷。
 
-按阅读顺序分节：回合意图/身份 → Effect 与效果机制 → 感知输入 → 工具调用 →
-LLM 消息 → 上下文块 → 角色响应 → 回合相位与结果 → 调度请求 → 插件接缝载荷。
+role 与 conversation 共用的基础类型（HistoryEntry、Message、LLM 合同、
+ContextBlock、ToolCall、回合身份/相位、TurnProduct、role 自产事件）定义在
+`conversation/role/types.py`，本合同反向引用；role 永不 import 本合同。
 
-适配器可 import 本合同来构造/读取数据；节点写入仍只走 effect，读取仍走
-facade 查询。插件接缝载荷（EffectResult/ActivationContext 等）必须留在这里：
-插件不能 import runtime，只能从合同模块拿类型。单域专用类型在 role/types.py。
-
-感知内容统一进入开放 payload；核心只保留收件人、来源、显式 intent 与
-can_activate 等稳定投递字段，不解释内容分类。
+按阅读顺序分节：激活三态 → Effect 合同 → 感知输入 → 游戏输出 →
+回合结果 → 调度请求与准入投影 → 提交前回合 → 表层插件接缝载荷。感知内容统一进入
+开放 payload；核心只保留收件人、来源、显式 intent 与 activation 等稳定投递字段，
+不解释内容分类。EventStream 与效果机制分别在 event_stream.py 和 effects.py，
+不放在本合同。
 """
 
 from __future__ import annotations
 
-import hashlib
-import inspect
+import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from enum import Enum, IntEnum
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Protocol
 
 from conversation.actions import Action
+from conversation.role.types import (
+    ContextBlock,
+    HistoryEntry,
+    REACT,
+    TurnPhase,
+    TurnToken,
+    TurnProduct,
+)
 
 if TYPE_CHECKING:
     from conversation.role.types import RoleView
 
-# -- 回合意图 --------------------------------------------------------------
-
-REPLY = "reply"
-REACT = "react"
-INITIATE = "initiate"
+# -- 激活三态 --------------------------------------------------------------
 
 
-# -- 回合身份与中止 --------------------------------------------------------
+class Activation(str, Enum):
+    """激活三态：NEVER 只记录、AUTO 过闸门、FORCE 强制顶替开工。
 
-
-class TurnAbortedError(Exception):
-    """协作中止：角色运行时置位或令牌过期后，循环在阶段边界抛出。
-
-    硬打断（立刻中断进行中的 LLM 请求）用 asyncio 任务取消，
-    调度器捕获 CancelledError 后同样走 ABORTED 终态。
+    NEVER 不调模型；AUTO 由廉价闸门裁决；FORCE 跳过闸门与忙时策略并生成 required
+    pending。闸门策略也返回本枚举，兼容 bool（False=NEVER，True=AUTO）。
     """
 
-    def __init__(
-        self,
-        message: str = "",
-        reason: str = "aborted",
-        phase: TurnPhase | None = None,
-    ) -> None:
-        """保存中止原因与发生阶段。"""
-        super().__init__(message)
-        self.reason = reason
-        self.phase = phase
-
-
-@dataclass(frozen=True)
-class TurnToken:
-    """一个回合的身份。
-
-    turn_seq 是全局生成序号（只做观测与稳定排序）；generation 是节点维护
-    的版本号，回合失效看它：变化表示该回合已被更新触发取代，提交前校验。
-    """
-
-    turn_id: str
-    role_id: str
-    turn_seq: int
-    generation: int
+    NEVER = "never"
+    AUTO = "auto"
+    FORCE = "force"
 
 
 # -- 节点效果 --------------------------------------------------------------
@@ -81,7 +60,7 @@ class Effect:
     kind: str
     data: dict[str, Any] = field(default_factory=dict)
     intent: str = REACT
-    activate: bool | None = None
+    activation: Activation | None = None
     reason: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
 
@@ -98,89 +77,36 @@ class EffectCodec(Protocol):
         ...
 
 
-@dataclass(frozen=True)
-class GenericEffectCodec:
-    """通用效果 codec：保留 target/reason/data 的开放信封。"""
-
-    def parse(self, item: dict[str, Any]) -> "Effect":
-        """解析通用效果信封，专属字段进入 data。"""
-        if not isinstance(item, dict):
-            raise ValueError("效果必须是对象")
-        target = item.get("target", item.get("target_id"))
-        reason = item.get("reason", "")
-        if not isinstance(target, str) or not target:
-            raise ValueError("效果 target 必须是非空字符串")
-        if not isinstance(reason, str):
-            raise ValueError("效果 reason 必须是字符串")
-        activate = item.get("activate")
-        if activate is not None and not isinstance(activate, bool):
-            raise ValueError("效果 activate 必须是 true/false")
-        known = {
-            "kind",
-            "target",
-            "target_id",
-            "activate",
-            "reason",
-            "data",
-        }
-        extra = {key: value for key, value in item.items() if key not in known}
-        explicit = item.get("data")
-        if isinstance(explicit, dict):
-            extra = {**explicit, **extra}
-        return Effect(
-            source_id="",
-            target_id=target,
-            kind=str(item.get("kind", "")),
-            reason=reason,
-            data=extra,
-            activate=activate,
-        )
-
-    def schema(self) -> dict[str, Any]:
-        """返回通用效果信封 schema。"""
-        return {
-            "type": "object",
-            "properties": {
-                "kind": {"type": "string"},
-                "target": {"type": "string"},
-                "activate": {"type": "boolean"},
-                "reason": {"type": "string"},
-                "data": {"type": "object"},
-            },
-            "required": ["kind", "target"],
-        }
-
-
-@dataclass(frozen=True)
-class EffectResult:
-    """效果 handler 的返回值：是否请求开工 + 原因 + 可选细节。
-
-    detail 由具体 kind 解释（cancel 返回被取消的 turn_id、卡更新返回生效
-    字段），仅用于观测事件；核心不解释其语义。
-    """
-
-    activate: bool
-    reason: str = ""
-    detail: tuple[str, ...] = ()
-
-
 class EffectTarget(Protocol):
     """效果 handler 可见的窄节点接口，不暴露 runtime 私有执行骨架。"""
 
     id: str
 
     @property
-    def role(self) -> Any | None:
-        """活角色门面；只允许调用角色域公共写方法。"""
+    def role_view(self) -> Any | None:
+        """目标角色的只读视图；不存在时返回 None。"""
         ...
 
-    def record_observation(self, entry: "HistoryEntry") -> None:
+    def record_observation(self, entry: HistoryEntry) -> None:
         """记录一条中立历史条目。"""
         ...
 
-    def cancel(self, reason: str = "canceled") -> list[str]:
-        """取消当前工作并返回被取消的排队回合。"""
+    def update_card(self, updates: dict) -> tuple[str, ...] | None:
+        """通过角色域门面应用白名单卡更新。"""
         ...
+
+    async def cancel(self, reason: str = "canceled") -> list[str]:
+        """取消当前工作并返回被取消的排队票号。"""
+        ...
+
+
+@dataclass(frozen=True)
+class EffectResult:
+    """效果 handler 的受理结果，包含激活决定、原因与开放细节。"""
+
+    activate: bool
+    reason: str = ""
+    detail: tuple[str, ...] = ()
 
 
 EffectHandler = Callable[
@@ -203,112 +129,7 @@ class EffectReceipt:
     effect: Effect
     accepted: bool
     reason: str = ""
-    turn_result: TurnResult | None = None
-
-
-class EffectRegistry:
-    """效果注册表：kind -> handler；未知 kind 返回 None。
-
-    handler 在目标节点内执行，第一参数是窄 EffectTarget；支持同步或异步
-    返回。新增效果类型由插件注册，不修改核心 if/elif。
-
-    declarable 标记该 kind 是否允许由 LLM 输出声明；默认 False。核心 kind
-    与内部插件 kind 都不可被模型直接声明，避免模型越权改节点/角色。
-    """
-
-    def __init__(self) -> None:
-        """创建处理器表、描述表与可声明集合。"""
-        self._handlers: dict[str, EffectHandler] = {}
-        self._descriptions: dict[str, str] = {}
-        self._declarable: set[str] = set()
-        self._codecs: dict[str, EffectCodec] = {}
-
-    def register(
-        self,
-        kind: str,
-        handler: EffectHandler,
-        description: str = "",
-        *,
-        declarable: bool = False,
-        codec: EffectCodec | None = None,
-    ) -> Callable[[], None]:
-        """注册效果处理器与可选 codec，返回撤销函数。"""
-        prev_handler = self._handlers.get(kind)
-        prev_desc = self._descriptions.get(kind)
-        prev_declarable = kind in self._declarable
-        prev_codec = self._codecs.get(kind)
-        self._handlers[kind] = handler
-        self._descriptions[kind] = description or kind
-        if codec is None:
-            self._codecs.pop(kind, None)
-        else:
-            self._codecs[kind] = codec
-        if declarable:
-            self._declarable.add(kind)
-        else:
-            self._declarable.discard(kind)
-
-        def remove() -> None:
-            """撤销本次注册并恢复旧处理器、codec 与可声明标记。"""
-            if self._handlers.get(kind) is handler:
-                if prev_handler is None:
-                    self._handlers.pop(kind, None)
-                    self._descriptions.pop(kind, None)
-                else:
-                    self._handlers[kind] = prev_handler
-                    self._descriptions[kind] = prev_desc
-                if prev_codec is None:
-                    self._codecs.pop(kind, None)
-                else:
-                    self._codecs[kind] = prev_codec
-                if prev_declarable:
-                    self._declarable.add(kind)
-                else:
-                    self._declarable.discard(kind)
-
-        return remove
-
-    def kinds(self) -> tuple[str, ...]:
-        """返回排序后的全部已知效果 kind（观测用）。"""
-        return tuple(sorted(self._descriptions))
-
-    def declarable_kinds(self) -> tuple[str, ...]:
-        """返回允许 LLM 声明的效果 kind（提示词与解析器共用）。"""
-        return tuple(sorted(self._declarable))
-
-    def parse_declarable(self, kind: str, item: dict[str, Any]) -> Effect:
-        """用该 kind 的 codec 解析模型效果；未注册 codec 时用通用信封。"""
-        if kind not in self._declarable:
-            raise ValueError(f"未知内部效果: {kind}")
-        codec = self._codecs.get(kind) or GenericEffectCodec()
-        effect = codec.parse(item)
-        if effect.kind != kind:
-            raise ValueError("效果 codec 返回了不一致的 kind")
-        return effect
-
-    def schemas(self) -> dict[str, dict[str, Any]]:
-        """返回全部可声明效果的 JSON schema。"""
-        return {
-            kind: (self._codecs.get(kind) or GenericEffectCodec()).schema()
-            for kind in sorted(self._declarable)
-        }
-
-    async def apply(
-        self, node: EffectTarget, effect: Effect
-    ) -> EffectResult | None:
-        """应用效果；未知 kind 返回 None，异步 handler 在此等待。"""
-        handler = self._handlers.get(effect.kind)
-        if handler is None:
-            return None
-        result = handler(node, effect)
-        if inspect.isawaitable(result):
-            result = await result
-        return result
-
-
-def default_effect_registry() -> EffectRegistry:
-    """核心空注册表；内置 kind 由 runtime 装配时注册，语义 kind 由插件注册。"""
-    return EffectRegistry()
+    turn_result: "TurnResult | None" = None
 
 
 # -- 感知输入 --------------------------------------------------------------
@@ -322,17 +143,7 @@ class PerceivedEvent:
     payload: dict[str, Any] = field(default_factory=dict)
     source_id: str | None = None
     intent: str = REACT
-    can_activate: bool = True
-    meta: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class HistoryEntry:
-    """角色历史中的中立记录；内容形状由游戏与插件定义。"""
-
-    kind: str
-    payload: dict[str, Any] = field(default_factory=dict)
-    source_id: str | None = None
+    activation: Activation = Activation.NEVER
     meta: dict[str, Any] = field(default_factory=dict)
 
 
@@ -351,177 +162,66 @@ class InboundDrop:
     reason: str
 
 
-# -- 工具调用 --------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class ToolCall:
-    """一次工具调用请求。"""
-
-    call_id: str
-    name: str
-    arguments: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class ToolResult:
-    """一次工具调用结果；side_effect 用于中止后的补偿判断。"""
-
-    call_id: str
-    ok: bool
-    content: Any = None
-    error: str = ""
-    side_effect: bool = False
-
-
-class ToolGateway(Protocol):
-    """角色工具执行网关；由组合根注入具体实现。"""
-
-    async def execute(self, call: ToolCall, role_id: str) -> ToolResult:
-        """执行一次工具调用并返回中性结果。"""
-        ...
-
-
-class ToolSchemaProvider(Protocol):
-    """工具 schema 来源；与工具执行网关可以分开实现。"""
-
-    def schemas(self, names=None) -> list[dict]:
-        """返回工具 schema，可按角色白名单过滤。"""
-        ...
-
-
-# -- LLM 消息 --------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Message:
-    """一条 LLM 消息；角色持久历史使用独立的 HistoryEntry。"""
-
-    role: str
-    content: str
-    tool_calls: tuple[ToolCall, ...] = ()
-    tool_call_id: str | None = None
+# -- 游戏输出 --------------------------------------------------------------
 
 
 @dataclass
-class LLMRequest:
-    """一次模型请求：消息、温度、超时与可选原生工具 schema。"""
-
-    messages: list[Message]
-    temperature: float = 0.7
-    # 总超时预算（秒）；由 agent 循环用 asyncio.wait_for 强制执行，provider 可忽略
-    timeout_seconds: float | None = None
-    # 原生 function calling 的工具 schema（可选）；为空则走 JSON-in-text
-    tools: list[dict] | None = None
-
-
-@dataclass
-class LLMResponse:
-    """一次模型响应：文本、模型名、用量与工具调用。"""
-
-    text: str
-    model: str = ""
-    # provider 报告的 token 用量（含缓存命中信息），仅用于观测，不影响逻辑
-    usage: dict = field(default_factory=dict)
-    # 原生 function calling 解析出的工具调用；JSON-in-text 路径为空
-    tool_calls: list[ToolCall] = field(default_factory=list)
-
-
-# -- 上下文块 --------------------------------------------------------------
-
-
-class StabilityTier(IntEnum):
-    """稳定性层级，值越小越靠前。"""
-
-    STATIC = 0       # 框架指令 / 世界观 / 角色卡：几乎不变
-    SLOW = 1         # 长期记忆 / 关系摘要：会话间才变
-    APPEND_ONLY = 2  # 对话历史：只追加、不重写
-    VOLATILE = 3     # 场景感知 / 游戏状态快照：每轮变，必须在尾部
-
-
-@dataclass(frozen=True)
-class ContextBlock:
-    """一个上下文来源渲染出的块。hash 与字数用于观测缓存命中情况。"""
-
-    source: str
-    tier: StabilityTier
-    messages: tuple[Message, ...]
-
-    @property
-    def content_hash(self) -> str:
-        """返回块内容的短哈希，用于观测缓存前缀。"""
-        raw = "\n".join(m.role + ":" + m.content for m in self.messages)
-        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
-
-    @property
-    def char_count(self) -> int:
-        """返回块内全部消息的字符数。"""
-        return sum(len(m.content) for m in self.messages)
-
-
-# -- 角色响应 --------------------------------------------------------------
-
-
-@dataclass
-class RoleResponse:
-    """一个角色回合的语义结果，供历史、输出层和节点效果共同使用。
-
-    effects 是 LLM 声明的节点影响；tool_calls 是中间态，agent 循环执行后
-    会把结果回填给模型再请求一次，最终响应里的 tool_calls 应为空。
-    """
+class GameResponse:
+    """Runtime 交给游戏的最终输出，只包含台词与已解析动作。"""
 
     say: str | None
     actions: list[Action]
-    effects: list[Effect] = field(default_factory=list)
-    tool_calls: list[ToolCall] = field(default_factory=list)
 
 
-# -- 回合相位与结果 --------------------------------------------------------
+class ActionDispatchError(RuntimeError):
+    """动作分发中途失败，保留已确认执行前缀与失败动作。
+
+    OutputSink 无法回滚已经执行的动作，因此用该合同把部分事实交回 OutputGateway；
+    未知异常仍无法证明任何动作已执行，只能按空结果补偿。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        executed: tuple[Action, ...] = (),
+        failed_action: Action | None = None,
+    ) -> None:
+        """保存失败原因、已执行前缀与当前失败动作。"""
+        super().__init__(message)
+        self.executed = tuple(executed)
+        self.failed_action = failed_action
 
 
-class TurnPhase(Enum):
-    """一个对话回合的阶段。粗粒度观测用，不追求覆盖每条语句。"""
-
-    IDLE = "idle"                          # 尚未开始过回合
-    BUILDING_CONTEXT = "building_context"  # 组装上下文
-    REQUESTING_LLM = "requesting_llm"      # 等待 LLM 响应
-    PARSING = "parsing"                    # 清洗 + 解析 + 结果转换
-    READY = "ready"                        # 已生成，尚未提交给游戏
-    DISPATCHING = "dispatching"            # 提交点：入历史、分发动作、存档
-    COMPLETED = "completed"                # 终态：正常结束（含降级）
-    ABORTED = "aborted"                    # 终态：被中止，未入历史未分发
+# -- 回合结果 --------------------------------------------------------------
 
 
 @dataclass
 class TurnResult:
-    """一个对话回合的结果，也是 TurnCompleted 事件的载荷。
-
-    spoke=False 表示本回合角色选择沉默（say 为空）；不写 assistant 历史，
-    但直接对话仍保留触发它的 user 消息，已经执行的动作仍在 executed 里。
-    """
+    """一个对话回合的最终结果，也是 TurnCompleted 事件的载荷。"""
 
     role_id: str
-    response: RoleResponse
+    turn_id: str
+    turn_seq: int
+    intent_kind: str
+    response: GameResponse
     executed: list[Action]
     blocks: list[ContextBlock]
-    turn_id: str = ""
-    turn_seq: int = 0
-    intent_kind: str = REPLY
     spoke: bool = True
     metrics: dict = field(default_factory=dict)
     effects: list[Effect] = field(default_factory=list)
+    knowledge_upto: int = 0
 
 
-# -- 调度请求 --------------------------------------------------------------
+# -- 调度请求与准入投影 ----------------------------------------------------
 
 
 @dataclass(frozen=True)
-class TurnRequest:
-    """RoleRuntime 交给 scheduler 的调用请求。
+class AdmissionTicket:
+    """准入账本发出的取餐票，叫号后才成为带失效令牌的 Turn。
 
-    trigger 是触发本回合的 effect（核心 perceive/activate 或插件 kind）；
-    token 携带节点 generation，提交前用于失效校验。
-    meta 是不透明工作元数据袋（priority/depth/依赖/受众），调度规则可读取。
+    ticket_id 与 token.turn_id 共用字符串；trigger/meta 是开放工作载荷，enqueued_at
+    使用单调时钟供 aging 按真实等待时间排序。票本身不是 Turn，也没有 phase。
     """
 
     role_id: str
@@ -531,22 +231,56 @@ class TurnRequest:
     meta: dict[str, Any] = field(default_factory=dict)
     enqueued_at: float = field(default_factory=time.monotonic)
 
+    @property
+    def ticket_id(self) -> str:
+        """取餐票身份；叫号后与回合身份共享同一字符串。"""
+        return self.token.turn_id
 
-# -- 表层插件接缝载荷 ------------------------------------------------------
+
+@dataclass
+class PendingActivation:
+    """账本持有的唯一忙时暂缓意图，可按知识水位合并普通 defer。
+
+    required=True 的 FORCE/顶替必须执行；普通 defer 若已被当前 Turn 看到则合并。
+    future 保留调用方回执，enqueued_at 保留原始等待时间，插件不得私藏工作项。
+    """
+
+    trigger: Effect
+    intent_kind: str
+    meta: dict[str, Any] = field(default_factory=dict)
+    observation_seq: int = 0
+    required: bool = False
+    reason: str = ""
+    enqueued_at: float = field(default_factory=time.monotonic)
+    future: asyncio.Future | None = None
+
+
+class SlotState(Enum):
+    """角色账本的只读投影：空闲 / 暂缓 / 排队 / 运行。"""
+
+    IDLE = "idle"
+    PENDING = "pending"
+    QUEUED = "queued"
+    RUNNING = "running"
+
+
+# -- 提交前回合 ------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class PreparedTurn:
-    """模型已生成、尚未提交的回合；提交前策略可改写或拒绝。"""
+    """模型已路由、尚未提交的回合；S11 可改写整个产品或拒绝。"""
 
     role_id: str
     token: TurnToken
     intent_kind: str
-    request: TurnRequest
-    response: RoleResponse
+    ticket: AdmissionTicket
+    product: TurnProduct
     blocks: tuple[ContextBlock, ...]
     metrics: dict[str, Any]
-    side_effects: tuple[ToolCall, ...] = ()
+
+
+# -- 表层插件接缝载荷 ------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -554,11 +288,11 @@ class ActivationContext:
     """激活闸门策略看到的角色快照、触发效果与当前工作身份。"""
 
     role_id: str
+    turn_id: str
+    intent_kind: str
     trigger: Effect
     role: "RoleView"
-    turn_id: str = ""
-    intent_kind: str = REACT
-    current_request: TurnRequest | None = None
+    current_ticket: AdmissionTicket | None = None
 
 
 @dataclass(frozen=True)
@@ -566,24 +300,23 @@ class InitiateContext:
     """主动发起闸门策略看到的角色、目标与触发效果。"""
 
     role_id: str
+    intent_kind: str
     goal: str
     role: "RoleView"
     trigger: Effect
-    intent_kind: str = INITIATE
 
 
 @dataclass(frozen=True)
-class ReplaceContext:
-    """忙时顶替策略看到的节点状态、新触发与当前工作。
-
-    state 是 "queued" 或 "running"；策略返回 "replace"（默认，顶替旧请求）
-    或 "defer"（核心不动当前工作，插件接管触发择机重提交）。
-    """
+class BusyContext:
+    """忙时策略的只读输入，返回 replace 或 defer 建议。"""
 
     role_id: str
-    state: str
-    trigger: Effect
-    role: "RoleView"
     turn_id: str
     intent_kind: str
-    current_request: TurnRequest | None = None
+    stage: str
+    trigger: Effect
+    role: "RoleView"
+    ticket: AdmissionTicket | None = None
+    turn_phase: TurnPhase | None = None
+    can_cancel: bool = False
+    pending: PendingActivation | None = None

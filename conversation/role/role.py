@@ -1,81 +1,97 @@
-"""角色：里层门面与持久状态。
+"""角色门面：声明式角色卡、派生策略、历史与原子写入。
 
-Role 负责“我是谁、我知道什么、我说过什么”，并通过 RoleServices 管理
-context、provider、store、agent、effects、hooks：
-- 角色卡/档案（静态内容与行为策略）；
-- 历史（两类条目：dialogue 对话、observation 感知观察）；
-- 回合执行入口 run_turn、提交 commit_turn、持久化 save。
-
-信息与工作分离：感知到达即由 RoleRuntime 调 record_observation 写入历史；
-是否开工是另一个决定。取消回合不会丢信息，因为信息住在历史里。
-记忆/信念/关系/心情等不内置：由 hooks/contributor 扩展。
+Role 只拥有“我是谁、我知道什么、我说过什么”和写入不变量；上下文、模型、
+记忆、压缩、解析、路由、工具与注册表都由 RoleServices 组合。感知到达即记录并
+持久化，是否开工由 RoleRuntime 决定；台词在持久化提交点写入历史。每条历史带
+单调 seq，供 Turn 记录 knowledge_upto。
 """
 
+from __future__ import annotations
+
 import copy
+from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from conversation.role.protocols import AgentTurnHost
-from conversation.role.agent import RoleAgent
-from conversation.role.profile import RoleProfile
-from conversation.role.services import RoleServices
-from conversation.role.types import AgentTurnOutcome, RoleView
-from conversation.actions import ActionRegistry, default_action_registry
-from conversation.types import (
-    EffectRegistry,
+from conversation.role.types import (
+    AgentTurnOutcome,
+    ContextPolicy,
     HistoryEntry,
-    RoleResponse,
+    RoleCard,
+    RolePatch,
+    RoleView,
+    ToolPolicy,
     TurnToken,
-    default_effect_registry,
 )
+
+if TYPE_CHECKING:
+    from conversation.role.services import RoleServices
 
 
 class Role:
-    """角色门面：持有静态档案与历史，并编排一次回合的执行。"""
+    """角色状态与不变量的唯一所有者。
+
+    Role 持有声明式卡、私有历史和知识 seq，并从卡实时派生策略；上下文、模型、
+    工具与存档等能力由 RoleServices 组合。写入口只有 apply 与 record_observation。
+    """
 
     def __init__(
         self,
-        profile: RoleProfile,
+        card: RoleCard,
         history: list[HistoryEntry] | None = None,
-        services: RoleServices | None = None,
     ) -> None:
-        """用档案、已有历史与服务组装角色。"""
-        self.profile = profile
-        self.card = profile.card
-        self.history: list[HistoryEntry] = list(history or [])
-        self.services = services
-        self.effects: EffectRegistry = (
-            services.effects if services is not None else default_effect_registry()
-        )
-        self.actions: ActionRegistry = (
-            services.actions if services is not None else default_action_registry()
-        )
-        self._agent: RoleAgent | None = None
+        """用角色卡与已有历史组装角色；运行期服务随后注入。"""
+        self._card = card
+        self._history: list[HistoryEntry] = list(history or [])
+        self._seq = max((entry.seq for entry in self._history), default=0)
+        self._services: RoleServices | None = None
+        # 打开角色时就校验配置形状，避免错误延迟到首回合
+        ContextPolicy.from_dict(card.context_config)
+        ToolPolicy.from_dict(card.tool_config)
 
     @property
     def id(self) -> str:
         """角色唯一标识。"""
-        return self.card.id
+        return self._card.id
 
     @property
-    def name(self) -> str:
-        """角色展示名。"""
-        return self.card.name
+    def card(self) -> RoleCard:
+        """当前声明式角色卡。"""
+        return self._card
+
+    @property
+    def context_policy(self) -> ContextPolicy:
+        """从当前角色卡实时派生的上下文策略；不保存独立状态。"""
+        return ContextPolicy.from_dict(self._card.context_config)
+
+    @property
+    def tool_policy(self) -> ToolPolicy:
+        """从当前角色卡实时派生的工具策略；不保存独立状态。"""
+        return ToolPolicy.from_dict(self._card.tool_config)
 
     @property
     def turn_count(self) -> int:
         """已提交的 dialogue 条目数（观察条目不计入）。"""
-        return sum(1 for entry in self.history if entry.kind == "dialogue")
+        return sum(1 for entry in self._history if entry.kind == "dialogue")
 
     @property
-    def action_registry(self) -> ActionRegistry:
-        """当前动作注册表。"""
-        return self.actions
+    def last_seq(self) -> int:
+        """当前知识序号；Turn 用它记录本回合实际看到了哪一步。"""
+        return self._seq
 
     def attach_services(self, services: RoleServices) -> None:
-        """由角色工厂注入里层服务；服务之间不互相持有。"""
-        self.services = services
-        self.effects = services.effects
-        self.actions = services.actions
-        self._agent = None
+        """注入角色运行期服务。"""
+        self._services = services
+
+    def response_schema(self) -> dict:
+        """返回当前角色模型输出协议 schema；具体拼装由 Services 适配。"""
+        return self._require_services().response_schema(self)
+
+    def _require_services(self) -> RoleServices:
+        """返回已装配的服务；未装配时抛出运行时错误。"""
+        if self._services is None:
+            raise RuntimeError(f"角色 {self.id} 未配置 RoleServices")
+        return self._services
 
     async def run_turn(
         self,
@@ -84,95 +100,116 @@ class Role:
         token: TurnToken,
         role_runtime: AgentTurnHost,
     ) -> AgentTurnOutcome:
-        """执行一个回合；具体上下文、模型与工具流程由 RoleAgent 负责。"""
-        return await self._get_agent().run(
+        """准备并执行一个角色回合，返回尚未提交的 AgentTurnOutcome。
+
+        这里只协调上下文、模型与工具循环，不写历史、不发 effect、不交付输出；
+        提交与交付由外层 Turn 控制。
+        """
+        return await self._require_services().execute_turn(
             self, intent_kind, trigger, token, role_runtime
         )
 
-    def _get_agent(self) -> RoleAgent:
-        """惰性创建并复用该角色的 RoleAgent。"""
-        if self.services is None:
-            raise RuntimeError(f"角色 {self.id} 未配置 RoleServices")
-        if self._agent is None:
-            self._agent = RoleAgent(
-                context_builder=self.services.context,
-                llm_provider=self.services.provider,
-                role_hooks=self.services.hooks,
-                events=self.services.events,
-                role_view_provider=self.services.role_view_provider,
-                tool_gateway=self.services.tool_gateway,
-                tool_schema_provider=self.services.tool_schema_provider,
-                llm_timeout_seconds=self.services.llm_timeout_seconds,
-            )
-        return self._agent
+    # -- 历史写入与序号 --------------------------------------------------
+    def _next_seq(self) -> int:
+        """分配下一个角色内知识序号。"""
+        self._seq += 1
+        return self._seq
 
     def record_observation(self, entry: HistoryEntry) -> None:
-        """把一条中立观察写入历史（不开回合也会记录）。"""
-        self.history.append(entry)
-        self.save()
+        """把一条中立观察写入历史并立即持久化，不开回合也会记录。"""
+        self.apply(RolePatch(history=(entry,)))
 
-    def commit_turn(self, intent_kind: str, response: RoleResponse) -> None:
-        """提交点写入历史：只追加已说出的台词（观察已在感知时记录）。"""
-        if response.say:
-            self.history.append(
-                HistoryEntry(
-                    "dialogue",
-                    {"say": response.say},
-                    source_id=self.id,
-                )
-            )
+    def apply(self, patch: RolePatch) -> RolePatch:
+        """原子应用角色补丁，并返回带实际 seq 的历史副本。
 
-    def append_exchange(self, user_text: str, role_text: str | None) -> None:
-        """直接追加一问一答；主要用于导入外部历史或测试。"""
-        self.history.append(HistoryEntry("observation", {"text": user_text}))
-        if role_text:
-            self.history.append(
-                HistoryEntry(
-                    "dialogue",
-                    {"say": role_text},
-                    source_id=self.id,
-                )
-            )
-
-    def append_entry(self, entry: HistoryEntry) -> None:
-        """追加一条中立历史条目；供效果处理器等 role 域内写入方使用。"""
-        self.history.append(entry)
-
-    def trim_history(self, keep_recent: int) -> int:
-        """裁掉旧历史，只留最近 keep_recent 条；返回裁剪条数。
-
-        摘要/压缩等长期记忆策略不内置，由开发者用 hooks 实现。
+        先同步应用声明式 updates，再追加历史并保存；保存失败时回滚卡、历史与
+        seq，且不发布任何提交事实。seq 只能由 Role 在提交点统一分配。
         """
-        keep_recent = max(0, keep_recent)
-        trimmed = max(0, len(self.history) - keep_recent)
-        if trimmed:
-            self.history = self.history[-keep_recent:] if keep_recent else []
-        return trimmed
+        if not patch.updates and not patch.history:
+            return patch
+        if patch.updates and self._services is None:
+            raise RuntimeError(f"角色 {self.id} 未配置 RoleServices")
+        prev_card = copy.deepcopy(self._card) if patch.updates else None
+        prev_seq = self._seq
+        prev_len = len(self._history)
+        stored: list[HistoryEntry] = []
+        try:
+            if patch.updates:
+                self._services.apply_updates(self, patch.updates)
+            for entry in patch.history:
+                item = replace(copy.deepcopy(entry), seq=self._next_seq())
+                self._history.append(item)
+                stored.append(item)
+            if patch.history:
+                self._save()
+        except Exception:
+            del self._history[prev_len:]
+            if prev_card is not None:
+                self._card = prev_card
+            self._seq = prev_seq
+            raise
+        return RolePatch(
+            history=tuple(copy.deepcopy(stored)),
+            updates=tuple(copy.deepcopy(patch.updates)),
+        )
+
+    def update_card(self, updates: dict) -> tuple[str, ...]:
+        """按白名单更新角色卡，id 不可变，开放配置字典采用合并语义。
+
+        先构造新卡并校验 context/tool 配置，再整体替换，避免非法配置污染活角色；
+        返回实际生效字段，未知字段静默忽略。
+        """
+        mutable = {
+            "name",
+            "persona",
+            "goals",
+            "secrets",
+            "fallback_lines",
+            "data",
+            "context_config",
+            "tool_config",
+            "plugin_config",
+        }
+        config_keys = {"data", "context_config", "tool_config", "plugin_config"}
+        applied: dict = {}
+        for key, value in updates.items():
+            if key not in mutable:
+                continue
+            if key in config_keys:
+                if not isinstance(value, dict):
+                    raise ValueError(f"角色卡字段 {key} 必须是字典")
+                applied[key] = {**getattr(self.card, key), **value}
+            else:
+                applied[key] = value
+        if not applied:
+            return ()
+        new_card = replace(self.card, **applied)
+        # 先校验配置形状，避免卡已替换后派生策略才失败
+        if "context_config" in applied:
+            ContextPolicy.from_dict(new_card.context_config)
+        if "tool_config" in applied:
+            ToolPolicy.from_dict(new_card.tool_config)
+        self._card = new_card
+        return tuple(sorted(applied))
 
     def history_snapshot(self, limit: int | None = None) -> tuple[HistoryEntry, ...]:
-        """只读历史查询；不把可变的 history 容器交给外部。"""
+        """返回与活角色独立的历史快照，并支持 limit。"""
         if limit is None:
-            return tuple(self.history)
-        if limit <= 0:
+            entries = tuple(self._history)
+        elif limit <= 0:
             return ()
-        return tuple(self.history[-limit:])
+        else:
+            entries = tuple(self._history[-limit:])
+        return copy.deepcopy(entries)
 
     def view(self) -> RoleView:
-        """跨层只读快照；节点状态与队列在表层，不混进角色视图。"""
+        """返回跨层只读快照；节点状态与队列不混进角色视图。"""
         return RoleView(
             card=copy.deepcopy(self.card),
             turn_count=self.turn_count,
         )
 
-    def update_card(self, updates: dict) -> tuple[str, ...]:
-        """按角色域白名单更新卡片；合并与策略刷新由 RoleProfile 负责。"""
-        applied = self.profile.update_card(updates)
-        if applied:
-            self.card = self.profile.card
-        return applied
-
-    def save(self) -> None:
-        """把当前历史写入角色存档；未注入 store 时不做任何事。"""
-        if self.services is None:
-            return
-        self.services.store.save(self.id, self.history)
+    def _save(self) -> None:
+        """通过 Services 把当前历史写入存档；未装配服务时不做任何事。"""
+        if self._services is not None:
+            self._services.save_history(self.id, tuple(self._history))

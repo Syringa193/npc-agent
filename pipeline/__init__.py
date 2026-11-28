@@ -1,9 +1,26 @@
-"""连接层：把输入层、对话核心与输出层接起来。
+"""系统组合根与游戏接入门面：装配适配器、预设、插件和对话 runtime。
 
-对外只暴露 Pipeline；对话语义与回合生命周期都在 conversation/。
+Pipeline 负责共享能力装配与薄转发，GameSession 面向游戏隐藏其内部结构；
+两者不解释剧情、世界真相或消息去重语义。
 """
 
+from .adapter import AdapterLifecycle, GameAdapter, GameStatePort
+from .assembly import build_game_session
+from .channels import ChannelPlan
 from .core import Pipeline
+from .loader import PluginLoader
 from .presets import PresetStack, install_preset
+from .session import GameSession
 
-__all__ = ["Pipeline", "PresetStack", "install_preset"]
+__all__ = [
+    "AdapterLifecycle",
+    "ChannelPlan",
+    "GameAdapter",
+    "GameSession",
+    "GameStatePort",
+    "Pipeline",
+    "PluginLoader",
+    "PresetStack",
+    "build_game_session",
+    "install_preset",
+]

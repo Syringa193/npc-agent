@@ -1,18 +1,12 @@
-"""角色持久化：存档协议、本地 JSON 实现与通用文件工具。"""
+"""角色存档文件工具入口，只导出路径安全、JSON 读取与原子写入。
 
-from .contracts import (
-    ROLE_RECORD_VERSION,
-    RoleRecord,
-    RoleStore,
-)
+JsonRoleStore 从 json_store 子模块显式导入，避免文件工具 import 时连带初始化
+具体存档实现；store 只拥有历史，不保存角色卡或运行态。
+"""
+
 from .json_file import StoreKeyError, atomic_write_json, read_json, safe_key
-from .json_store import JsonRoleStore
 
 __all__ = [
-    "ROLE_RECORD_VERSION",
-    "JsonRoleStore",
-    "RoleRecord",
-    "RoleStore",
     "StoreKeyError",
     "atomic_write_json",
     "read_json",

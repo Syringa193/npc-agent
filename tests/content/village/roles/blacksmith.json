@@ -25,7 +25,7 @@
     "* 铁锤擦了把汗，没有说话。",
     "炉火噼啪作响，铁锤似乎没听见你的话。"
   ],
-  "intake": {
+  "activation": {
     "threshold": 0.7,
     "cooldown_seconds": 5.0
   }

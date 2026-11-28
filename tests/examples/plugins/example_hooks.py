@@ -6,7 +6,7 @@ PLUGIN_KIND = "interface"：api 是 InterfaceAPI，由 Pipeline 持有，只暴�
 """
 
 from interfaces import ActionContext, InterfaceAPI
-from conversation.plugins.defaults.default_actions import MoveTo
+from conversation.actions import MoveTo
 from conversation.turn_events import TurnCompleted
 
 PLUGIN_KIND = "interface"

@@ -1,37 +1,34 @@
-"""上下文策略与组装器：策略描述怎么组织上下文，组装器按策略收集块。
+"""上下文中心：收集来源、稳定排序，并提供可选压缩调用相位。
 
-排序规则：先按 StabilityTier（稳定在前、易变在后），同层按注册顺序。
-本次触发（直接对话/观察描述/内心目标）永远追加在最尾部。这样历史之前的
-前缀逐字节稳定，每轮只有尾部变化，前缀缓存命中最大化。
-
-全局 contributor 来自装配方；档案级 contributor 挂在 profile 上，实现
-"这个角色额外知道什么"（职业知识、专长）而不用改核心。
+builder 只拥有固定流程与不变量校验，不实现 token、轮次或摘要策略。未注入
+compactor 时保持原始构建结果；具体策略放在 context/compaction/ 等功能文件中。
 """
 
+from __future__ import annotations
+
+import copy
+import inspect
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any
 
-from conversation.role.protocols import ContextRolePort
-from conversation.role.context.trigger import render_trigger
-from conversation.role.types import ContextContributor
-from conversation.types import ContextBlock, Message
+from conversation.role.protocols import Compactor, ContextContributor, ContextRolePort
+from conversation.role.types import ContextBlock, ContextBuild
 
-
-@dataclass
-class ContextBuild:
-    """上下文组装结果：交给 LLM 的消息序列 + 观测用块明细。"""
-
-    messages: list[Message]
-    blocks: list[ContextBlock]
+from .compaction.types import CompactionRequest, validate_compaction_result
+from .trigger import render_trigger
 
 
 class ContextBuilder:
-    """按策略收集并排序上下文来源，产出一次请求的消息与块明细。"""
+    """按策略收集上下文来源，并在显式相位调用可选压缩能力。"""
 
-    def __init__(self) -> None:
-        """创建空的全局来源列表；角色级来源从 profile 读取。"""
+    def __init__(self, compactor: Compactor | None = None) -> None:
+        """创建来源列表，并可注入一个默认关闭的压缩策略。"""
         self._contributors: list[ContextContributor] = []
+        self.compactor: Compactor | None = compactor
+
+    def set_compactor(self, compactor: Compactor | None) -> None:
+        """替换压缩策略；None 表示关闭。"""
+        self.compactor = compactor
 
     def register(self, contributor: ContextContributor) -> Callable[[], None]:
         """注册全局来源，返回撤销函数。"""
@@ -51,15 +48,14 @@ class ContextBuilder:
         trigger: dict[str, Any],
         game_view: dict[str, Any] | None,
     ) -> ContextBuild:
-        """组装当前回合的完整上下文。"""
-        policy = role.profile.context
-        contributors = list(self._contributors) + list(role.profile.contributors)
+        """收集并排序来源，追加当前 trigger，不执行压缩策略。"""
+        policy = role.context_policy
+        contributors = list(self._contributors)
         if policy.allowed_sources is not None:
             allowed = set(policy.allowed_sources)
             contributors = [c for c in contributors if c.source in allowed]
 
-        blocks: list[ContextBlock] = []
-        # sorted 是稳定排序：同层级保持注册顺序
+        blocks = []
         for contributor in sorted(contributors, key=lambda c: c.tier):
             messages = contributor.render(
                 role, intent_kind, trigger, game_view
@@ -69,17 +65,42 @@ class ContextBuilder:
                     ContextBlock(contributor.source, contributor.tier, tuple(messages))
                 )
 
-        trigger = render_trigger(intent_kind, trigger)
-        if policy.max_prompt_chars is not None:
-            total = sum(b.char_count for b in blocks) + sum(
-                len(m.content) for m in trigger
-            )
-            # 从最易变的尾部整块裁剪，保住稳定前缀；至少留一个块。
-            # 触发消息永远保留，极端情况下总长度可能超过上限。
-            while total > policy.max_prompt_chars and len(blocks) > 1:
-                removed = blocks.pop()
-                total -= removed.char_count
+        trigger_messages = tuple(render_trigger(intent_kind, trigger))
+        return ContextBuild(blocks, trigger=trigger_messages)
 
-        messages = [m for block in blocks for m in block.messages]
-        messages.extend(trigger)  # 本次触发永远在尾部
-        return ContextBuild(messages=messages, blocks=blocks)
+    async def compact(
+        self,
+        build: ContextBuild,
+        *,
+        role_id: str,
+        turn_id: str,
+        history_count: int,
+        max_prompt_chars: int | None,
+        options: dict[str, Any],
+    ) -> ContextBuild:
+        """在显式相位调用可选压缩策略，并统一校验结果。
+
+        未注入 compactor 时原样返回；builder 不实现具体预算策略，只构造请求、
+        等待同步/异步结果，再核对 trigger、尾部位置、预算与报告字数。
+        """
+        if self.compactor is None:
+            return build
+        request = CompactionRequest(
+            role_id,
+            turn_id,
+            build,
+            history_count,
+            max_prompt_chars,
+            copy.deepcopy(options),
+        )
+        result = self.compactor(request)
+        if inspect.isawaitable(result):
+            result = await result
+        return validate_compaction_result(
+            request,
+            result,
+            max_prompt_chars=max_prompt_chars,
+        )
+
+
+__all__ = ["ContextBuilder"]

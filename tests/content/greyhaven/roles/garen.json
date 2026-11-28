@@ -19,7 +19,7 @@
     "timeout_seconds": 5
   },
   "influence": {},
-  "intake": {
+  "activation": {
     "threshold": 0.6,
     "cooldown_seconds": 0.0
   }

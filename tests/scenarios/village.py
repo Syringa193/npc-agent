@@ -8,7 +8,8 @@ from inbound import (
     direct_event,
     group_resolver,
 )
-from conversation.types import LLMRequest, LLMResponse
+from conversation.role.types import LLMRequest, LLMResponse
+from conversation.types import Activation
 from conversation.turn_events import TurnCompleted
 
 from tests.support.harness import build
@@ -58,6 +59,7 @@ async def run() -> dict:
             source_id="world",
             audience="square",
             payload={"text": "广场上有人大喊：有贼！", "salience": 0.9},
+            activation=Activation.AUTO,
         )
         results = await h.pipeline.submit_batch(adapter.adapt(alarm))
         assert any(result is not None for result in results)

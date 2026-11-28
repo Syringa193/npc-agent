@@ -2,7 +2,8 @@
 
 外部只通过 runtime.py 的方法交互：
 - 结构类 event 直接改 runtime 自身（topology/scheduler/plugins）；
-- 节点类 event 生成 Effect 交给目标 RoleRuntime（effect 是改节点的唯一途径）。
+- 节点类 event 生成 Effect 交给目标 RoleRuntime（effect 是角色间改节点的
+  唯一途径，且不能指向自己）。
 
 graph 只提供静态关系；scheduler 只发放执行许可；role 只提供持久领域。
 核心内置 effect kind 只有 perceive / cancel / activate；语义 kind 由插件注册。
@@ -15,25 +16,33 @@ import asyncio
 import inspect
 import itertools
 import json
+import logging
 from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from conversation.actions import ActionRegistry
-from conversation.events import EventStream
+from conversation.graph.edges import Edge
 from conversation.graph.topology import GraphTopology
 from conversation.plugins.policy_chains import (
+    BusyPolicyChain,
     GateChain,
     PrecommitChain,
-    ReplacePolicyChain,
 )
 from conversation.plugins.host import PluginHost
-from conversation.plugins.projection import ReadOnlyRoleRuntimes, RoleViews
-from conversation.plugins.tool_registry import ToolRegistry
+from conversation.runtime.views import ReadOnlyRoleRuntimes, RoleViews
+from conversation.tool_registry import ToolRegistry
 from conversation.role.manager import RoleManager
-from conversation.role.profile import RoleProfile
-from conversation.role.role import Role
-from conversation.role.store.contracts import RoleRecord
-from conversation.role.types import RoleCard, RoleView
-from conversation.runtime.output import OutputGateway, OutputSink
+from conversation.role.types import (
+    HistoryEntry,
+    INITIATE,
+    REACT,
+    RoleCard,
+    RoleRecord,
+    RoleView,
+    TurnToken,
+    TurnProduct,
+)
+from conversation.runtime.output import OutputGateway, OutputSink, ResolvedTurnProduct
 from conversation.runtime.role_runtime import RoleRuntime
 from conversation.runtime.views import (
     PluginGameView,
@@ -53,28 +62,33 @@ from conversation.turn_events import (
     RoleOpened,
     StateUpdated,
 )
+from conversation.effects import EffectRegistry
+from conversation.event_stream import EventStream
 from conversation.types import (
-    INITIATE,
-    REACT,
+    Activation,
     Effect,
     EffectDrop,
     EffectReceipt,
-    EffectRegistry,
     EffectResult,
-    HistoryEntry,
+    EffectTarget,
+    GameResponse,
     InboundDrop,
     PerceivedEvent,
     StateUpdate,
     TurnResult,
-    TurnToken,
 )
 
+if TYPE_CHECKING:
+    from conversation.role.types import RoleUpdateRegistry
 
-class ConversationRuntime:
-    """对话层唯一门面：装配角色、调度、拓扑与插件，并协调回合。
+log = logging.getLogger(__name__)
 
-    这是可供 extension 继承的骨架：调度器、节点外壳与关键决策点都是
-    受保护模板方法，默认实现委托给现有插件链；子类可覆盖而不改基类。
+
+class SingleRuntime:
+    """单角色对话门面，装配角色、调度、拓扑与插件并协调回合。
+
+    只通过 RoleManager 访问角色，所有跨角色影响都走 deliver_effect；本类拥有
+    结构事件与节点事件门面，extension 可继承替换骨架而不修改核心实现。
     """
 
     _role_runtime_class: type[RoleRuntime] = RoleRuntime
@@ -87,38 +101,36 @@ class ConversationRuntime:
         roles: RoleManager,
         effects: EffectRegistry,
         action_registry: ActionRegistry,
+        role_updates: RoleUpdateRegistry,
         tool_registry: ToolRegistry,
-        game_input=None,
+        game_input: Any = None,
         state_update_handler: Callable[[dict], None] | None = None,
         topology: GraphTopology | None = None,
         max_concurrent_turns: int = 4,
         inbound_gate: Callable | None = None,
         inbound_middleware: Callable | None = None,
     ) -> None:
-        """装配调度、输出、闸门、插件宿主与对外膜所需的全部依赖。
-
-        `tool_registry` / `action_registry` 只用于给 PluginHost 提供注册入口；
-        工具执行在 role 域，动作执行在 outbound，runtime 不解释它们。
-        `inbound_middleware` 先于 `inbound_gate` 处理全部 submit 信号。
-        """
+        """装配调度、输出、闸门、插件宿主与只读视图，并接入入站边界。"""
         self._game_input = game_input
         self._state_update_handler = state_update_handler
         self._inbound_gate = inbound_gate
         self._inbound_middleware = inbound_middleware
         self.events = events
         self.effects = effects
+        self._action_registry = action_registry
         self.roles = roles
         self._topology = topology or GraphTopology()
         self._max_concurrent_turns = max(1, int(max_concurrent_turns))
         self.scheduler = self._create_scheduler()
         self._activation_gate = GateChain()
         self._initiate_gate = GateChain()
-        self._replace_policy = ReplacePolicyChain()
+        self._busy_policy = BusyPolicyChain()
         self._precommit_policy = PrecommitChain()
         self._output_gateway = self._create_output_gateway(output_sink)
         self._runtimes: dict[str, RoleRuntime] = {}
         self._seq = itertools.count(1)
         self._inbound_handlers: dict[type, Callable] = {}
+        self._closed = False
 
         self.plugin_views = PluginViews(
             roles=RoleViews(self.roles),
@@ -134,10 +146,11 @@ class ConversationRuntime:
             tool_registry=tool_registry,
             activation_gate=self._activation_gate,
             initiate_gate=self._initiate_gate,
-            replace_policy=self._replace_policy,
+            busy_policy=self._busy_policy,
             precommit_policy=self._precommit_policy,
             effects=self.effects,
             action_registry=action_registry,
+            role_updates=role_updates,
         )
         self._install_core_effects()
 
@@ -152,9 +165,24 @@ class ConversationRuntime:
         """创建输出网关；扩展可替换交付/补偿策略。"""
         return OutputGateway(events=self.events, output_sink=output_sink)
 
-    async def _route_effect(self, effect: Effect) -> Effect | EffectDrop | None:
-        """投递前路由；默认走插件中间件，丢弃决定终止本次投递。"""
-        return await self.plugins.route(effect)
+    def resolve_turn_product(self, product: TurnProduct) -> ResolvedTurnProduct:
+        """在提交前解析 Runtime 命令规格，失败则不写 Role。"""
+        commands = product.runtime
+        if commands.say is not None and not isinstance(commands.say, str):
+            raise TypeError("RuntimeCommands.say 必须是字符串或 None")
+        actions = tuple(
+            self._action_registry.parse(item) for item in commands.actions
+        )
+        effects = []
+        for item in commands.effects:
+            if not isinstance(item, dict) or not isinstance(item.get("kind"), str):
+                raise TypeError("效果规格必须是带 kind 的对象")
+            effects.append(self.effects.parse_declarable(item["kind"], item))
+        return ResolvedTurnProduct(
+            product=product,
+            response=GameResponse(say=commands.say, actions=list(actions)),
+            effects=tuple(effects),
+        )
 
     # -- 核心内置 effect handler -----------------------------------------
     def _install_core_effects(self) -> None:
@@ -168,7 +196,7 @@ class ConversationRuntime:
         )
 
     @staticmethod
-    def _effect_perceive(node: RoleRuntime, effect: Effect) -> EffectResult:
+    def _effect_perceive(node: EffectTarget, effect: Effect) -> EffectResult:
         """记录开放观察并返回是否请求开工。"""
         node.record_observation(
             HistoryEntry(
@@ -177,72 +205,100 @@ class ConversationRuntime:
                 source_id=effect.source_id,
             )
         )
-        return EffectResult(effect.activate is not False, "recorded")
+        return EffectResult(
+            effect.activation is not Activation.NEVER, "recorded"
+        )
 
     @staticmethod
-    def _effect_cancel(node: RoleRuntime, effect: Effect) -> EffectResult:
+    async def _effect_cancel(node: EffectTarget, effect: Effect) -> EffectResult:
         """取消节点在途（提交前）与排队工作。"""
-        canceled = node.cancel(effect.reason or "canceled")
+        canceled = await node.cancel(effect.reason or "canceled")
         return EffectResult(False, "canceled", tuple(canceled))
 
     @staticmethod
-    def _effect_activate(node: RoleRuntime, effect: Effect) -> EffectResult:
+    def _effect_activate(node: EffectTarget, effect: Effect) -> EffectResult:
         """请求开工；不记录新观察，由 intent 选择激活或发起闸门。"""
         return EffectResult(True, "activate")
 
     # -- 生命周期：开关角色 ----------------------------------------------
-    def _create_role_runtime(self, role: Role) -> RoleRuntime:
+    def _create_role_runtime(self, role_id: str) -> RoleRuntime:
         """按 `_role_runtime_class` 为角色创建节点动态外壳。"""
         return self._role_runtime_class(
-            role.id,
+            role_id,
             roles=self.roles,
             runtime=self,
             events=self.events,
             activation_gate=self._activation_gate,
             initiate_gate=self._initiate_gate,
-            replace_policy=self._replace_policy,
+            busy_policy=self._busy_policy,
             precommit_policy=self._precommit_policy,
             effect_registry=self.effects,
         )
 
-    async def open_role(
-        self, profile: RoleProfile | RoleCard
-    ) -> RoleView:
+    async def open_role(self, card: RoleCard) -> RoleView:
         """打开角色，建立运行时与拓扑成员；重复打开保持原节点。"""
-        role_id = (
-            profile.id if isinstance(profile, RoleCard) else profile.card.id
-        )
-        role = self.roles.open(profile)
-        view = role.view()
+        if self._closed:
+            raise RuntimeError("SingleRuntime 已关闭")
+        role_id = card.id
+        view = self.roles.open(card)
         self._topology.add_member(role_id)
         if self.get_role_runtime(role_id) is None:
-            self._runtimes[role_id] = self._create_role_runtime(role)
+            self._runtimes[role_id] = self._create_role_runtime(role_id)
             await self.events.emit(RoleOpened(role_id))
         return view
 
     async def close_role(self, role_id: str, reason: str = "") -> None:
-        """先取消节点工作，再移除拓扑成员并归档角色。"""
+        """先禁止新输入并取消工作，归档成功后才拆除节点与拓扑。"""
         role_runtime = self.get_role_runtime(role_id)
+        committed_turn = None
         if role_runtime is not None:
-            if (
-                role_runtime.turn_state.current_token is not None
-                and not role_runtime.turn_state.precommit()
-            ):
-                await self.events.emit(
-                    CompensationNeeded(
-                        role_id,
-                        "close_postcommit",
-                        role_runtime.turn_state.current_token.turn_id,
-                        reason,
-                    )
-                )
-            await self._cancel_node(role_id, "role_closed")
+            previous_last = role_runtime.last_turn
+            active = role_runtime.active_turn
             role_runtime.enabled = False
+            await self._cancel_node(role_id, "role_closed")
+            settled = role_runtime.last_turn
+            if active is not None and active.committed:
+                committed_turn = active
+            elif (
+                settled is not None
+                and settled is not previous_last
+                and settled.committed
+            ):
+                committed_turn = settled
+        try:
+            closed = self.roles.close(role_id)
+        except Exception:
+            if role_runtime is not None:
+                role_runtime.enabled = True
+            raise
         self._topology.remove_member(role_id)
         self._runtimes.pop(role_id, None)
-        closed = self.roles.close(role_id)
+        if committed_turn is not None:
+            await self.events.emit(
+                CompensationNeeded(
+                    role_id=role_id,
+                    turn_id=committed_turn.token.turn_id,
+                    kind="close_postcommit",
+                    reason=reason,
+                )
+            )
         if role_runtime is not None or closed:
             await self.events.emit(RoleClosed(role_id, reason))
+
+    async def close(self, reason: str = "runtime_closed") -> None:
+        """关闭全部角色与调度器；单个角色归档失败不阻止其余清理。"""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await self.plugins.close()
+            for role_id in list(self._runtimes):
+                try:
+                    await self.close_role(role_id, reason)
+                except Exception:
+                    log.exception("[%s] 关闭角色失败", role_id)
+        finally:
+            await self.scheduler.close()
 
     async def _cancel_node(self, role_id: str, reason: str) -> None:
         """生命周期取消：走节点 effect 入口并等待静默；不经过路由中间件。"""
@@ -251,10 +307,11 @@ class ConversationRuntime:
             return
         await role_runtime.receive_effect(
             Effect(
-                source_id="runtime",
+                source_id="",
                 target_id=role_id,
                 kind="cancel",
                 reason=reason,
+                meta={"runtime_internal": True},
             )
         )
         await role_runtime.wait_idle()
@@ -269,9 +326,9 @@ class ConversationRuntime:
     ) -> None:
         """增删一条纯通道边；config=None 表示删除，否则交给插件解释。"""
         if config is None:
-            self._topology.remove_edge(source_id, target_id)
+            self._topology.edges.remove_edge(source_id, target_id)
         else:
-            self._topology.add_edge(source_id, target_id)
+            self._topology.edges.add_edge(Edge(source_id, target_id))
         await self.events.emit(
             EdgeChanged(source_id, target_id, config, reason)
         )
@@ -282,9 +339,46 @@ class ConversationRuntime:
         """替换调度规则（ORDER + READY），返回恢复句柄。"""
         return self.scheduler.set_rule(rule)
 
+    def register_inbound_handler(
+        self, event_type: type, handler: Callable
+    ) -> Callable[[], None]:
+        """注册自定义入站信号处理器，返回撤销函数。"""
+        previous = self._inbound_handlers.get(event_type)
+        self._inbound_handlers[event_type] = handler
+
+        def remove() -> None:
+            """撤销本次注册并恢复旧处理器。"""
+            if self._inbound_handlers.get(event_type) is handler:
+                if previous is None:
+                    self._inbound_handlers.pop(event_type, None)
+                else:
+                    self._inbound_handlers[event_type] = previous
+
+        return remove
+
     # -- 节点类 event：生成 Effect 交给目标节点 --------------------------
-    async def deliver_effect(self, effect: Effect) -> EffectReceipt:
-        """唯一投递路径：路由钩子 → 目标 RoleRuntime.receive_effect。"""
+    async def _route_effect(self, effect: Effect) -> Effect | EffectDrop | None:
+        """投递前路由；默认走插件中间件，丢弃决定终止本次投递。"""
+        return await self.plugins.route(effect)
+
+    async def deliver_effect(
+        self, effect: Effect, *, wait: bool = True
+    ) -> EffectReceipt:
+        """唯一投递路径，支持路由钩子、自目标拒绝与可选结果等待。
+
+        路由前后都拒绝 source==target；accepted 只表示 handler 受理，不保证激活
+        或完成。Turn 内用 wait=False 只取回执，外部 perceive/initiate 才等待结果。
+        """
+        if effect.source_id and effect.source_id == effect.target_id:
+            await self.events.emit(
+                EffectDropped(
+                    effect.source_id,
+                    effect.target_id,
+                    effect.kind,
+                    "self_target",
+                )
+            )
+            return EffectReceipt(effect, False, "self_target")
         routed = await self._route_effect(effect)
         if isinstance(routed, EffectDrop):
             await self.events.emit(
@@ -303,6 +397,16 @@ class ConversationRuntime:
                 )
             )
             return EffectReceipt(effect, False, "route_drop")
+        if routed.source_id and routed.source_id == routed.target_id:
+            await self.events.emit(
+                EffectDropped(
+                    routed.source_id,
+                    routed.target_id,
+                    routed.kind,
+                    "self_target",
+                )
+            )
+            return EffectReceipt(routed, False, "self_target")
         target = self.get_role_runtime(routed.target_id)
         if target is None or not target.enabled:
             reason = (
@@ -322,10 +426,18 @@ class ConversationRuntime:
                 routed.source_id,
                 routed.target_id,
                 routed.kind,
-                str(routed.meta.get("turn_id", "")),
+                str(
+                    routed.meta.get(
+                        "turn_id", routed.meta.get("origin_turn_id", "")
+                    )
+                ),
             )
         )
-        return await target.receive_effect(routed)
+        return await target.receive_effect(routed, wait=wait)
+
+    async def send_effect(self, effect: Effect) -> EffectReceipt:
+        """发送一条回合内 effect：只取受理回执，不等待目标回合。"""
+        return await self.deliver_effect(effect, wait=False)
 
     async def _submit_perceived(
         self, event: PerceivedEvent, *, inbound_checked: bool = False
@@ -350,7 +462,7 @@ class ConversationRuntime:
                     kind="perceive",
                     data=dict(event.payload),
                     intent=event.intent,
-                    activate=event.can_activate,
+                    activation=event.activation,
                     meta=dict(event.meta),
                 ),
                 False,
@@ -364,7 +476,7 @@ class ConversationRuntime:
                 kind="perceive",
                 data=dict(event.payload),
                 intent=event.intent,
-                activate=event.can_activate,
+                activation=event.activation,
                 meta=dict(event.meta),
             )
         )
@@ -376,7 +488,7 @@ class ConversationRuntime:
         *,
         source_id: str | None = None,
         intent: str = REACT,
-        can_activate: bool = True,
+        activation: Activation = Activation.AUTO,
         meta: dict | None = None,
     ) -> TurnResult | None:
         """把开放感知载荷交给节点的 perceive effect，并返回回合结果。"""
@@ -385,7 +497,7 @@ class ConversationRuntime:
             payload=dict(payload or {}),
             source_id=source_id,
             intent=intent,
-            can_activate=can_activate,
+            activation=activation,
             meta=dict(meta or {}),
         )
         receipt = await self._submit_perceived(event)
@@ -398,10 +510,11 @@ class ConversationRuntime:
         await self.events.emit(CancelRequested(role_id, reason))
         await self.deliver_effect(
             Effect(
-                source_id="runtime",
+                source_id="",
                 target_id=role_id,
                 kind="cancel",
                 reason=reason,
+                meta={"runtime_internal": True},
             )
         )
 
@@ -418,34 +531,17 @@ class ConversationRuntime:
             return None
         receipt = await self.deliver_effect(
             Effect(
-                source_id="runtime",
+                source_id="",
                 target_id=role_id,
                 kind="activate",
                 data={"goal": goal},
+                meta={**dict(meta or {}), "runtime_internal": True},
                 intent=INITIATE,
-                meta=dict(meta or {}),
             )
         )
         return receipt.turn_result
 
     # -- 外部输入 --------------------------------------------------------
-    def register_inbound_handler(
-        self, event_type: type, handler: Callable
-    ) -> Callable[[], None]:
-        """注册自定义入站信号处理器，返回撤销函数。"""
-        previous = self._inbound_handlers.get(event_type)
-        self._inbound_handlers[event_type] = handler
-
-        def remove() -> None:
-            """撤销本次注册并恢复旧处理器。"""
-            if self._inbound_handlers.get(event_type) is handler:
-                if previous is None:
-                    self._inbound_handlers.pop(event_type, None)
-                else:
-                    self._inbound_handlers[event_type] = previous
-
-        return remove
-
     @staticmethod
     def _event_text(event: object) -> str:
         """为观测事件渲染开放信号的可读文本。"""
@@ -459,7 +555,9 @@ class ConversationRuntime:
             )
         return str(event)
 
-    async def submit(self, event) -> TurnResult | None:
+    async def submit(
+        self, event: PerceivedEvent | StateUpdate
+    ) -> TurnResult | None:
         """提交单个外部信号（感知或廉价状态）；保持结果顺序。"""
         results = await self.submit_batch([event])
         return results[0] if results else None
@@ -544,7 +642,7 @@ class ConversationRuntime:
 
     def get_saved_role(self, role_id: str) -> RoleRecord:
         """从存档读取角色记录。"""
-        return self.roles.store.load(role_id)
+        return self.roles.load_saved_role(role_id)
 
     # -- 令牌与序号 ------------------------------------------------------
     def _next_seq(self) -> int:
@@ -563,7 +661,7 @@ class ConversationRuntime:
 
     # -- 收敛与观测 ------------------------------------------------------
     async def wait_idle(self) -> None:
-        """等待运行中回合清空；被插件持留的排队请求不算忙。"""
+        """等待运行中回合清空；被就绪规则持留的票不算忙。"""
         while True:
             await self.plugins.wait_idle()
             runtimes = self.list_role_runtimes()
@@ -575,6 +673,7 @@ class ConversationRuntime:
                 )
             if (
                 not any(r.current_token is not None for r in runtimes)
+                and not any(r.pending is not None for r in runtimes)
                 and self.scheduler.idle
             ):
                 return

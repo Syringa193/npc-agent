@@ -2,13 +2,14 @@
 
 动作形状由 ActionCodec 完全拥有：解析、校验与 schema 都在装配方注册项中。
 核心只提供文本通道 Say、codec 合同与注册表，不替具体动作猜字段类型。
-Say 来自响应的 say 字段，不经过动作注册表。
+Say 来自响应的 say 字段，不经过动作注册表。Emote/MoveTo 是随框架提供的
+默认动作内容，由默认栈通过 install_actions 注册；游戏可以换成自己的动作类型。
 """
 
 from __future__ import annotations
 
 import types
-from collections.abc import Callable
+from collections.abc import Callable, ItemsView
 from dataclasses import MISSING, dataclass, fields
 from typing import Any, Protocol, Union, get_args, get_origin, get_type_hints
 
@@ -116,6 +117,16 @@ class ActionRegistry:
 
         return remove
 
+    def parse(self, item: dict[str, Any]) -> Action:
+        """按注册 codec 解析一条模型动作规格。"""
+        if not isinstance(item, dict):
+            raise TypeError("动作规格必须是对象")
+        name = item.get("type")
+        if not isinstance(name, str) or name not in self._codecs:
+            raise ValueError(f"未知动作: {item!r}")
+        fields = {key: value for key, value in item.items() if key != "type"}
+        return self._codecs[name].parse(fields)
+
     def __contains__(self, name: object) -> bool:
         """判断动作名是否已注册。"""
         return name in self._codecs
@@ -124,7 +135,7 @@ class ActionRegistry:
         """按名称取动作 codec。"""
         return self._codecs.get(name)
 
-    def items(self):
+    def items(self) -> ItemsView[str, ActionCodec]:
         """返回名称到 codec 的可迭代视图。"""
         return self._codecs.items()
 
@@ -142,3 +153,26 @@ class ActionRegistry:
 def default_action_registry() -> ActionRegistry:
     """核心默认空注册表；具体动作由装配方按需注册。"""
     return ActionRegistry()
+
+
+# -- 默认动作内容 ----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Emote:
+    """一个具名表情/动作。"""
+
+    name: str
+
+
+@dataclass(frozen=True)
+class MoveTo:
+    """移动到某个目标对象附近。"""
+
+    target: str
+
+
+def install_actions(api: Any) -> None:
+    """注册默认动作类型 emote / move_to。"""
+    api.register_action("emote", DataclassActionCodec(Emote))
+    api.register_action("move_to", DataclassActionCodec(MoveTo))

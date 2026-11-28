@@ -1,13 +1,14 @@
 """调度器：一条全局 FIFO 等待队列 + N 个匿名执行槽。
 
-只回答“何时、按什么顺序、占多少资源”，不决定激活——激活是节点
-（RoleRuntime）的事。调度器不认识 Role/RoleRuntime，只消费 TurnRequest
-与 executor 回调。
+只回答“何时、按什么顺序、占多少资源”，不决定激活——激活与准入是角色
+RoleRuntime 的事。调度器不认识 Role/RoleRuntime，只消费 AdmissionTicket
+与 executor 回调；叫号（调用 executor）之前，工作还不是 Turn。
 
 - 默认顺序是 FIFO、全部就绪；插件通过独立 ORDER/READY 接缝组合策略。
-- 派发规则：按规则给出的顺序取**第一个就绪**的请求（持留的跳过），
+- 可选 base_rule 装配多角色调度策略；默认不启用，单角色只看到 FIFO。
+- 派发规则：按规则给出的顺序取**第一个就绪**的票（持留的跳过），
   N 个槽并行；就绪变化时插件调 wake() 触发重扫。
-- 单角色单槽位由 RoleRuntime 保证；调度器不按角色去重。
+- 单角色单票由 RoleRuntime 保证；调度器不按角色去重。
 """
 
 from __future__ import annotations
@@ -17,88 +18,118 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from conversation.types import TurnRequest
-from conversation.scheduler.rules import FifoRule, SchedulerRule
-from conversation.types import TurnAbortedError
-from conversation.events import EventStream
-from conversation.types import TurnPhase, TurnResult
-from conversation.turn_events import TurnAborted, TurnQueued
+from conversation.scheduler.rules import CompositeRule, FifoRule, SchedulerRule
+from conversation.turn_events import TicketQueued, TurnAborted
+from conversation.role.types import TurnAbortedError, TurnPhase
+from conversation.event_stream import EventStream
+from conversation.types import AdmissionTicket, TurnResult
 
 log = logging.getLogger(__name__)
 
-TurnExecutor = Callable[[TurnRequest], Awaitable["TurnResult | None"]]
+TicketExecutor = Callable[[AdmissionTicket], Awaitable["TurnResult | None"]]
 
 
 @dataclass
 class _Queued:
-    """调度器内部的一条排队请求。"""
+    """调度器内部的一张排队票。"""
 
-    request: TurnRequest
-    executor: TurnExecutor
+    ticket: AdmissionTicket
+    executor: TicketExecutor
     future: asyncio.Future
     cancelled: bool = field(default=False)
 
 
 class Scheduler:
-    """单 FIFO + N 匿名槽的调度器。"""
+    """单 FIFO + N 匿名槽的调度器，只消费 AdmissionTicket。
+
+    不知道角色准入，也不创建 Turn；按 ORDER 取第一个 READY 票，N 槽并行。
+    被 READY 持留的票仍在队列但不算 idle 的“可派发忙”，撤销只影响未叫号票。
+    """
 
     def __init__(
         self,
         events: EventStream,
         *,
         max_concurrent_turns: int = 4,
+        base_rule: SchedulerRule | None = None,
     ) -> None:
-        """初始化队列、槽上限与默认 FIFO 规则。"""
+        """初始化队列、槽上限与可选基础规则。"""
         self._events = events
         self._limit = max(1, int(max_concurrent_turns))
         self._queue: list[_Queued] = []
         self._inflight: set[str] = set()
         self._tasks: set[asyncio.Task] = set()
-        self._rule: SchedulerRule = FifoRule()
+        self._base_rule: SchedulerRule = base_rule or FifoRule()
+        self._plugin_rule: SchedulerRule | None = None
+        self._rule: SchedulerRule = self._base_rule
         self._changed = asyncio.Event()
         self._closed = False
 
     # -- 规则 ------------------------------------------------------------
-    def set_rule(self, rule: SchedulerRule | None) -> Callable[[], None]:
-        """替换调度规则；None 恢复默认 FIFO。返回恢复上一规则的句柄。"""
-        previous = self._rule
-        self._rule = rule or FifoRule()
+    def set_base_rule(self, rule: SchedulerRule | None) -> None:
+        """替换内置基础规则；None 恢复 FIFO，插件规则保持不变。"""
+        self._base_rule = rule or FifoRule()
+        self._refresh_rule()
         self.wake()
-        return lambda: self.set_rule(previous)
+
+    def set_rule(self, rule: SchedulerRule | None) -> Callable[[], None]:
+        """叠加插件规则；None 撤销叠加。返回恢复上一插件规则的句柄。"""
+        previous = self._plugin_rule
+        self._plugin_rule = rule
+        self._refresh_rule()
+        self.wake()
+
+        def restore() -> None:
+            """恢复调用 set_rule 之前的插件规则。"""
+            self.set_rule(previous)
+
+        return restore
+
+    def _refresh_rule(self) -> None:
+        """把基础规则与插件规则组合成当前有效规则。"""
+        if self._plugin_rule is None:
+            self._rule = self._base_rule
+            return
+        base = self._base_rule
+        plugin = self._plugin_rule
+        self._rule = CompositeRule(
+            orders=(base.order, plugin.order),
+            readiness=(base.is_ready, plugin.is_ready),
+        )
 
     @property
     def rule(self) -> SchedulerRule:
-        """当前调度规则。"""
+        """当前有效调度规则。"""
         return self._rule
 
     # -- 入队与派发 ------------------------------------------------------
     async def schedule(
         self,
-        request: TurnRequest,
+        ticket: AdmissionTicket,
         *,
-        executor: TurnExecutor,
+        executor: TicketExecutor,
     ) -> TurnResult | None:
-        """入队并等待本回合结果（被取消/顶替则返回 None）。"""
+        """入队并等待叫号结果（被撤销则返回 None）。"""
         loop = asyncio.get_running_loop()
         entry = _Queued(
-            request=request,
+            ticket=ticket,
             executor=executor,
             future=loop.create_future(),
         )
         self._queue.append(entry)
         self._changed.set()
         await self._events.emit(
-            TurnQueued(
-                request.role_id,
-                request.token.turn_id,
-                request.intent_kind,
+            TicketQueued(
+                ticket.role_id,
+                ticket.ticket_id,
+                ticket.intent_kind,
             )
         )
         self._try_dispatch()
         return await entry.future
 
     def _try_dispatch(self) -> None:
-        """在有空槽时派发第一个就绪请求；持留的跳过。"""
+        """在有空槽时派发第一个就绪票；持留的跳过。"""
         if self._closed:
             return
         while len(self._inflight) < self._limit:
@@ -106,101 +137,115 @@ class Scheduler:
             if entry is None:
                 break
             self._queue.remove(entry)
-            turn_id = entry.request.token.turn_id
-            self._inflight.add(turn_id)
+            ticket_id = entry.ticket.ticket_id
+            self._inflight.add(ticket_id)
             task = asyncio.create_task(self._run(entry))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
     def _pick_ready(self) -> _Queued | None:
-        """按规则顺序取第一个就绪且未取消的请求。"""
+        """按规则顺序取第一个就绪且未撤销的票。"""
         alive = [e for e in self._queue if not e.cancelled]
         if not alive:
             return None
-        ordered = self._rule.order([e.request for e in alive])
-        by_turn = {e.request.token.turn_id: e for e in alive}
-        for request in ordered:
-            entry = by_turn.get(request.token.turn_id)
-            if entry is not None and self._rule.is_ready(request):
+        ordered = self._rule.order([e.ticket for e in alive])
+        by_ticket = {e.ticket.ticket_id: e for e in alive}
+        for ticket in ordered:
+            entry = by_ticket.get(ticket.ticket_id)
+            if entry is not None and self._rule.is_ready(ticket):
                 return entry
         return None
 
     async def _run(self, entry: _Queued) -> None:
-        """执行一条请求，落定 future 并触发下一次派发。"""
-        turn_id = entry.request.token.turn_id
+        """叫号并执行一张票，落定 future 后触发下一次派发。"""
+        ticket_id = entry.ticket.ticket_id
         result: TurnResult | None = None
         try:
-            result = await entry.executor(entry.request)
+            result = await entry.executor(entry.ticket)
         except TurnAbortedError as exc:
-            await self._abort(entry.request, exc)
+            await self._abort(entry.ticket, exc)
         except asyncio.CancelledError:
             if entry.cancelled:
                 result = None
             else:
                 raise
         except Exception:
-            log.exception("[%s] 回合异常", entry.request.role_id)
+            log.exception("[%s] 取餐票执行异常", entry.ticket.role_id)
             await self._abort(
-                entry.request,
-                TurnAbortedError("回合异常", reason="error"),
+                entry.ticket,
+                TurnAbortedError("取餐票执行异常", reason="error"),
             )
         finally:
-            self._inflight.discard(turn_id)
+            self._inflight.discard(ticket_id)
             if not entry.future.done():
                 entry.future.set_result(result)
             self._changed.set()
             self._try_dispatch()
 
-    async def _abort(self, request: TurnRequest, error: TurnAbortedError) -> None:
-        """发出回合中止事实。"""
+    async def _abort(
+        self, ticket: AdmissionTicket, error: TurnAbortedError
+    ) -> None:
+        """发出中止事实；正常 Turn 会自行发 TurnAborted。"""
         phase = error.phase or TurnPhase.ABORTED
         await self._events.emit(
             TurnAborted(
-                request.role_id,
-                phase,
-                turn_id=request.token.turn_id,
+                role_id=ticket.role_id,
+                turn_id=ticket.token.turn_id,
+                phase=phase,
                 reason=error.reason,
             )
         )
 
     # -- 取消与查询 ------------------------------------------------------
+    def wake(self) -> None:
+        """就绪条件可能变化：重扫队列。排序/就绪插件调用。"""
+        self._changed.set()
+        self._try_dispatch()
+
     def cancel_queued(self, role_id: str) -> list[str]:
-        """撤回角色全部排队请求（不涉及运行中）；返回被取消的 turn_id。"""
-        removed = [e for e in self._queue if e.request.role_id == role_id and not e.cancelled]
+        """撤回角色全部排队票（不涉及活跃 Turn）；返回被撤销票号。"""
+        removed = [
+            e
+            for e in self._queue
+            if e.ticket.role_id == role_id and not e.cancelled
+        ]
         for entry in removed:
             self._queue.remove(entry)
             entry.cancelled = True
             if not entry.future.done():
                 entry.future.set_result(None)
         self._changed.set()
-        return [e.request.token.turn_id for e in removed]
+        return [e.ticket.ticket_id for e in removed]
 
-    def queued_turns(self, role_id: str) -> list[TurnRequest]:
-        """返回角色当前排队请求。"""
+    def cancel_queued_all(self) -> None:
+        """撤回全部排队票（关闭时用）。"""
+        for entry in list(self._queue):
+            self._queue.remove(entry)
+            entry.cancelled = True
+            if not entry.future.done():
+                entry.future.set_result(None)
+
+    def queued_tickets(self, role_id: str) -> list[AdmissionTicket]:
+        """返回角色当前排队票。"""
         return [
-            e.request
+            e.ticket
             for e in self._queue
-            if e.request.role_id == role_id and not e.cancelled
+            if e.ticket.role_id == role_id and not e.cancelled
         ]
-
-    def wake(self) -> None:
-        """就绪条件可能变化：重扫队列。排序/就绪插件调用。"""
-        self._changed.set()
-        self._try_dispatch()
 
     @property
     def idle(self) -> bool:
-        """没有运行中回合且没有可派发的就绪请求。
+        """没有在途票且没有可派发票；被就绪规则持留的票不算忙。
 
-        被插件持留（is_ready=False）的排队请求不计入“忙”：它们是在等
-        ready 条件，而不是在等资源。
+        持留票在等外部 ready 条件而非执行资源，因此 wait_idle 不会为它阻塞；
+        一旦 wake 后可派发，idle 立即变为 False。
         """
         if self._inflight:
             return False
         return self._pick_ready() is None
 
     async def wait_idle(self) -> None:
-        """等待系统进入静止（无运行中、无可派发请求）。"""
+        """等待系统进入静止（无在途、无可派发票）。"""
         while not self.idle:
             self._changed.clear()
             if self.idle:
@@ -215,28 +260,21 @@ class Scheduler:
             "inflight": sorted(self._inflight),
             "queued": [
                 {
-                    "role_id": e.request.role_id,
-                    "turn_id": e.request.token.turn_id,
-                    "intent_kind": e.request.intent_kind,
+                    "role_id": e.ticket.role_id,
+                    "ticket_id": e.ticket.ticket_id,
+                    "intent_kind": e.ticket.intent_kind,
                 }
                 for e in self._queue
                 if not e.cancelled
             ],
             "rule": type(self._rule).__name__,
+            "base_rule": type(self._base_rule).__name__,
         }
 
     async def close(self) -> None:
-        """关闭调度器：取消排队与运行中任务。"""
+        """关闭调度器：取消排队与在途任务。"""
         self._closed = True
         self.cancel_queued_all()
         for task in list(self._tasks):
             task.cancel()
         self._changed.set()
-
-    def cancel_queued_all(self) -> None:
-        """撤回全部排队请求（关闭时用）。"""
-        for entry in list(self._queue):
-            self._queue.remove(entry)
-            entry.cancelled = True
-            if not entry.future.done():
-                entry.future.set_result(None)

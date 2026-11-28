@@ -1,18 +1,15 @@
-"""角色 Agent 子域：回合执行器与模型/工具循环。
+"""角色 agent 子域：固定回合执行骨架与可替换的模型解析、结果路由。
 
-role_agent.py 负责一个角色回合的组装与执行；agent_loop.py 负责单次/多轮
-模型请求、解析、工具调用与降级。策略与产物 DTO 在 role/types.py。
+RoleAgent 负责上下文、provider、工具循环与产物准备；提交历史和交付输出仍由
+外层 Turn 控制，默认 parser/router 只是可替换的能力实现。
 """
 
-from conversation.role.types import AgentTurnOutcome, ToolPolicy
-
-from .agent_loop import AgentLoopResult, run_agent_loop
+from .response_parse import DefaultResponseParse
+from .result_router import DefaultResultRouter
 from .role_agent import RoleAgent
 
 __all__ = [
-    "AgentLoopResult",
-    "AgentTurnOutcome",
+    "DefaultResponseParse",
+    "DefaultResultRouter",
     "RoleAgent",
-    "ToolPolicy",
-    "run_agent_loop",
 ]

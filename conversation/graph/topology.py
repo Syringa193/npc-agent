@@ -1,7 +1,8 @@
 """静态关系图：只描述谁在场、谁能把消息传给谁。
 
-Topology 不持有激活状态、inbox、phase、epoch，也不执行投递或插件。
-Runtime 读这张图，自己决定何时、向谁投递；节点状态在 runtime 内。
+Topology 只持有成员、边与邻接查询；不持有 pending/ticket/phase 等节点状态，
+也不执行投递或插件。Runtime 读这张图，自己决定何时、向谁投递；节点状态在
+RoleRuntime 准入账本内。
 """
 
 from __future__ import annotations
@@ -40,20 +41,12 @@ class GraphTopology:
         return tuple(sorted(self._members))
 
     # -- 边 --------------------------------------------------------------
-    def add_edge(self, source_id: str, target_id: str) -> None:
-        """添加一条消息边。"""
-        self.edges.add_edge(Edge(source_id, target_id))
-
-    def remove_edge(self, source_id: str, target_id: str) -> bool:
-        """删除一条消息边，返回是否存在。"""
-        return self.edges.remove_edge(source_id, target_id)
-
     def edge(self, source_id: str, target_id: str) -> Edge | None:
         """按源/目标取边，精确边优先于通配边。"""
         return self.edges.edge(source_id, target_id)
 
     def out_edges(self, source_id: str) -> list[Edge]:
-        """展开通配边；调用方仍需自行跳过 source 与不存在的成员。"""
+        """展开通配边，并排除 source 自身与不在拓扑成员中的目标。"""
         expanded: list[Edge] = []
         for edge in self.edges.edges_from(source_id):
             if edge.target_id != "*":

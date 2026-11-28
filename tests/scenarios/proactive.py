@@ -6,8 +6,8 @@
 
 import tempfile
 
-from conversation.plugins.defaults.decision import Decision, ScriptedDecisionProvider
-from conversation.types import LLMRequest, LLMResponse
+from conversation.runtime.activation import Decision, ScriptedDecisionProvider
+from conversation.role.types import LLMRequest, LLMResponse
 
 from tests.support.harness import build
 

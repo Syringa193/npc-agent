@@ -1,13 +1,24 @@
-"""输出层对游戏的执行协议。真正接引擎时实现它（寻路/动画/对话气泡等）。"""
+"""输出层对游戏的执行协议与中性回执。"""
 
-from typing import Protocol
+from dataclasses import dataclass, field
+from typing import Any, Protocol
 
 from conversation.actions import Action
 
 
-class GameOutputPort(Protocol):
-    """游戏输出端口：执行中性动作。"""
+@dataclass(frozen=True)
+class ActionResult:
+    """游戏执行一个动作后的中性回执。"""
 
-    async def execute(self, role_id: str, action: Action) -> bool:
-        """执行一个中性动作。返回 False = 游戏侧合理性检查未通过。"""
+    ok: bool
+    reason: str = ""
+    handle: str | None = None
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+class GameOutputPort(Protocol):
+    """游戏输出端口：执行中性动作并返回结构化回执。"""
+
+    async def execute(self, role_id: str, action: Action) -> ActionResult:
+        """执行一个中性动作；ok=False 时通过 reason 说明拒绝原因。"""
         ...

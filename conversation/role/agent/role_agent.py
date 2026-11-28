@@ -1,42 +1,48 @@
-"""角色 Agent：组装并执行一个回合的思考阶段，不负责全局提交与交付。
+"""角色 agent：组装上下文、调用模型与只读工具，产出跨层回合产物。
 
-RoleAgent 属于 role 域：
-- 用 context 组装上下文；
-- 用 provider / agent loop 调模型与工具；
-- 产出 AgentTurnOutcome。
-
-排队、并发许可、历史提交、effects、输出交付由外层 RoleRuntime/OutputGateway
-控制。RoleAgent 只负责“怎么想、怎么说”，不反向实现全局调度。
+RoleAgent 负责 context、provider、agent loop 与指标，返回 AgentTurnOutcome。
+模型格式由 ResponseParse 解析，结果由 ResultRouter 分成 RolePatch 与
+RuntimeCommands；排队、generation、提交和交付仍由外层 Runtime 控制。
 """
 
 from __future__ import annotations
 
+import inspect
+import json
 import logging
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from conversation.role.agent.agent_loop import run_agent_loop
+from conversation.role.agent.response_parse import DefaultResponseParse
+from conversation.role.agent.result_router import DefaultResultRouter
 from conversation.role.protocols import (
     AgentTurnHost,
+    ContextPipeline,
+    EventSink,
+    GameViewProvider,
+    LLMProvider,
+    ResponseParse,
+    ResultRouter,
     RoleHooksPort,
-    RoleViewProvider,
-)
-from conversation.role.agent.agent_loop import run_agent_loop
-from conversation.role.context.builder import ContextBuilder
-from conversation.role.context.trigger import trigger_text
-from conversation.role.provider.base import LLMProvider
-from conversation.role.types import AgentTurnOutcome, RoleHookContext
-from conversation.events import EventStream
-from conversation.types import (
-    LLMRequest,
-    ToolCall,
     ToolGateway,
-    ToolResult,
     ToolSchemaProvider,
+)
+from conversation.role.types import (
+    AgentTurnOutcome,
+    ContextBuilt,
+    LLMRequest,
+    ResultRouteContext,
+    RoleHookContext,
+    ToolCall,
+    ToolPolicy,
+    ToolResult,
     TurnAbortedError,
     TurnPhase,
+    TurnStarted,
     TurnToken,
+    TurnProduct,
 )
-from conversation.turn_events import ContextBuilt, TurnStarted
 
 if TYPE_CHECKING:
     from conversation.role.role import Role
@@ -50,57 +56,75 @@ class RoleAgent:
     def __init__(
         self,
         *,
-        context_builder: ContextBuilder,
+        context_builder: ContextPipeline,
         llm_provider: LLMProvider,
         role_hooks: RoleHooksPort,
-        events: EventStream,
-        role_view_provider: RoleViewProvider,
+        events: EventSink,
+        game_view_provider: GameViewProvider,
         tool_gateway: ToolGateway | None = None,
         tool_schema_provider: ToolSchemaProvider | None = None,
-        llm_timeout_seconds: float | None = 20.0,
+        llm_timeout_seconds: float | None = None,
+        response_parse: ResponseParse | None = None,
+        result_router: ResultRouter | None = None,
     ) -> None:
         """保存回合执行所需的里层依赖。"""
         self._context_builder = context_builder
         self._llm_provider = llm_provider
         self._role_hooks = role_hooks
         self._events = events
-        self._role_view_provider = role_view_provider
+        self._game_view_provider = game_view_provider
         self._tool_gateway = tool_gateway
         self._tool_schema_provider = tool_schema_provider
         self._llm_timeout_seconds = llm_timeout_seconds
+        self._response_parse = response_parse or DefaultResponseParse()
+        self._result_router = result_router or DefaultResultRouter()
 
     async def run(
         self,
         role: Role,
         intent_kind: str,
-        trigger: dict,
+        trigger: dict[str, Any],
         token: TurnToken,
         role_runtime: AgentTurnHost,
     ) -> AgentTurnOutcome:
-        """准备并执行一个回合。激活即必跑：要不要开口在激活前由闸门决定。"""
+        """完成 BUILD→模型/工具→ResultRouter→READY，返回未提交产物。
+
+        上下文 hooks 与压缩后再次校验 generation；解析、路由和工具调用都只在
+        本角色回合内准备数据。历史提交、effect 投递和输出交付由外层 Turn 执行。
+        """
         role_id = role.card.id
         turn_start = time.perf_counter()
 
         role_runtime.advance_phase(TurnPhase.BUILDING_CONTEXT)
         await self._events.emit(
             TurnStarted(
-                role_id,
-                trigger_text(trigger),
-                intent_kind,
-                token.turn_id,
-                token.turn_seq,
+                role_id=role_id,
+                turn_id=token.turn_id,
+                text=self._trigger_text(trigger),
+                intent_kind=intent_kind,
+                turn_seq=token.turn_seq,
             )
         )
 
-        hook_context = RoleHookContext(role_id, token, intent_kind)
+        hook_context = RoleHookContext(token, intent_kind)
+        game_view = self._game_view_provider(role_id)
         context_build = self._context_builder.build(
             role,
             intent_kind,
             trigger,
-            self._role_view_provider(role_id),
+            game_view,
         )
         context_build = await self._role_hooks.after_context_build(
             hook_context, context_build
+        )
+        role_runtime.raise_if_token_invalid(token)
+        context_build = await self._context_builder.compact(
+            context_build,
+            role_id=role_id,
+            turn_id=token.turn_id,
+            history_count=len(role.history_snapshot()),
+            max_prompt_chars=role.context_policy.max_prompt_chars,
+            options=role.context_policy.options,
         )
         log.info(
             "[%s] 上下文(%s): %s",
@@ -123,7 +147,7 @@ class RoleAgent:
 
         context_done = time.perf_counter()
         llm_start = time.perf_counter()
-        tool_policy = role.profile.tools
+        tool_policy: ToolPolicy = role.tool_policy
         use_tools = self._tool_gateway is not None
         tool_schemas = None
         if use_tools and self._tool_schema_provider is not None:
@@ -132,7 +156,11 @@ class RoleAgent:
             ) or None
 
         async def execute_tool(call: ToolCall) -> ToolResult:
-            """执行一次工具调用，并在回合已失效时直接拒绝。"""
+            """执行一次只读工具，并在回合失效时直接拒绝。
+
+            令牌校验先于工具调用；gateway 返回 None 视为成功空观察，非法返回
+            直接拒绝。改变游戏状态必须走 action，不能借工具执行产生副作用。
+            """
             try:
                 role_runtime.raise_if_token_invalid(token)
             except TurnAbortedError as exc:
@@ -141,8 +169,14 @@ class RoleAgent:
                 return ToolResult(
                     call.call_id, False, error="tool_gateway_not_configured"
                 )
-            return await self._tool_gateway.execute(call, role_id)
+            result = await self._tool_gateway.execute(call, role_id)
+            if result is None:
+                return ToolResult(call.call_id, True, content={})
+            if not isinstance(result, ToolResult):
+                raise TypeError("ToolGateway 必须返回 ToolResult 或 None")
+            return result
 
+        parser = self._role_hooks.response_parse(self._response_parse)
         loop_result = await run_agent_loop(
             LLMRequest(
                 messages=context_build.messages,
@@ -155,18 +189,32 @@ class RoleAgent:
             role,
             role_runtime,
             hook_context=hook_context,
+            response_parse=parser,
             tool_executor=execute_tool if use_tools else None,
             allow_tool=tool_policy.allows,
             max_tool_rounds=tool_policy.max_rounds if use_tools else 0,
             tool_timeout_seconds=tool_policy.timeout_seconds,
-            effect_registry=role.effects,
-            action_registry=role.action_registry,
         )
         llm_done = time.perf_counter()
         response = loop_result.response
         role_runtime.raise_if_token_invalid(token)
+        route_context = ResultRouteContext(
+            token=token,
+            intent_kind=intent_kind,
+            trigger=trigger,
+            role_view=role.view(),
+            game_view=game_view,
+            context_build=context_build,
+            data=dict(context_build.data),
+        )
+        router = self._role_hooks.result_router(self._result_router)
+        product = router.route(route_context, response)
+        if inspect.isawaitable(product):
+            product = await product
+        if not isinstance(product, TurnProduct):
+            raise TypeError("ResultRouter 必须返回 TurnProduct")
+        role_runtime.raise_if_token_invalid(token)
 
-        # READY：已生成、未提交。这里丢弃没有游戏副作用。
         role_runtime.advance_phase(TurnPhase.READY)
 
         timings_ms = {
@@ -174,18 +222,25 @@ class RoleAgent:
             "llm_ms": round((llm_done - llm_start) * 1000, 2),
         }
         timings_ms.update(loop_result.timings_ms)
-        prompt_chars = sum(len(m.content) for m in context_build.messages)
         metrics = {
             **timings_ms,
-            "prompt_chars": prompt_chars,
+            "prompt_chars": sum(len(m.content) for m in context_build.messages),
             "block_count": len(context_build.blocks),
             "usage": loop_result.usage,
         }
 
         return AgentTurnOutcome(
-            response=response,
+            product=product,
+            model_response=response,
             blocks=context_build.blocks,
             metrics=metrics,
-            side_effects=loop_result.side_effects,
-            spoke=bool(response.say),
         )
+
+    @staticmethod
+    def _trigger_text(payload: dict[str, Any]) -> str:
+        """优先渲染默认 text/goal 字段，其余开放字段序列化为 JSON。"""
+        for key in ("text", "goal"):
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)

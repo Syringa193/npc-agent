@@ -8,7 +8,8 @@ import copy
 from typing import Any
 
 from conversation.actions import Action, Say
-from conversation.plugins.defaults.default_actions import Emote, MoveTo
+from conversation.actions import Emote, MoveTo
+from outbound.output_port import ActionResult
 
 
 class TextGame:
@@ -50,8 +51,8 @@ class TextGame:
         """应用廉价状态更新。"""
         self.state.update(updates)
 
-    async def execute(self, role_id: str, action: Action) -> bool:
-        """执行中性动作；未知动作或非法目的地返回 False。"""
+    async def execute(self, role_id: str, action: Action) -> ActionResult:
+        """执行中性动作，并用结构化回执说明拒绝原因。"""
         name = self.names.get(role_id, role_id)
         if isinstance(action, Say):
             print(f"  {name}: {action.text}")
@@ -61,10 +62,10 @@ class TextGame:
             # 游戏侧合理性检查：目标必须是已知地点或玩家
             valid = set(self.state.get("locations", [])) | {"player"} | set(self.names)
             if action.target not in valid:
-                return False
+                return ActionResult(False, "invalid_target")
             self.state.setdefault("role_locations", {})[role_id] = action.target
             print(f"  * {name} 走向 {action.target}")
         else:
-            return False  # 未知动作类型，fail-closed
+            return ActionResult(False, "unknown_action")
         self.received.append((role_id, action))
-        return True
+        return ActionResult(True)

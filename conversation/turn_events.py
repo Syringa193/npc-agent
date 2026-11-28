@@ -1,79 +1,46 @@
 """回合与节点观测事件：类型化事实流，供 UI/日志/插件订阅。
 
-事件是对外只读事实，不参与控制；想改行为走闸门/策略接缝。运行期身份、
-令牌和中止异常在 conversation/types.py，跨层结果在 conversation/types.py。
+事件是对外只读事实，不参与控制；想改行为走闸门/策略接缝。role 自产事件
+（TurnStarted / ContextBuilt / Tool* 等）定义在 `conversation/role/types.py`，
+这里汇入统一联合；runtime 事件与跨层结果仍在 conversation。
 
-没有全局 flow/epoch/barrier 事件：因果顺序由插件组合实现与观测。
+没有全局 flow/epoch/barrier 事件：因果顺序由插件组合实现与观测。frozen 只冻结
+属性绑定，嵌套载荷仍需深拷贝，观察者不能借事件改写活角色或已提交输出。
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
-from typing import ClassVar, get_args
+from typing import TYPE_CHECKING, ClassVar, get_args
 
 from conversation.actions import Action
-from conversation.types import ContextBlock
-from conversation.types import Effect
-from conversation.types import LLMResponse
-from conversation.types import RoleResponse
-from conversation.types import ToolCall, ToolResult
-from conversation.types import TurnPhase, TurnResult
+from conversation.role.types import (
+    ContextBuilt,
+    FallbackUsed,
+    LLMResponseReceived,
+    ToolCompleted,
+    ToolInvoked,
+    ToolRejected,
+    TurnPhase,
+    TurnStarted,
+)
+from conversation.types import Effect, GameResponse, TurnResult
+
+if TYPE_CHECKING:
+    from conversation.role.types import RolePatch
 
 
-# ---------------------------------------------------------------------------
-# 类型化事件。每个事件带稳定 name（总线按 name 路由），全部 frozen。
-# 订阅方式：api.on_event(TurnCompleted, fn) 或 api.on_observe("turn_completed", fn)
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class TurnStarted:
-    """一个回合开始执行。"""
-
-    name: ClassVar[str] = "turn_started"
-    role_id: str
-    text: str
-    intent_kind: str = "reply"
-    turn_id: str = ""
-    turn_seq: int = 0
-
-
-@dataclass(frozen=True)
-class ContextBuilt:
-    """上下文组装完成。blocks 带 hash/字数，是观测前缀缓存命中的窗口。"""
-
-    name: ClassVar[str] = "context_built"
-    role_id: str
-    blocks: tuple[ContextBlock, ...]
-    message_count: int
-    char_count: int
-
-
-@dataclass(frozen=True)
-class LLMResponseReceived:
-    """模型返回了原始响应。"""
-
-    name: ClassVar[str] = "llm_response_received"
-    role_id: str
-    response: LLMResponse
+# 类型化事件均带稳定 name 且 frozen，可按类型或名称订阅。
 
 
 @dataclass(frozen=True)
 class ResponseParsed:
-    """解析 + after_parse 转换都完成后的最终响应（即将入历史/分发）。"""
+    """Runtime 已解析动作与效果，最终游戏输出尚未提交或交付。"""
 
     name: ClassVar[str] = "response_parsed"
     role_id: str
-    response: RoleResponse
-
-
-@dataclass(frozen=True)
-class FallbackUsed:
-    """降级台词被启用。reason: provider_error | provider_timeout | parse_error
-    | tools_not_configured | tool_round_limit。"""
-
-    name: ClassVar[str] = "fallback_used"
-    role_id: str
-    reason: str
-    say: str
+    turn_id: str
+    response: GameResponse
 
 
 @dataclass(frozen=True)
@@ -82,19 +49,22 @@ class ActionExecuted:
 
     name: ClassVar[str] = "action_executed"
     role_id: str
+    turn_id: str
     action: Action
-    turn_id: str = ""
+    handle: str | None = None
+    data: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class ActionRejected:
-    """by: gate（插件闸门否决）| game（游戏侧合理性检查拒绝）。"""
+    """by: gate（插件闸门否决）| game（游戏侧合理性检查拒绝）；reason 保留原因。"""
 
     name: ClassVar[str] = "action_rejected"
     role_id: str
+    turn_id: str
     action: Action
     by: str
-    turn_id: str = ""
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -112,8 +82,8 @@ class TurnAborted:
 
     name: ClassVar[str] = "turn_aborted"
     role_id: str
+    turn_id: str
     phase: TurnPhase
-    turn_id: str = ""
     reason: str = "aborted"
 
 
@@ -139,24 +109,76 @@ class EventDropped:
 
 
 @dataclass(frozen=True)
-class TurnQueued:
-    """回合进入全局等待队列。"""
+class TicketQueued:
+    """准入票进入全局等待队列；此时还没有 Turn。"""
 
-    name: ClassVar[str] = "turn_queued"
+    name: ClassVar[str] = "ticket_queued"
     role_id: str
-    turn_id: str
+    ticket_id: str
     intent_kind: str
     reason: str = ""
 
 
 @dataclass(frozen=True)
-class TurnCanceled:
-    """仍在排队、尚未开始执行的回合被撤回。"""
+class TicketCanceled:
+    """尚未叫号的准入票被撤回；从未产生 Turn。"""
 
-    name: ClassVar[str] = "turn_canceled"
+    name: ClassVar[str] = "ticket_canceled"
+    role_id: str
+    ticket_id: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class ActivationDeferred:
+    """一次激活被暂缓为角色级 pending：当前工作不被打断。"""
+
+    name: ClassVar[str] = "activation_deferred"
+    role_id: str
+    trigger: Effect
+    reason: str = ""
+    required: bool = False
+
+
+@dataclass(frozen=True)
+class ActivationMerged:
+    """可选 pending 在当前回合已经看到该观察后被合并，不再另开回合。"""
+
+    name: ClassVar[str] = "activation_merged"
+    role_id: str
+    trigger: Effect
+    reason: str = "knowledge_seen"
+
+
+@dataclass(frozen=True)
+class ActivationDropped:
+    """pending 被更新的意图、取消或关闭取代；它从未出票。"""
+
+    name: ClassVar[str] = "activation_dropped"
+    role_id: str
+    trigger: Effect
+    reason: str = "superseded"
+
+
+@dataclass(frozen=True)
+class TurnSettled:
+    """回合真正结束：提交与交付都已完成，槽位现在才可放行下一张票。"""
+
+    name: ClassVar[str] = "turn_settled"
     role_id: str
     turn_id: str
-    reason: str
+    phase: TurnPhase
+    completed: bool = True
+
+
+@dataclass(frozen=True)
+class CancelTooLate:
+    """取消到达时回合已过提交点，只能补偿，不能撤回。"""
+
+    name: ClassVar[str] = "cancel_too_late"
+    role_id: str
+    turn_id: str
+    reason: str = "postcommit"
 
 
 @dataclass(frozen=True)
@@ -183,16 +205,15 @@ class OutputDispatched:
 
 @dataclass(frozen=True)
 class OutputDispatchFailed:
-    """单条输出交付失败（游戏侧异常）；其余输出照常交付。
-
-    交付即最终结果，失败只能补偿：本事件是补偿的观测入口。
-    """
+    """单条输出交付失败，其余输出照常交付并发出补偿事实。"""
 
     name: ClassVar[str] = "output_dispatch_failed"
     output_id: str
     role_id: str
     turn_id: str
     error: str = ""
+    executed: tuple[Action, ...] = ()
+    failed_action: Action | None = None
 
 
 @dataclass(frozen=True)
@@ -203,38 +224,6 @@ class OutputSkipped:
     role_id: str
     turn_id: str = ""
     reason: str = "empty"
-
-
-@dataclass(frozen=True)
-class ToolInvoked:
-    """agent 循环发起了一次工具调用。"""
-
-    name: ClassVar[str] = "tool_invoked"
-    role_id: str
-    call: ToolCall
-    turn_id: str = ""
-
-
-@dataclass(frozen=True)
-class ToolCompleted:
-    """工具调用返回了结果。"""
-
-    name: ClassVar[str] = "tool_completed"
-    role_id: str
-    call: ToolCall
-    result: ToolResult
-    turn_id: str = ""
-
-
-@dataclass(frozen=True)
-class ToolRejected:
-    """工具调用被策略/次数/超时拒绝；不产生游戏输出。"""
-
-    name: ClassVar[str] = "tool_rejected"
-    role_id: str
-    call: ToolCall
-    reason: str
-    turn_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -267,7 +256,7 @@ class RoleClosed:
 
 @dataclass(frozen=True)
 class CancelRequested:
-    """游戏下达取消命令（因）；后果见 TurnCanceled/TurnAborted。"""
+    """游戏下达取消命令（因）；后果见 TicketCanceled/TurnAborted/CancelTooLate。"""
 
     name: ClassVar[str] = "cancel_requested"
     role_id: str
@@ -284,17 +273,14 @@ class StateUpdated:
 
 @dataclass(frozen=True)
 class HistoryCommitted:
-    """提交点开始：回合结果已写入历史（此后只能补偿）。
-
-    response 供传播/记忆插件读取；meta 是回合工作元数据（插件透传）。
-    """
+    """Role 补丁已在提交点原子应用；patch 带实际 seq，trigger 保留来源。"""
 
     name: ClassVar[str] = "history_committed"
     role_id: str
-    turn_id: str = ""
-    spoke: bool = True
-    response: RoleResponse | None = None
-    meta: dict = field(default_factory=dict)
+    turn_id: str
+    patch: "RolePatch"
+    trigger: Effect
+    knowledge_upto: int = 0
 
 
 @dataclass(frozen=True)
@@ -336,8 +322,8 @@ class EffectRejected:
 
     name: ClassVar[str] = "effect_rejected"
     effect: Effect
+    turn_id: str
     reason: str
-    turn_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -348,6 +334,7 @@ class ObservationRecorded:
     role_id: str
     event_kind: str
     source_id: str = ""
+    seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -356,27 +343,23 @@ class TurnMetrics:
 
     name: ClassVar[str] = "turn_metrics"
     role_id: str
+    turn_id: str
     intent_kind: str
     timings_ms: dict[str, float] = field(default_factory=dict)
     prompt_chars: int = 0
     block_count: int = 0
     usage: dict = field(default_factory=dict)
     spoke: bool = True
-    turn_id: str = ""
 
 
 @dataclass(frozen=True)
 class CompensationNeeded:
-    """不可撤回事实，需要游戏/插件补偿（核心只发事实，不补偿）。
-
-    kind: output_failed（交付失败）| close_postcommit（提交中关闭角色）
-    | tool_side_effect（带副作用的工具所在回合被中止）。
-    """
+    """交付失败或提交中关闭角色时发布的不可撤回补偿事实。"""
 
     name: ClassVar[str] = "compensation_needed"
     role_id: str
+    turn_id: str
     kind: str
-    turn_id: str = ""
     reason: str = ""
     payload: dict = field(default_factory=dict)
 
@@ -393,8 +376,13 @@ TurnEvent = (
     | TurnAborted
     | TurnAdmitted
     | EventDropped
-    | TurnQueued
-    | TurnCanceled
+    | TicketQueued
+    | TicketCanceled
+    | ActivationDeferred
+    | ActivationMerged
+    | ActivationDropped
+    | TurnSettled
+    | CancelTooLate
     | OutputQueued
     | OutputDispatched
     | OutputDispatchFailed

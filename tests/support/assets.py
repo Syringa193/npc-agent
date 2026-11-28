@@ -27,7 +27,7 @@ def load_role_cards(content_dir: Path) -> list[RoleCard]:
             "secrets",
             "context",
             "tools",
-            "intake",
+            "activation",
             "influence",
         }
         cards.append(
@@ -49,7 +49,7 @@ def load_role_cards(content_dir: Path) -> list[RoleCard]:
                 context_config=raw.get("context", {}),
                 tool_config=raw.get("tools", {}),
                 plugin_config={
-                    "intake": raw.get("intake", {}),
+                    "activation": raw.get("activation", {}),
                     "influence": raw.get("influence", {}),
                 },
             )

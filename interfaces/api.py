@@ -9,13 +9,13 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from interfaces.boundary import BoundaryHooks
-from conversation.events import EventStream
+from conversation.event_stream import EventStreamView
 
 
 class InterfaceAPI:
     """接口层注册面：输入 middleware/gate、动作闸门与只读事件订阅。"""
 
-    def __init__(self, *, events: EventStream, boundary: BoundaryHooks) -> None:
+    def __init__(self, *, events: EventStreamView, boundary: BoundaryHooks) -> None:
         """保存事件流与边界钩子，并初始化订阅账本。"""
         self._events = events
         self._boundary = boundary

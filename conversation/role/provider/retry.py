@@ -1,20 +1,17 @@
-"""Provider 韧性：重试包装器 + 错误分类（借鉴 pi 的两张错误表）。
+"""Provider 韧性：不可重试优先的错误分类与指数退避重试。
 
-关键守卫：**不可重试表优先于可重试表**——quota/billing/auth 这类错误重试无益，
-立刻抛出交给上层降级；429/5xx/断流/超时才指数退避重试。
-
-包装器保持单次请求语义：agent 循环不知道重试存在，只看到最终成功或最终失败。
-分类按异常的 status_code 属性与类型名做通用判断，不依赖具体厂商 SDK，
-mock 路径零第三方依赖。
+quota/billing/auth 等错误立即抛出；429、5xx、连接瞬断和超时才退避重试。
+包装器保持单次请求语义，agent loop 只看到最终成功或最终失败。
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 
-from conversation.role.provider.base import LLMProvider
-from conversation.types import LLMRequest, LLMResponse
+from conversation.role.protocols import LLMProvider
+from conversation.role.types import LLMRequest, LLMResponse
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +28,7 @@ NON_RETRYABLE_NAMES = (
     "typeerror",
     "valueerror",
     "keyerror",
+    "indexerror",
     "attributeerror",
     "assertionerror",
     "notimplementederror",
@@ -96,15 +94,37 @@ class RetryingProvider:
         self._max_delay = max_delay
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
-        """按错误分类与指数退避重试 provider 调用。"""
+        """在请求总预算内按错误分类与指数退避重试同一个 LLMRequest。
+
+        timeout_seconds 同时约束 provider 调用与退避；不可重试错误立即抛出，
+        瞬时错误最多重试指定次数，预算耗尽统一转换为 TimeoutError。
+        """
+        loop = asyncio.get_running_loop()
+        deadline = (
+            loop.time() + request.timeout_seconds
+            if request.timeout_seconds is not None
+            else None
+        )
         attempt = 0
         while True:
+            remaining = (
+                deadline - loop.time() if deadline is not None else None
+            )
+            if remaining is not None and remaining <= 0:
+                raise asyncio.TimeoutError("provider 总超时")
             try:
-                return await self._provider.complete(request)
+                call = self._provider.complete(request)
+                if remaining is None:
+                    return await call
+                return await asyncio.wait_for(call, timeout=remaining)
             except Exception as exc:
                 if attempt >= self._max_retries or not is_retryable(exc):
                     raise
                 delay = min(self._max_delay, self._base_delay * (2 ** attempt))
+                if deadline is not None:
+                    delay = min(delay, max(0.0, deadline - loop.time()))
+                    if delay <= 0:
+                        raise asyncio.TimeoutError("provider 总超时") from exc
                 log.warning(
                     "provider 瞬时失败（%s），%.2fs 后重试 %d/%d",
                     type(exc).__name__,
@@ -114,3 +134,12 @@ class RetryingProvider:
                 )
                 await asyncio.sleep(delay)
                 attempt += 1
+
+    async def close(self) -> None:
+        """关闭内层 provider；没有生命周期方法时忽略。"""
+        close = getattr(self._provider, "close", None)
+        if close is None:
+            return
+        result = close()
+        if inspect.isawaitable(result):
+            await result

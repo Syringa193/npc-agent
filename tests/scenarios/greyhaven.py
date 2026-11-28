@@ -14,12 +14,12 @@ import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from conversation.role.hooks.defaults.memory import (
+from conversation.role.store.memory import (
     MemoryStore,
     summarize_records,
 )
 from inbound import direct_event
-from conversation.types import LLMRequest, LLMResponse
+from conversation.role.types import LLMRequest, LLMResponse
 
 from tests.support.harness import build
 
@@ -415,5 +415,5 @@ async def run() -> dict:
         "act3": await act3_summary_and_decay(),
         "act4": await act4_dead_role_memory(),
         "act5": await act5_save_load(),
-        "note": "五幕信息行为全部由 role hooks 默认记忆插件提供；未调用真实模型",
+        "note": "五幕信息行为全部由 role memory 能力包提供；未调用真实模型",
     }
