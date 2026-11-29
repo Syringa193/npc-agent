@@ -42,7 +42,7 @@ class SpeechOnlyProvider:
         if say is None and used_tools:
             say = "我暂时没有更多信息。"
         envelope = json.dumps(
-            {"say": say, "actions": [], "effects": [], "tools": []},
+            {"version": 1, "say": say, "actions": [], "effects": [], "tools": []},
             ensure_ascii=False,
         )
         return LLMResponse(
@@ -71,7 +71,7 @@ class ScriptedProvider:
             stripped
             if stripped.startswith("{")
             else json.dumps(
-                {"say": response, "actions": [], "effects": [], "tools": []},
+                {"version": 1, "say": response, "actions": [], "effects": [], "tools": []},
                 ensure_ascii=False,
             )
         )

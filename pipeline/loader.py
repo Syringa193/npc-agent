@@ -17,6 +17,7 @@ import sys
 import uuid
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from conversation.plugins.api import PluginAPI
 
@@ -44,11 +45,15 @@ class PluginLoader:
         self._interface_api_factory = interface_api_factory
         self._modules: list[tuple[object, object]] = []
 
-    def load_file(self, path: str | Path) -> bool:
+    def load_file(
+        self, path: str | Path, *, config: Any | None = None
+    ) -> bool:
         """加载单个插件文件，返回是否成功。"""
-        return self.load_files([path]) == 1
+        return self.load_files([path], config=config) == 1
 
-    def load_files(self, paths: list[str | Path]) -> int:
+    def load_files(
+        self, paths: list[str | Path], *, config: Any | None = None
+    ) -> int:
         """导入并激活一批插件，返回成功数量。
 
         导入失败或缺少 setup 的模块不进入第二阶段；setup 失败只关闭该插件独立
@@ -98,6 +103,9 @@ class PluginLoader:
                 continue
             try:
                 module.setup(api)
+                configure = getattr(module, "configure", None)
+                if config is not None and callable(configure):
+                    configure(config)
             except Exception:
                 sys.modules.pop(module_name, None)
                 log.exception("插件 setup 失败（已跳过）: %s", path)
@@ -107,7 +115,9 @@ class PluginLoader:
             loaded += 1
         return loaded
 
-    def load_directory(self, directory: str | Path) -> int:
+    def load_directory(
+        self, directory: str | Path, *, config: Any | None = None
+    ) -> int:
         """加载目录下所有非下划线开头的 Python 插件。"""
         root = Path(directory)
         if not root.is_dir():
@@ -118,7 +128,7 @@ class PluginLoader:
             for path in sorted(root.glob("*.py"))
             if not path.name.startswith("_")
         ]
-        return self.load_files(paths)
+        return self.load_files(paths, config=config)
 
     @property
     def loaded_count(self) -> int:

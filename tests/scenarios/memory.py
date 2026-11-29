@@ -28,7 +28,7 @@ class AlwaysSpeak:
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """返回带序号的一句话。"""
         self.calls += 1
-        return LLMResponse(text='{"say": "话%d", "actions": []}' % self.calls)
+        return LLMResponse(text='{"version": 1, "say": "话%d", "actions": []}' % self.calls)
 
 
 class ExternalKnowledge:
@@ -42,7 +42,7 @@ class ExternalKnowledge:
         self._fact = fact
 
     def render(
-        self, role, intent_kind, trigger_text, game_view
+        self, role, trigger_text, game_view
     ) -> list[Message]:
         """把事实渲染为易变上下文块。"""
         return [Message("system", f"[外部知识]\n{self._fact}")]

@@ -35,7 +35,6 @@ class PluginAPI:
         views: Any,
         tool_registry: ToolRegistry,
         activation_gate: GateChain,
-        initiate_gate: GateChain,
         busy_policy: BusyPolicyChain,
         precommit_policy: PrecommitChain,
         effect_registry: EffectRegistry,
@@ -52,7 +51,6 @@ class PluginAPI:
         self._views = views
         self._tool_registry = tool_registry
         self._activation_gate = activation_gate
-        self._initiate_gate = initiate_gate
         self._busy_policy = busy_policy
         self._precommit_policy = precommit_policy
         self._effect_registry = effect_registry
@@ -65,6 +63,11 @@ class PluginAPI:
         self._spawn = spawn
         self._subscriptions: list[Callable[[], None]] = []
         self._registrations: list[Callable[[], None]] = []
+
+    @property
+    def records(self) -> Any:
+        """返回插件可读写的有序记录接口。"""
+        return self._views.records
 
     # -- 只读事件流 ------------------------------------------------------
     def on_event(self, event_cls: type, fn: Callable) -> Callable[[], None]:
@@ -104,12 +107,8 @@ class PluginAPI:
         )
 
     def register_activation_policy(self, policy: Callable) -> None:
-        """注册激活闸门策略（S1，先于激活）。"""
+        """注册统一激活策略（S1，先于 AUTO 激活）；必须返回 Activation。"""
         self._track(self._activation_gate.register(policy))
-
-    def register_initiate_policy(self, policy: Callable) -> None:
-        """注册主动发起闸门策略（S2）。"""
-        self._track(self._initiate_gate.register(policy))
 
     def register_busy_policy(self, policy: Callable) -> None:
         """注册忙时准入策略（S10，返回 replace/defer）。"""
@@ -157,9 +156,23 @@ class PluginAPI:
         """注册一种 LLM 可输出动作的解析 codec 与 schema。"""
         self._track(self._action_registry.register(name, codec))
 
-    def register_role_update(self, kind: str, handler: Callable) -> None:
-        """注册声明式角色更新处理器；在 Turn 提交点同步应用。"""
-        self._track(self._role_updates.register(kind, handler))
+    def register_role_update(
+        self,
+        kind: str,
+        handler: Callable,
+        *,
+        schema: dict | None = None,
+        declarable: bool = False,
+    ) -> None:
+        """注册角色更新处理器与可选模型声明元数据。"""
+        self._track(
+            self._role_updates.register(
+                kind,
+                handler,
+                schema=schema,
+                declarable=declarable,
+            )
+        )
 
     def register_scheduler_order(
         self, order: Callable[[list], list]

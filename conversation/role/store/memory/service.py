@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 from .contributor import MemoryContributor
 from .records import MemoryRecord
 from .retrieval import summarize_records
@@ -26,6 +29,7 @@ class MemoryService:
         max_records: int = 6,
         max_chars: int = 1200,
         include_dialogue: bool = False,
+        view_provider: Callable[[str], dict[str, Any]] | None = None,
     ) -> MemoryContributor:
         """创建绑定当前 store 的上下文来源。"""
         return MemoryContributor(
@@ -33,6 +37,7 @@ class MemoryService:
             max_records=max_records,
             max_chars=max_chars,
             include_dialogue=include_dialogue,
+            view_provider=view_provider,
         )
 
     def summarize(

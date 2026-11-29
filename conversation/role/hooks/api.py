@@ -15,12 +15,9 @@ if TYPE_CHECKING:
         AfterParse,
         AfterToolCall,
         BeforeLLMRequest,
-        BeforeParse,
         BeforeToolCall,
         ContextContributor,
         ContextPipeline,
-        ResponseParse,
-        ResultRouter,
         RoleHooksRegistry,
         ToolLoopContinue,
     )
@@ -57,28 +54,12 @@ class RoleHookAPI:
     def on_before_llm_request(
         self, fn: "BeforeLLMRequest"
     ) -> Callable[[], None]:
-        """注册发起模型请求前的变换钩子。"""
+        """注册发起模型请求前的参数变换钩子。"""
         return self._track(self._hooks.on_before_llm_request(fn))
-
-    def on_before_parse(self, fn: "BeforeParse") -> Callable[[], None]:
-        """注册解析模型输出前的清洗钩子。"""
-        return self._track(self._hooks.on_before_parse(fn))
 
     def on_after_parse(self, fn: "AfterParse") -> Callable[[], None]:
         """注册解析完成后的变换钩子。"""
         return self._track(self._hooks.on_after_parse(fn))
-
-    def register_response_parse(
-        self, parser: "ResponseParse"
-    ) -> Callable[[], None]:
-        """替换模型输出格式 parser；关闭时恢复先前实现。"""
-        return self._track(self._hooks.register_response_parse(parser))
-
-    def register_result_router(
-        self, router: "ResultRouter"
-    ) -> Callable[[], None]:
-        """替换 Role 层结果路由器；关闭时恢复先前实现。"""
-        return self._track(self._hooks.register_result_router(router))
 
     def on_before_tool_call(
         self, fn: "BeforeToolCall"

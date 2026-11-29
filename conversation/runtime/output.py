@@ -12,11 +12,12 @@ import copy
 import itertools
 import logging
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from conversation.actions import Action
 from conversation.event_stream import EventStream
-from conversation.role.types import TurnProduct, TurnToken
+from conversation.role.recording import to_jsonable
+from conversation.role.types import RecordStore, TurnProduct, TurnToken
 from conversation.types import (
     ActionDispatchError,
     Effect,
@@ -68,11 +69,36 @@ class OutputSink(Protocol):
 class OutputGateway:
     """对话层统一出口：跳过空输出，交付失败时发补偿事实。"""
 
-    def __init__(self, *, events: EventStream, output_sink: OutputSink) -> None:
-        """绑定事件流与游戏输出汇点。"""
+    def __init__(
+        self,
+        *,
+        events: EventStream,
+        output_sink: OutputSink,
+        records: RecordStore,
+    ) -> None:
+        """绑定事件流、记录存储与游戏输出汇点。"""
         self._events = events
         self._output_sink = output_sink
+        self._records = records
         self._sequence = itertools.count(1)
+
+    def _record(self, kind: str, output_id: str, result: TurnResult, **extra: Any) -> None:
+        """记录输出阶段事实。"""
+        try:
+            self._records.append(
+                kind,
+                to_jsonable(
+                    {
+                        "role_id": result.role_id,
+                        "turn_id": result.turn_id,
+                        "output_id": output_id,
+                        "say": result.response.say,
+                        **extra,
+                    }
+                ),
+            )
+        except Exception:
+            log.exception("[%s] 输出记录失败: %s", result.role_id, kind)
 
     async def dispatch(self, output: TurnOutput) -> list:
         """把一次回合输出交给游戏，并发出完整的输出观测事件。"""
@@ -83,6 +109,7 @@ class OutputGateway:
         # 空输出（沉默且无动作）不打扰游戏：内部思考回合天然不交付。
         if not response.say and not response.actions:
             result.executed = []
+            self._record("output_skipped", "", result, reason="empty")
             await self._events.emit(
                 OutputSkipped(role_id, token.turn_id, "empty")
             )
@@ -98,13 +125,20 @@ class OutputGateway:
         )
         try:
             executed = await self._output_sink.dispatch(
-                role_id, response, turn_id=token.turn_id
+                role_id, copy.deepcopy(response), turn_id=token.turn_id
             )
         except ActionDispatchError as exc:
             log.exception("[%s] 输出交付失败", role_id)
             executed = copy.deepcopy(list(exc.executed))
             failed_action = copy.deepcopy(exc.failed_action)
             result.executed = executed
+            self._record(
+                "output_dispatch_failed",
+                output_id,
+                result,
+                error=str(exc),
+                executed=len(executed),
+            )
             await self._events.emit(
                 OutputDispatchFailed(
                     output_id,
@@ -131,6 +165,13 @@ class OutputGateway:
             return executed
         except Exception as exc:
             log.exception("[%s] 输出交付失败", role_id)
+            self._record(
+                "output_dispatch_failed",
+                output_id,
+                result,
+                error=str(exc),
+                executed=0,
+            )
             await self._events.emit(
                 OutputDispatchFailed(output_id, role_id, token.turn_id, str(exc))
             )
@@ -145,7 +186,13 @@ class OutputGateway:
             )
             result.executed = []
             return []
-        result.executed = executed
+        result.executed = copy.deepcopy(list(executed))
+        self._record(
+            "output_dispatched",
+            output_id,
+            result,
+            executed=len(executed),
+        )
         await self._events.emit(
             OutputDispatched(
                 output_id,
@@ -154,4 +201,4 @@ class OutputGateway:
                 tuple(copy.deepcopy(executed)),
             )
         )
-        return executed
+        return result.executed

@@ -5,12 +5,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from conversation.role.store.record_store import JsonRecordStore
 from conversation.types import Effect
 from tests.scenarios.greyhaven_chain import (
     GreyhavenPolicyProvider,
     build_greyhaven,
 )
-from tests.scenarios.greyhaven_save import load_combined, save_combined
+from tests.scenarios.greyhaven_save import SAVE_VERSION, load_combined, save_combined
 
 
 class GreyhavenCombinedSaveTest(unittest.IsolatedAsyncioTestCase):
@@ -65,6 +66,35 @@ class GreyhavenCombinedSaveTest(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(observation.kind, "observation")
                 self.assertEqual(observation.source_id, "player")
+
+    async def test_load_rejects_old_version_and_clears_target_records(self):
+        """旧版存档被拒绝，恢复前清空目标记录目录。"""
+        with tempfile.TemporaryDirectory() as save_dir:
+            harness = await build_greyhaven(GreyhavenPolicyProvider(), save_dir)
+            save_path = Path(save_dir) / "combined.json"
+            save_combined(harness, save_path)
+            data = json.loads(save_path.read_text(encoding="utf-8"))
+            data["version"] = 1
+            save_path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                await load_combined(
+                    save_path,
+                    Path(save_dir) / "restored",
+                    GreyhavenPolicyProvider(),
+                )
+
+            data["version"] = SAVE_VERSION
+            save_path.write_text(json.dumps(data), encoding="utf-8")
+            restored_dir = Path(save_dir) / "restored"
+            restored_dir.mkdir()
+            target = JsonRecordStore(restored_dir / "records.jsonl")
+            target.append("old", {"role_id": "eileen"})
+            await load_combined(
+                save_path,
+                restored_dir,
+                GreyhavenPolicyProvider(),
+            )
+            self.assertNotIn("old", [record.kind for record in target.read()])
 
     async def test_dead_role_is_closed_after_restore(self):
         """存档中已死亡的角色在恢复后不会重新打开。"""

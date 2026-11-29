@@ -1,13 +1,14 @@
-"""主动发起场景：目标来自角色卡 → 人格自检闸门 → 主动发起。全离线。
+"""主动发起场景：目标来自角色卡 → 场景激活策略 → 角色自主发起。全离线。
 
-机会规划不内置：目标由游戏/插件提供，核心只暴露 initiate_role 入口与主动发起
-闸门扩展点。本场景用默认判断器插件做人格自检。
+机会规划不内置：目标由游戏/插件作为普通感知交给角色，场景自行注册人格自检
+策略；框架只保留三态激活与开放 payload。
 """
 
 import tempfile
 
 from conversation.runtime.activation import Decision, ScriptedDecisionProvider
 from conversation.role.types import LLMRequest, LLMResponse
+from conversation.types import Activation, ActivationContext
 
 from tests.support.harness import build
 
@@ -22,34 +23,60 @@ class SpeakProvider:
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """返回主动发起台词。"""
         self.calls += 1
-        return LLMResponse(text='{"say": "我得去找汤姆", "actions": []}')
+        return LLMResponse(text='{"version": 1, "say": "我得去找汤姆", "actions": []}')
+
+
+def install_persona_gate(harness, judge: ScriptedDecisionProvider) -> None:
+    """为主动发起安装场景专用人格自检策略。"""
+
+    async def gate(context: ActivationContext) -> Activation:
+        """按目标文本询问是否符合人格；失败默认不发。"""
+        goal = str(context.trigger.data.get("goal", ""))
+        decision = await judge.yes_no(
+            "以这个角色的身份主动发起这个对话合适吗？",
+            context=goal,
+            default=False,
+        )
+        return Activation.AUTO if decision.yes else Activation.NEVER
+
+    harness.stack.api.register_activation_policy(gate)
 
 
 async def run() -> dict:
     """运行人格自检放行与拒绝两条主动发起路径。"""
     with tempfile.TemporaryDirectory() as d:
         # 人格自检放行
-        judge = ScriptedDecisionProvider([Decision(True, 0.9, "符合人格")])
-        h = await build(SpeakProvider(), save_dir=d, decision_provider=judge)
+        h = await build(SpeakProvider(), save_dir=d)
+        install_persona_gate(
+            h, ScriptedDecisionProvider([Decision(True, 0.9, "符合人格")])
+        )
         view = h.pipeline.get_role_view("blacksmith")
         goal = view.card.goals[0]  # 静态目标来自角色卡
 
-        result = await h.pipeline.initiate_role("blacksmith", goal)
+        result = await h.pipeline.perceive_role(
+            "blacksmith",
+            {"goal": goal},
+            source_id="game",
+            activation=Activation.AUTO,
+        )
         assert result is not None and result.spoke
-        assert result.intent_kind == "initiate"
 
         # 人格自检否决则不发
-        h2 = await build(
-            SpeakProvider(),
-            save_dir=d,
-            decision_provider=ScriptedDecisionProvider([Decision(False, 0.1)]),
+        h2 = await build(SpeakProvider(), save_dir=d)
+        install_persona_gate(
+            h2, ScriptedDecisionProvider([Decision(False, 0.1)])
         )
-        blocked = await h2.pipeline.initiate_role("blacksmith", "不合时宜的话")
+        blocked = await h2.pipeline.perceive_role(
+            "blacksmith",
+            {"goal": "不合时宜的话"},
+            source_id="game",
+            activation=Activation.AUTO,
+        )
         assert blocked is None
 
         return {
             "goal": goal,
             "spoke": result.response.say,
             "persona_blocked": blocked is None,
-            "note": "主动发起经人格自检闸门；目标由角色卡/插件提供",
+            "note": "主动发起由场景策略判断；目标由角色卡/插件提供",
         }

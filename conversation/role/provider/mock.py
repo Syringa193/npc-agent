@@ -32,21 +32,28 @@ class MockProvider:
             if any(k in last_user.lower() for k in _TIME_HINTS):
                 return self._tool_call("get_time")
 
-        if last is not None and last.role == "system" and "[你注意到]" in last.content:
+        if last is not None and last.role == "system" and "[本轮触发]" in last.content:
             say, actions = self._react(last.content)
         else:
             reply_text = last_user or next(
                 (m.content for m in reversed(messages) if m.role == "user"), ""
             )
             say, actions = self._reply(reply_text)
-        envelope = json.dumps({"say": say, "actions": actions}, ensure_ascii=False)
+        envelope = json.dumps(
+            {"version": 1, "say": say, "actions": actions}, ensure_ascii=False
+        )
         return LLMResponse(text=envelope, model="mock")
 
     @staticmethod
     def _tool_call(name: str) -> LLMResponse:
         """生成一个工具调用信封。"""
         envelope = json.dumps(
-            {"say": None, "actions": [], "tools": [{"name": name, "arguments": {}}]},
+            {
+                "version": 1,
+                "say": None,
+                "actions": [],
+                "tools": [{"name": name, "arguments": {}}],
+            },
             ensure_ascii=False,
         )
         return LLMResponse(text=envelope, model="mock")
@@ -68,7 +75,9 @@ class MockProvider:
         except (ValueError, IndexError, AttributeError):
             pass
         return LLMResponse(
-            text=json.dumps({"say": say, "actions": []}, ensure_ascii=False),
+            text=json.dumps(
+                {"version": 1, "say": say, "actions": []}, ensure_ascii=False
+            ),
             model="mock",
         )
 

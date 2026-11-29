@@ -110,6 +110,13 @@ class Scheduler:
         executor: TicketExecutor,
     ) -> TurnResult | None:
         """入队并等待叫号结果（被撤销则返回 None）。"""
+        if self._closed:
+            raise RuntimeError("Scheduler 已关闭")
+        ticket_id = ticket.ticket_id
+        if ticket_id in self._inflight or any(
+            entry.ticket.ticket_id == ticket_id for entry in self._queue
+        ):
+            raise ValueError(f"取餐票已在调度器中: {ticket_id}")
         loop = asyncio.get_running_loop()
         entry = _Queued(
             ticket=ticket,
@@ -118,15 +125,20 @@ class Scheduler:
         )
         self._queue.append(entry)
         self._changed.set()
-        await self._events.emit(
-            TicketQueued(
-                ticket.role_id,
-                ticket.ticket_id,
-                ticket.intent_kind,
+        try:
+            await self._events.emit(
+                TicketQueued(ticket.role_id, ticket.ticket_id)
             )
-        )
-        self._try_dispatch()
-        return await entry.future
+            self._try_dispatch()
+            return await entry.future
+        except asyncio.CancelledError:
+            if entry in self._queue:
+                self._queue.remove(entry)
+                entry.cancelled = True
+                self._changed.set()
+            if not entry.future.done():
+                entry.future.set_result(None)
+            raise
 
     def _try_dispatch(self) -> None:
         """在有空槽时派发第一个就绪票；持留的跳过。"""
@@ -144,15 +156,37 @@ class Scheduler:
             task.add_done_callback(self._tasks.discard)
 
     def _pick_ready(self) -> _Queued | None:
-        """按规则顺序取第一个就绪且未撤销的票。"""
+        """按规则顺序取第一个就绪且未撤销的票；规则故障安全降级。"""
         alive = [e for e in self._queue if not e.cancelled]
         if not alive:
             return None
-        ordered = self._rule.order([e.ticket for e in alive])
-        by_ticket = {e.ticket.ticket_id: e for e in alive}
+        try:
+            ordered = self._rule.order([entry.ticket for entry in alive])
+            expected = {entry.ticket.ticket_id for entry in alive}
+            actual = [ticket.ticket_id for ticket in ordered]
+            if (
+                not isinstance(ordered, list)
+                or len(actual) != len(expected)
+                or set(actual) != expected
+            ):
+                raise ValueError("调度规则必须返回全部排队票且不能重复")
+        except Exception:
+            log.exception("调度排序失败（回退 FIFO）")
+            ordered = sorted(
+                (entry.ticket for entry in alive),
+                key=lambda ticket: ticket.token.turn_seq,
+            )
+        by_ticket = {entry.ticket.ticket_id: entry for entry in alive}
         for ticket in ordered:
             entry = by_ticket.get(ticket.ticket_id)
-            if entry is not None and self._rule.is_ready(ticket):
+            if entry is None:
+                continue
+            try:
+                ready = self._rule.is_ready(ticket)
+            except Exception:
+                log.exception("调度就绪规则失败（请求保持持留）")
+                continue
+            if ready:
                 return entry
         return None
 
@@ -262,7 +296,6 @@ class Scheduler:
                 {
                     "role_id": e.ticket.role_id,
                     "ticket_id": e.ticket.ticket_id,
-                    "intent_kind": e.ticket.intent_kind,
                 }
                 for e in self._queue
                 if not e.cancelled
@@ -272,9 +305,13 @@ class Scheduler:
         }
 
     async def close(self) -> None:
-        """关闭调度器：取消排队与在途任务。"""
+        """关闭调度器：取消排队与在途任务，并等待执行器真正退出。"""
         self._closed = True
         self.cancel_queued_all()
-        for task in list(self._tasks):
+        current = asyncio.current_task()
+        tasks = [task for task in self._tasks if task is not current]
+        for task in tasks:
             task.cancel()
         self._changed.set()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)

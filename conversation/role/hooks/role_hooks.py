@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from conversation.role.hooks.hook_bus import HookBus
 from conversation.role.types import (
     ContextBuild,
-    LLMRequest,
+    LLMRequestOptions,
     ModelResponse,
     RoleHookContext,
     ToolCallContext,
@@ -27,10 +27,7 @@ if TYPE_CHECKING:
         AfterParse,
         AfterToolCall,
         BeforeLLMRequest,
-        BeforeParse,
         BeforeToolCall,
-        ResponseParse,
-        ResultRouter,
         RoleHooksStack,
         ToolLoopContinue,
     )
@@ -39,16 +36,14 @@ if TYPE_CHECKING:
 class RoleHooks:
     """角色级钩子总线，本角色增量先于 parent 全局默认执行。
 
-    transform 可链式改写；gate 必须全部返回 bool True 才放行。parser/router 按
-    本层到 parent 查找最近覆盖，未被覆盖时才使用注入的默认实现。
+    transform 可链式改写；gate 必须全部返回 bool True 才放行。解析与结果路由由
+    装配期能力注入，不属于角色 hooks。
     """
 
     def __init__(self, parent: "RoleHooksStack | None" = None) -> None:
         """创建空总线，并可挂一个全局 parent。"""
         self._bus = HookBus()
         self._parent = parent
-        self._response_parsers: list[tuple[object, "ResponseParse"]] = []
-        self._result_routers: list[tuple[object, "ResultRouter"]] = []
 
     @staticmethod
     def _adapt_transform(fn: Callable) -> Callable:
@@ -108,32 +103,19 @@ class RoleHooks:
         return self._bus.on_transform("before_llm_request", self._adapt_transform(fn))
 
     async def before_llm_request(
-        self, context: RoleHookContext, request: "LLMRequest"
-    ) -> "LLMRequest":
-        """依次执行本角色与 parent 的请求变换。"""
-        _, request = await self._bus.transform(
-            "before_llm_request", (context, request)
+        self, context: RoleHookContext, options: LLMRequestOptions
+    ) -> LLMRequestOptions:
+        """依次执行本角色与 parent 的请求参数变换。"""
+        _, options = await self._bus.transform(
+            "before_llm_request", (context, options)
         )
         if self._parent is not None:
-            request = await self._parent.before_llm_request(context, request)
-        if not isinstance(request, LLMRequest):
-            raise TypeError("before_llm_request 必须返回 LLMRequest")
-        return request
+            options = await self._parent.before_llm_request(context, options)
+        if not isinstance(options, LLMRequestOptions):
+            raise TypeError("before_llm_request 必须返回 LLMRequestOptions")
+        return options
 
     # -- 模型输出 ---------------------------------------------------------
-
-    def on_before_parse(self, fn: "BeforeParse") -> Callable[[], None]:
-        """注册解析前的原始文本清洗钩子。"""
-        return self._bus.on_transform("before_parse", self._adapt_transform(fn))
-
-    async def before_parse(self, context: RoleHookContext, raw: str) -> str:
-        """依次执行本角色与 parent 的文本清洗。"""
-        _, raw = await self._bus.transform("before_parse", (context, raw))
-        if self._parent is not None:
-            raw = await self._parent.before_parse(context, raw)
-        if not isinstance(raw, str):
-            raise TypeError("before_parse 必须返回 str")
-        return raw
 
     def on_after_parse(self, fn: "AfterParse") -> Callable[[], None]:
         """注册解析后的响应变换钩子。"""
@@ -151,52 +133,6 @@ class RoleHooks:
         if not isinstance(response, ModelResponse):
             raise TypeError("after_parse 必须返回 ModelResponse")
         return response
-
-    def register_response_parse(
-        self, parser: "ResponseParse"
-    ) -> Callable[[], None]:
-        """替换本层模型格式 parser；撤销时恢复先前实现。"""
-        token = object()
-        self._response_parsers.append((token, parser))
-
-        def remove() -> None:
-            """移除本次注册的模型格式 parser。"""
-            self._response_parsers[:] = [
-                item for item in self._response_parsers if item[0] is not token
-            ]
-
-        return remove
-
-    def response_parse(self, default: "ResponseParse") -> "ResponseParse":
-        """按角色层到 parent 查找覆盖，否则使用注入的默认 parser。"""
-        for _, parser in reversed(self._response_parsers):
-            return parser
-        if self._parent is not None:
-            return self._parent.response_parse(default)
-        return default
-
-    def register_result_router(
-        self, router: "ResultRouter"
-    ) -> Callable[[], None]:
-        """替换本层结果路由器；撤销时恢复先前实现。"""
-        token = object()
-        self._result_routers.append((token, router))
-
-        def remove() -> None:
-            """移除本次注册的结果路由器。"""
-            self._result_routers[:] = [
-                item for item in self._result_routers if item[0] is not token
-            ]
-
-        return remove
-
-    def result_router(self, default: "ResultRouter") -> "ResultRouter":
-        """按角色层到 parent 查找覆盖，否则使用注入的默认路由器。"""
-        for _, router in reversed(self._result_routers):
-            return router
-        if self._parent is not None:
-            return self._parent.result_router(default)
-        return default
 
     # -- 工具 -------------------------------------------------------------
 

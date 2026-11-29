@@ -9,15 +9,16 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 from conversation.role.protocols import ContextContributor, ContextRolePort
-from conversation.role.types import Message, StabilityTier
+from conversation.role.types import GameView, Message, StabilityTier
 
 from .records import MemoryRecord, SecretRecord
 from .retrieval import query_text, score_record
 from .store import MemoryStore
-from .sync import memory_view, sync_store
+from .sync import sync_store
 
 
 def _trigger_text(payload: dict[str, Any]) -> str:
@@ -63,23 +64,24 @@ class MemoryContributor(ContextContributor):
         max_records: int = 6,
         max_chars: int = 1200,
         include_dialogue: bool = False,
+        view_provider: Callable[[str], dict[str, Any]] | None = None,
     ) -> None:
-        """保存记忆存储与检索渲染参数。"""
+        """保存记忆存储、检索参数与显式渲染上下文来源。"""
         self._store = store
         self._max_records = max_records
         self._max_chars = max_chars
         self._include_dialogue = include_dialogue
+        self._view_provider = view_provider or (lambda role_id: {})
         self.last_selected: dict[str, tuple[MemoryRecord, ...]] = {}
 
     def render(
         self,
         role: ContextRolePort,
-        intent_kind: str,
         trigger: dict[str, Any],
-        game_view: dict[str, Any] | None,
+        game_view: GameView | None,
     ) -> list[Message]:
         """同步新记忆后渲染秘密与检索结果。"""
-        view = memory_view(game_view)
+        view = self._view_provider(role.id)
         sync_store(self._store, role.id, list(role.history_snapshot()), view)
         lines: list[str] = []
         self._render_secrets(role.id, view, lines)

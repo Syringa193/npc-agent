@@ -37,7 +37,7 @@ class TopicProvider:
             call_no = self.calls
         return LLMResponse(
             text=json.dumps(
-                {"say": f"{topic}·发言{call_no}", "actions": []},
+                {"version": 1, "say": f"{topic}·发言{call_no}", "actions": []},
                 ensure_ascii=False,
             )
         )

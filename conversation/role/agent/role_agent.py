@@ -7,6 +7,7 @@ RuntimeCommands；排队、generation、提交和交付仍由外层 Runtime 控�
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 import logging
@@ -30,8 +31,11 @@ from conversation.role.protocols import (
 )
 from conversation.role.types import (
     AgentTurnOutcome,
+    ContextBuild,
     ContextBuilt,
+    GameView,
     LLMRequest,
+    RecordStore,
     ResultRouteContext,
     RoleHookContext,
     ToolCall,
@@ -60,6 +64,7 @@ class RoleAgent:
         llm_provider: LLMProvider,
         role_hooks: RoleHooksPort,
         events: EventSink,
+        records: RecordStore,
         game_view_provider: GameViewProvider,
         tool_gateway: ToolGateway | None = None,
         tool_schema_provider: ToolSchemaProvider | None = None,
@@ -72,6 +77,7 @@ class RoleAgent:
         self._llm_provider = llm_provider
         self._role_hooks = role_hooks
         self._events = events
+        self._records = records
         self._game_view_provider = game_view_provider
         self._tool_gateway = tool_gateway
         self._tool_schema_provider = tool_schema_provider
@@ -82,18 +88,20 @@ class RoleAgent:
     async def run(
         self,
         role: Role,
-        intent_kind: str,
         trigger: dict[str, Any],
         token: TurnToken,
         role_runtime: AgentTurnHost,
+        message_role: str = "system",
     ) -> AgentTurnOutcome:
         """完成 BUILD→模型/工具→ResultRouter→READY，返回未提交产物。
 
-        上下文 hooks 与压缩后再次校验 generation；解析、路由和工具调用都只在
-        本角色回合内准备数据。历史提交、effect 投递和输出交付由外层 Turn 执行。
+        先构建并压缩上下文，再执行上下文 hook 与 generation 校验；解析、路由和
+        工具调用都只在本角色回合内准备数据。历史提交、effect 投递和输出交付由
+        外层 Turn 执行。
         """
         role_id = role.card.id
         turn_start = time.perf_counter()
+        trigger = copy.deepcopy(trigger)
 
         role_runtime.advance_phase(TurnPhase.BUILDING_CONTEXT)
         await self._events.emit(
@@ -101,21 +109,22 @@ class RoleAgent:
                 role_id=role_id,
                 turn_id=token.turn_id,
                 text=self._trigger_text(trigger),
-                intent_kind=intent_kind,
                 turn_seq=token.turn_seq,
             )
         )
 
-        hook_context = RoleHookContext(token, intent_kind)
-        game_view = self._game_view_provider(role_id)
+        hook_context = RoleHookContext(token)
+        game_view = copy.deepcopy(self._game_view_provider(role_id))
+        if game_view is not None:
+            if not isinstance(game_view, GameView):
+                raise TypeError("GameViewProvider 必须返回 GameView 或 None")
+            if game_view.role_id != role_id:
+                raise ValueError("GameView.role_id 与当前角色不匹配")
         context_build = self._context_builder.build(
             role,
-            intent_kind,
             trigger,
             game_view,
-        )
-        context_build = await self._role_hooks.after_context_build(
-            hook_context, context_build
+            message_role,
         )
         role_runtime.raise_if_token_invalid(token)
         context_build = await self._context_builder.compact(
@@ -126,10 +135,16 @@ class RoleAgent:
             max_prompt_chars=role.context_policy.max_prompt_chars,
             options=role.context_policy.options,
         )
+        context_build = await self._role_hooks.after_context_build(
+            hook_context, context_build
+        )
+        if not isinstance(context_build, ContextBuild):
+            raise TypeError("ContextPipeline 必须返回 ContextBuild")
+        context_build = copy.deepcopy(context_build)
+        role_runtime.raise_if_token_invalid(token)
         log.info(
-            "[%s] 上下文(%s): %s",
+            "[%s] 上下文: %s",
             role_id,
-            intent_kind,
             " | ".join(
                 f"{b.source}#{b.content_hash}({b.char_count}字)"
                 for b in context_build.blocks
@@ -138,7 +153,7 @@ class RoleAgent:
         await self._events.emit(
             ContextBuilt(
                 role_id,
-                blocks=tuple(context_build.blocks),
+                blocks=copy.deepcopy(tuple(context_build.blocks)),
                 message_count=len(context_build.messages),
                 char_count=sum(b.char_count for b in context_build.blocks),
             )
@@ -176,7 +191,7 @@ class RoleAgent:
                 raise TypeError("ToolGateway 必须返回 ToolResult 或 None")
             return result
 
-        parser = self._role_hooks.response_parse(self._response_parse)
+        parser = self._response_parse
         loop_result = await run_agent_loop(
             LLMRequest(
                 messages=context_build.messages,
@@ -188,11 +203,13 @@ class RoleAgent:
             self._events,
             role,
             role_runtime,
+            records=self._records,
             hook_context=hook_context,
             response_parse=parser,
             tool_executor=execute_tool if use_tools else None,
             allow_tool=tool_policy.allows,
             max_tool_rounds=tool_policy.max_rounds if use_tools else 0,
+            max_tool_calls_per_round=tool_policy.max_calls_per_round,
             tool_timeout_seconds=tool_policy.timeout_seconds,
         )
         llm_done = time.perf_counter()
@@ -200,14 +217,13 @@ class RoleAgent:
         role_runtime.raise_if_token_invalid(token)
         route_context = ResultRouteContext(
             token=token,
-            intent_kind=intent_kind,
             trigger=trigger,
             role_view=role.view(),
             game_view=game_view,
             context_build=context_build,
             data=dict(context_build.data),
         )
-        router = self._role_hooks.result_router(self._result_router)
+        router = self._result_router
         product = router.route(route_context, response)
         if inspect.isawaitable(product):
             product = await product

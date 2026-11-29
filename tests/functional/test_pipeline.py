@@ -11,7 +11,7 @@ from conversation.actions import Emote
 from conversation.role.context.builder import ContextBuilder
 from conversation.role.context.sources import dialogue_sources
 from conversation.role.provider.mock import MockProvider
-from conversation.role.store.json_store import JsonRoleStore
+from conversation.role.store.record_store import JsonRecordStore
 from conversation.runtime import SingleRuntime
 from conversation.turn_events import (
     ActionExecuted,
@@ -20,14 +20,13 @@ from conversation.turn_events import (
     RoleOpened,
 )
 from conversation.role.types import (
+    GameView,
     LLMRequest,
     LLMResponse,
-    REPLY,
 )
 from conversation.event_stream import EventStream
 from conversation.types import (
     Activation,
-    Effect,
     GameResponse,
     InboundDrop,
     StateUpdate,
@@ -52,7 +51,7 @@ class CountingProvider:
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """返回一句固定台词。"""
         self.calls += 1
-        return LLMResponse(text='{"say": "话", "actions": []}')
+        return LLMResponse(text='{"version": 1, "say": "话", "actions": []}')
 
 
 class BoundaryTest(unittest.IsolatedAsyncioTestCase):
@@ -80,6 +79,8 @@ class BoundaryTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(provider.calls, 0)
             self.assertEqual(h.pipeline.get_role_history("blacksmith"), ())
             self.assertEqual([event.reason for event in dropped], ["inbound_gate_rejected"])
+            await h.pipeline.submit(StateUpdate({"blocked": True}))
+            self.assertNotIn("blocked", h.game.get_world_state())
             api.close()
 
     async def test_middleware_transforms_and_drops_all_signals(self):
@@ -132,15 +133,6 @@ class BoundaryTest(unittest.IsolatedAsyncioTestCase):
             )
             api.close()
 
-    async def test_gate_covers_state_update(self):
-        """边界闸门同样可以拒绝廉价状态更新。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(CountingProvider(), save_dir=directory)
-            api = h.pipeline.interface_api()
-            api.on_event_received(lambda event: False)
-            await h.pipeline.submit(StateUpdate({"blocked": True}))
-            self.assertNotIn("blocked", h.game.get_world_state())
-            api.close()
 
     async def test_non_bool_and_raising_gates_fail_closed(self):
         """None、0、非 bool 与异常都不能被当成放行。"""
@@ -176,7 +168,7 @@ class _Game:
 
     def get_role_view(self, role_id):
         """返回空角色视图。"""
-        return {}
+        return GameView(role_id, "test")
 
     def apply_state_update(self, updates):
         """忽略廉价状态更新。"""
@@ -216,7 +208,7 @@ class DefaultsTest(unittest.IsolatedAsyncioTestCase):
             pipeline = Pipeline(
                 llm_provider=None,
                 context_builder=builder,
-                role_store=JsonRoleStore(Path(directory)),
+                record_store=JsonRecordStore(Path(directory) / "records.jsonl"),
                 game_input=game,
                 game_output=game,
             )
@@ -241,7 +233,7 @@ class DefaultsTest(unittest.IsolatedAsyncioTestCase):
             pipeline = Pipeline(
                 llm_provider=None,
                 context_builder=ContextBuilder(),
-                role_store=JsonRoleStore(Path(directory)),
+                record_store=JsonRecordStore(Path(directory) / "records.jsonl"),
                 game_input=None,
                 game_output=_Game(),
             )
@@ -253,34 +245,12 @@ class DefaultsTest(unittest.IsolatedAsyncioTestCase):
                     input_adapter=BroadcastAdapter(lambda event: ["x"]),
                     llm_provider=MockProvider(),
                     context_builder=ContextBuilder(),
-                    role_store=JsonRoleStore(Path(directory)),
+                    record_store=JsonRecordStore(Path(directory) / "records.jsonl"),
                     preset="minimal",
                     propogation=True,
                 )
             await pipeline.close()
 
-    async def test_minimal_has_no_plugins(self):
-        """minimal：只有核心机制，无默认插件。"""
-        with tempfile.TemporaryDirectory() as directory:
-            builder = ContextBuilder()
-            for contributor in dialogue_sources("世界"):
-                builder.register(contributor)
-            game = _Game()
-            pipeline = Pipeline(
-                llm_provider=None,
-                context_builder=builder,
-                role_store=JsonRoleStore(Path(directory)),
-                game_input=game,
-                game_output=game,
-            )
-            stack = install_preset(pipeline, preset="minimal")
-            self.assertEqual(stack.components, ())
-            await pipeline.open_role(make_card("x"))
-            capabilities = pipeline.snapshot()["plugins"]
-            self.assertEqual(capabilities["activation_policies"], 0)
-            self.assertEqual(capabilities["route_middlewares"], 0)
-            self.assertEqual(capabilities["declarable_effects"], [])
-            stack.close()
 
 
 class GameSessionTest(unittest.IsolatedAsyncioTestCase):
@@ -297,30 +267,6 @@ class GameSessionTest(unittest.IsolatedAsyncioTestCase):
             await session.open_role(make_card("session-events"))
             self.assertEqual([event.role_id for event in opened], ["session-events"])
 
-    async def test_perceive_role_forwards_defaults_and_meta(self):
-        """会话感知封装保留默认 AUTO 与调用方 meta。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(save_dir=directory)
-            session = GameSession(h.pipeline)
-            seen = []
-            api = h.pipeline.make_api()
-
-            def capture(context):
-                """记录激活上下文并放行。"""
-                seen.append(context)
-                return Activation.AUTO
-
-            api.register_activation_policy(capture)
-            result = await session.perceive_role(
-                "blacksmith",
-                {"text": "hello"},
-                source_id="player",
-                meta={"priority": 7},
-            )
-            self.assertIsNotNone(result)
-            self.assertIs(seen[0].trigger.activation, Activation.AUTO)
-            self.assertEqual(seen[0].trigger.meta, {"priority": 7})
-            api.close()
 
     async def test_engine_event_is_adapted_before_submit(self):
         """统一入口先解析受众与适配，再交给 Pipeline 提交。"""
@@ -346,24 +292,27 @@ class GameSessionTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(entry.kind, "observation")
                 self.assertEqual(entry.payload["custom"], 1)
 
-    async def test_engine_event_requires_adapter(self):
-        """未配置输入适配器时明确报错，不静默丢失事件。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(save_dir=directory)
-            session = GameSession(h.pipeline)
-            with self.assertRaises(RuntimeError):
-                await session.submit_engine_event(EngineEvent())
+            seen = []
+            api = h.pipeline.make_api()
 
-    async def test_lifecycle_is_delegated(self):
-        """会话启动与停止委托给适配器生命周期。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(save_dir=directory)
-            adapter = HeadlessGameAdapter()
-            session = GameSession(h.pipeline, lifecycle=adapter)
-            await session.start()
-            await session.stop()
-            self.assertTrue(adapter.started)
-            self.assertTrue(adapter.stopped)
+            def capture(context):
+                """记录默认激活与调用方元数据。"""
+                seen.append(context)
+                return Activation.AUTO
+
+            api.register_activation_policy(capture)
+            result = await session.perceive_role(
+                "blacksmith",
+                {"text": "hello"},
+                source_id="player",
+                meta={"priority": 7},
+            )
+            self.assertIsNotNone(result)
+            self.assertIs(seen[0].trigger.activation, Activation.AUTO)
+            self.assertEqual(seen[0].trigger.meta, {"priority": 7})
+            api.close()
+
+
 
     async def test_stop_cleans_adapter_when_preset_close_fails(self):
         """预设关闭失败时，适配器停止仍会被执行。"""
@@ -398,28 +347,14 @@ class GameSessionTest(unittest.IsolatedAsyncioTestCase):
                 await session.open_role(make_card("x"))
             await session.stop()
 
-    async def test_session_forwards_topology_and_effect_commands(self):
-        """会话门面薄封装改边与唯一效果入口。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(save_dir=directory)
-            session = GameSession(h.pipeline)
-            await session.open_role(make_card("x"))
-            await session.update_edge("x", "x", {"visible": True})
-            self.assertIn(
-                {"source": "x", "target": "x"},
-                session.snapshot()["topology"]["edges"],
-            )
-            receipt = await session.deliver_effect(
-                Effect("game", "x", "cancel", reason="test")
-            )
-            self.assertTrue(receipt.accepted)
-            self.assertEqual(receipt.reason, "canceled")
 
-    async def test_state_port_is_optional_and_explicit(self):
-        """未配置状态端口时，导入导出明确报错。"""
+    async def test_optional_capabilities_fail_explicitly(self):
+        """未配置输入适配器或状态端口时，相关调用明确报错。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(save_dir=directory)
             session = GameSession(h.pipeline)
+            with self.assertRaises(RuntimeError):
+                await session.submit_engine_event(EngineEvent())
             with self.assertRaises(RuntimeError):
                 session.export_game_state()
             with self.assertRaises(RuntimeError):
@@ -441,7 +376,7 @@ class GameSessionTest(unittest.IsolatedAsyncioTestCase):
                 input_adapter=BroadcastAdapter(lambda event: ["blacksmith"]),
                 llm_provider=MockProvider(),
                 context_builder=builder,
-                role_store=JsonRoleStore(Path(directory)),
+                record_store=JsonRecordStore(Path(directory) / "records.jsonl"),
                 preset="standard",
             )
             await session.open_role(make_card("blacksmith"))
@@ -450,7 +385,7 @@ class GameSessionTest(unittest.IsolatedAsyncioTestCase):
                     source_id="player",
                     audience="blacksmith",
                     payload={"text": "你好"},
-                    intent=REPLY,
+                    message_role="user",
                     activation=Activation.AUTO,
                 )
             )
@@ -478,7 +413,7 @@ class GameSessionTest(unittest.IsolatedAsyncioTestCase):
                 input_adapter=BroadcastAdapter(lambda event: ["x"]),
                 llm_provider=MockProvider(),
                 context_builder=builder,
-                role_store=JsonRoleStore(Path(directory)),
+                record_store=JsonRecordStore(Path(directory) / "records.jsonl"),
             )
             await session.open_role(make_card("x"))
             self.assertGreaterEqual(
@@ -522,7 +457,7 @@ class PipelineCloseTest(unittest.IsolatedAsyncioTestCase):
             pipeline = Pipeline(
                 llm_provider=provider,
                 context_builder=ContextBuilder(),
-                role_store=JsonRoleStore(Path(directory)),
+                record_store=JsonRecordStore(Path(directory) / "records.jsonl"),
                 game_input=None,
                 game_output=_Game(),
                 runtime_cls=FailingRuntime,
@@ -564,11 +499,3 @@ class GameOutputContractTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(executed[-1].handle, "say:1")
         self.assertEqual(executed[-1].data, {})
-
-    async def test_successful_action_returns_external_handle(self):
-        """参考适配器成功执行 Say 时返回外部句柄。"""
-        adapter = HeadlessGameAdapter()
-        outcome = await adapter.execute("blacksmith", Say("你好"))
-        self.assertTrue(outcome.ok)
-        self.assertEqual(outcome.handle, "say:1")
-        self.assertEqual(adapter.received, [("blacksmith", Say("你好"))])

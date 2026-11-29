@@ -34,9 +34,9 @@ def build_act(
     动作深拷贝后再存入 Act，避免响应观察者污染会议记录。
     """
     lines = [
-        str(entry.payload["say"])
+        str(entry.payload["text"])
         for entry in event.patch.history
-        if entry.kind == "dialogue" and entry.payload.get("say")
+        if entry.kind == "dialogue" and entry.payload.get("text")
     ]
     say = "\n".join(lines) if lines else None
     kind = "speech" if say is not None else "action" if actions else "silence"

@@ -1,7 +1,8 @@
 """上下文中心：收集来源、稳定排序，并提供可选压缩调用相位。
 
 builder 只拥有固定流程与不变量校验，不实现 token、轮次或摘要策略。未注入
-compactor 时保持原始构建结果；具体策略放在 context/compaction/ 等功能文件中。
+compactor 时保持原始构建结果；每个 contributor 收到独立的 trigger/game_view
+副本，不能借开放字典修改其他来源或路由上下文。具体策略放在 context/compaction/。
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from collections.abc import Callable
 from typing import Any
 
 from conversation.role.protocols import Compactor, ContextContributor, ContextRolePort
-from conversation.role.types import ContextBlock, ContextBuild
+from conversation.role.types import ContextBlock, ContextBuild, GameView
 
 from .compaction.types import CompactionRequest, validate_compaction_result
 from .trigger import render_trigger
@@ -44,9 +45,9 @@ class ContextBuilder:
     def build(
         self,
         role: ContextRolePort,
-        intent_kind: str,
         trigger: dict[str, Any],
-        game_view: dict[str, Any] | None,
+        game_view: GameView | None,
+        message_role: str = "system",
     ) -> ContextBuild:
         """收集并排序来源，追加当前 trigger，不执行压缩策略。"""
         policy = role.context_policy
@@ -58,14 +59,16 @@ class ContextBuilder:
         blocks = []
         for contributor in sorted(contributors, key=lambda c: c.tier):
             messages = contributor.render(
-                role, intent_kind, trigger, game_view
+                role,
+                copy.deepcopy(trigger),
+                copy.deepcopy(game_view),
             )
             if messages:
                 blocks.append(
                     ContextBlock(contributor.source, contributor.tier, tuple(messages))
                 )
 
-        trigger_messages = tuple(render_trigger(intent_kind, trigger))
+        trigger_messages = tuple(render_trigger(trigger, message_role))
         return ContextBuild(blocks, trigger=trigger_messages)
 
     async def compact(
@@ -88,7 +91,7 @@ class ContextBuilder:
         request = CompactionRequest(
             role_id,
             turn_id,
-            build,
+            copy.deepcopy(build),
             history_count,
             max_prompt_chars,
             copy.deepcopy(options),
@@ -96,11 +99,12 @@ class ContextBuilder:
         result = self.compactor(request)
         if inspect.isawaitable(result):
             result = await result
-        return validate_compaction_result(
+        validated = validate_compaction_result(
             request,
             result,
             max_prompt_chars=max_prompt_chars,
         )
+        return copy.deepcopy(validated)
 
 
 __all__ = ["ContextBuilder"]

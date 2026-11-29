@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from conversation.actions import Say
 from conversation.role.types import TurnAbortedError, TurnPhase, TurnToken
 from conversation.runtime.output import ResolvedTurnProduct, TurnOutput
 from conversation.types import PreparedTurn, TurnResult
@@ -172,8 +173,20 @@ class Turn:
         except TurnAbortedError as exc:
             await self._finish_interrupted(exc.reason, exc.phase)
             return None
-        except Exception:
+        except Exception as exc:
             log.exception("[%s] 回合异常", self.role_id)
+            try:
+                self._role_runtime.runtime._append_record(
+                    "runtime_error",
+                    {
+                        "role_id": self.role_id,
+                        "turn_id": self.token.turn_id,
+                        "reason": "error",
+                        "error": str(exc),
+                    },
+                )
+            except Exception:
+                log.exception("[%s] 运行时错误记录失败", self.role_id)
             await self._finish_interrupted("error")
             return None
         finally:
@@ -225,6 +238,15 @@ class Turn:
             raise TurnAbortedError("角色不存在", reason="missing_role")
         token = self.token
         self.raise_if_token_invalid(token)
+        node.runtime._append_record(
+            "turn_started",
+            {
+                "role_id": self.role_id,
+                "turn_id": token.turn_id,
+                "turn_seq": token.turn_seq,
+                "trigger": self.ticket.trigger,
+            },
+        )
         turn_start = time.perf_counter()
 
         prepared = await self._generate(node, token)
@@ -238,13 +260,16 @@ class Turn:
         trigger = node._trigger_for(self.ticket.trigger)
         self.knowledge_upto = node.roles.last_seq(node.id)
         outcome = await node.roles.run_turn(
-            node.id, self.ticket.intent_kind, trigger, token, self
+            node.id,
+            trigger,
+            token,
+            self,
+            self.ticket.trigger.message_role,
         )
         self.raise_if_token_invalid(token)
         prepared = PreparedTurn(
             role_id=node.id,
             token=token,
-            intent_kind=self.ticket.intent_kind,
             ticket=self.ticket,
             product=outcome.product,
             blocks=tuple(outcome.blocks),
@@ -259,9 +284,8 @@ class Turn:
             )
         if (
             prepared.role_id != node.id
-            or prepared.token != token
-            or prepared.ticket != self.ticket
-            or prepared.intent_kind != self.ticket.intent_kind
+            or prepared.token is not token
+            or prepared.ticket is not self.ticket
         ):
             raise TurnAbortedError(
                 "提交前策略改写了回合身份",
@@ -269,6 +293,15 @@ class Turn:
                 phase=TurnPhase.READY,
             )
         self.raise_if_token_invalid(token)
+        node.runtime._append_record(
+            "turn_prepared",
+            {
+                "role_id": self.role_id,
+                "turn_id": token.turn_id,
+                "product": prepared.product,
+                "metrics": copy.deepcopy(prepared.metrics),
+            },
+        )
         return prepared
 
     async def _commit(
@@ -293,6 +326,7 @@ class Turn:
                 role_id=node.id,
                 turn_id=self.token.turn_id,
                 response=copy.deepcopy(resolved.response),
+                effects=copy.deepcopy(resolved.effects),
             )
         )
         self.raise_if_token_invalid(self.token)
@@ -306,11 +340,19 @@ class Turn:
                 phase=TurnPhase.COMMITTING,
             ) from exc
         self._committed = True
+        node.runtime._append_record(
+            "role_patch_committed",
+            {
+                "role_id": self.role_id,
+                "turn_id": self.token.turn_id,
+                "patch": patch,
+            },
+        )
         committed = HistoryCommitted(
             role_id=node.id,
             turn_id=self.token.turn_id,
             patch=patch,
-            trigger=self.ticket.trigger,
+            trigger=copy.deepcopy(self.ticket.trigger),
             knowledge_upto=self.knowledge_upto,
         )
         await node.events.emit(committed)
@@ -330,7 +372,6 @@ class Turn:
         """交付：发送效果、组装结果、输出网关交付与指标。"""
         token = self.token
         response = resolved.response
-        spoke = bool(response.say)
         self.state.advance_phase(TurnPhase.DELIVERING)
         delivered = []
         dropped = 0
@@ -358,8 +399,7 @@ class Turn:
             response=response,
             executed=[],
             blocks=list(prepared.blocks),
-            intent_kind=prepared.intent_kind,
-            spoke=spoke,
+            spoke=False,
             metrics=dict(metrics),
             turn_id=token.turn_id,
             turn_seq=token.turn_seq,
@@ -367,24 +407,36 @@ class Turn:
             knowledge_upto=self.knowledge_upto,
         )
         await node.runtime._output_gateway.dispatch(TurnOutput(token, result))
+        result.spoke = any(isinstance(action, Say) for action in result.executed)
         metrics["total_ms"] = round(
             (time.perf_counter() - turn_start) * 1000, 2
         )
         result.metrics["total_ms"] = metrics["total_ms"]
+        node.runtime._append_record(
+            "turn_completed",
+            {
+                "role_id": node.id,
+                "turn_id": token.turn_id,
+                "result": result,
+            },
+        )
         await node.events.emit(
-            TurnCompleted(role_id=node.id, result=copy.deepcopy(result))
+            TurnCompleted(
+                role_id=node.id,
+                result=copy.deepcopy(result),
+                trigger=copy.deepcopy(self.ticket.trigger),
+            )
         )
         self.state.advance_phase(TurnPhase.COMPLETED)
         self.state.reset_abort()
         await node.events.emit(
             TurnMetrics(
                 role_id=node.id,
-                intent_kind=prepared.intent_kind,
                 timings_ms=metrics,
                 prompt_chars=metrics.get("prompt_chars", 0),
                 block_count=metrics.get("block_count", 0),
                 usage=metrics.get("usage", {}),
-                spoke=spoke,
+                spoke=result.spoke,
                 turn_id=token.turn_id,
             )
         )
@@ -393,7 +445,16 @@ class Turn:
     async def _emit_aborted(
         self, reason: str, phase: TurnPhase | None = None
     ) -> None:
-        """发出回合中止事实。"""
+        """记录并发出回合中止事实。"""
+        self._role_runtime.runtime._append_record(
+            "turn_aborted",
+            {
+                "role_id": self.role_id,
+                "turn_id": self.token.turn_id,
+                "phase": (phase or self.state.phase).value,
+                "reason": reason,
+            },
+        )
         await self._role_runtime.events.emit(
             TurnAborted(
                 role_id=self.role_id,

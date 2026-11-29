@@ -4,7 +4,7 @@
 - PluginAPI：闸门/忙时/调度/路由/效果/能力注册点与注销账本；
 - policy_chains：GateChain / BusyPolicyChain / PrecommitChain 策略链行为。
 
-接缝载荷（ActivationContext/InitiateContext/BusyContext）在 conversation/types.py。
+接缝载荷（ActivationContext/BusyContext）在 conversation/types.py。
 角色/运行时只读投影在 runtime/views.py，工具注册表在 conversation/tool_registry.py。
 当前项目的默认实现已按功能归位（runtime/graph/scheduler/actions/effects），本包
 不再存放 defaults 实例；外界插件通过 setup(api) 注册自己的实现。接口插件在

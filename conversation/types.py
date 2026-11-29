@@ -6,9 +6,9 @@ ContextBlock、ToolCall、回合身份/相位、TurnProduct、role 自产事件�
 
 按阅读顺序分节：激活三态 → Effect 合同 → 感知输入 → 游戏输出 →
 回合结果 → 调度请求与准入投影 → 提交前回合 → 表层插件接缝载荷。感知内容统一进入
-开放 payload；核心只保留收件人、来源、显式 intent 与 activation 等稳定投递字段，
-不解释内容分类。EventStream 与效果机制分别在 event_stream.py 和 effects.py，
-不放在本合同。
+开放 payload；核心只保留收件人、来源、呈现方式与 activation 等稳定投递字段，
+不解释内容分类或激活原因。EventStream 与效果机制分别在 event_stream.py 和
+effects.py，不放在本合同。
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from conversation.actions import Action
 from conversation.role.types import (
     ContextBlock,
     HistoryEntry,
-    REACT,
     TurnPhase,
     TurnToken,
     TurnProduct,
@@ -39,8 +38,8 @@ if TYPE_CHECKING:
 class Activation(str, Enum):
     """激活三态：NEVER 只记录、AUTO 过闸门、FORCE 强制顶替开工。
 
-    NEVER 不调模型；AUTO 由廉价闸门裁决；FORCE 跳过闸门与忙时策略并生成 required
-    pending。闸门策略也返回本枚举，兼容 bool（False=NEVER，True=AUTO）。
+    NEVER 不调模型；AUTO 由唯一激活策略链裁决；FORCE 跳过闸门与忙时策略并生成
+    required pending。策略只能返回本枚举，不兼容 bool 或其他隐式默认。
     """
 
     NEVER = "never"
@@ -53,16 +52,28 @@ class Activation(str, Enum):
 
 @dataclass(frozen=True)
 class Effect:
-    """一条节点效果：稳定控制字段加上由 handler 解释的开放数据。"""
+    """一条节点效果：稳定控制字段加上由 handler 解释的开放数据。
+
+    activation 始终显式属于每条 effect；默认 NEVER 保证普通信息只记录，希望开工的
+    投递必须显式设置 AUTO/FORCE。handler 只能请求或拒绝进入激活裁决，不能提升等级。
+    message_role 由投递方声明呈现方式，目标 Role 不再推断信息类别。
+    """
 
     source_id: str
     target_id: str
     kind: str
     data: dict[str, Any] = field(default_factory=dict)
-    intent: str = REACT
-    activation: Activation | None = None
+    message_role: str = "system"
+    activation: Activation = Activation.NEVER
     reason: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """校验三态与呈现方式，拒绝隐式的 None 或未知类别。"""
+        if not isinstance(self.activation, Activation):
+            raise TypeError("Effect.activation 必须是 Activation")
+        if self.message_role not in ("user", "system"):
+            raise ValueError("Effect.message_role 必须是 user/system")
 
 
 class EffectCodec(Protocol):
@@ -102,9 +113,9 @@ class EffectTarget(Protocol):
 
 @dataclass(frozen=True)
 class EffectResult:
-    """效果 handler 的受理结果，包含激活决定、原因与开放细节。"""
+    """效果 handler 的受理结果，包含是否请求进入激活裁决、原因与开放细节。"""
 
-    activate: bool
+    request_work: bool
     reason: str = ""
     detail: tuple[str, ...] = ()
 
@@ -142,9 +153,16 @@ class PerceivedEvent:
     role_id: str
     payload: dict[str, Any] = field(default_factory=dict)
     source_id: str | None = None
-    intent: str = REACT
+    message_role: str = "system"
     activation: Activation = Activation.NEVER
     meta: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """校验三态与呈现方式，保持外部输入合同统一。"""
+        if not isinstance(self.activation, Activation):
+            raise TypeError("PerceivedEvent.activation 必须是 Activation")
+        if self.message_role not in ("user", "system"):
+            raise ValueError("PerceivedEvent.message_role 必须是 user/system")
 
 
 @dataclass(frozen=True)
@@ -203,7 +221,6 @@ class TurnResult:
     role_id: str
     turn_id: str
     turn_seq: int
-    intent_kind: str
     response: GameResponse
     executed: list[Action]
     blocks: list[ContextBlock]
@@ -225,7 +242,6 @@ class AdmissionTicket:
     """
 
     role_id: str
-    intent_kind: str
     token: TurnToken
     trigger: Effect
     meta: dict[str, Any] = field(default_factory=dict)
@@ -246,7 +262,6 @@ class PendingActivation:
     """
 
     trigger: Effect
-    intent_kind: str
     meta: dict[str, Any] = field(default_factory=dict)
     observation_seq: int = 0
     required: bool = False
@@ -273,7 +288,6 @@ class PreparedTurn:
 
     role_id: str
     token: TurnToken
-    intent_kind: str
     ticket: AdmissionTicket
     product: TurnProduct
     blocks: tuple[ContextBlock, ...]
@@ -289,21 +303,9 @@ class ActivationContext:
 
     role_id: str
     turn_id: str
-    intent_kind: str
     trigger: Effect
     role: "RoleView"
     current_ticket: AdmissionTicket | None = None
-
-
-@dataclass(frozen=True)
-class InitiateContext:
-    """主动发起闸门策略看到的角色、目标与触发效果。"""
-
-    role_id: str
-    intent_kind: str
-    goal: str
-    role: "RoleView"
-    trigger: Effect
 
 
 @dataclass(frozen=True)
@@ -312,7 +314,6 @@ class BusyContext:
 
     role_id: str
     turn_id: str
-    intent_kind: str
     stage: str
     trigger: Effect
     role: "RoleView"

@@ -8,6 +8,7 @@ ChannelPlan 显式提供；传播、路由（受众/通道权限）与调度策�
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -20,8 +21,8 @@ from conversation.runtime.activation import install_activation
 from conversation.scheduler.causal import install_causal
 from conversation.scheduler.priority import install_priority
 from conversation.role.hooks.api import RoleHookAPI
-from conversation.role.protocols import MemoryStrategy
-from conversation.role.store.memory import MemoryService, install as install_memory
+from conversation.role.protocols import ContextContributor
+from conversation.role.store.memory import install as install_memory
 
 if TYPE_CHECKING:
     from pipeline.core import Pipeline
@@ -32,13 +33,12 @@ class PresetStack:
     """预设装配句柄，拥有表层 API、角色钩子 API 与可选默认组件。
 
     close 先关闭角色钩子再关闭表层 API，不按安装逆序；memory 只对默认
-    MemoryService 暴露 store，自定义 MemoryStrategy 不要求具有该属性。
+    MemoryService 暴露 store，自定义 contributor 不要求具有该属性。
     """
 
     api: PluginAPI
     role_api: RoleHookAPI
     memory: Any | None
-    memory_strategy: MemoryStrategy | None
     routing: ChannelRouting | None = None
     propagation: SpeechPropagation | None = None
     effect_guard: EffectGuardPlugin | None = None
@@ -108,7 +108,8 @@ def install_preset(
     *,
     preset: str = "standard",
     memory_store: Any | None = None,
-    memory_strategy: MemoryStrategy | None = None,
+    memory_contributor: ContextContributor | None = None,
+    memory_view_provider: Callable[[str], dict[str, Any]] | None = None,
     actions: bool | None = None,
     card_updates: bool | None = None,
     activation: bool | None = None,
@@ -194,16 +195,18 @@ def install_preset(
         components.append("effect_guard")
 
     role_api = pipeline.make_role_hooks_api()
-    strategy: MemoryStrategy | None = None
     if config["memory"]:
-        strategy = memory_strategy or pipeline.memory_strategy
-        if strategy is None:
-            strategy = install_memory(role_api, memory_store)
+        if memory_contributor is None:
+            service = install_memory(
+                role_api,
+                memory_store,
+                view_provider=memory_view_provider,
+            )
+            store = service.store if service is not None else None
         else:
-            role_api.register_contributor(strategy.contributor())
-        pipeline.memory_strategy = strategy
+            role_api.register_contributor(memory_contributor)
+            store = None
         components.append("memory")
-        store = strategy.store if isinstance(strategy, MemoryService) else None
     else:
         store = memory_store
 
@@ -211,7 +214,6 @@ def install_preset(
         api=api,
         role_api=role_api,
         memory=store,
-        memory_strategy=strategy,
         routing=routing_plugin,
         propagation=propagation_plugin,
         effect_guard=guard_plugin,

@@ -1,31 +1,27 @@
 """激活策略：默认接收裁决与可选判断器闸门。
 
 核心不做“要不要开口”的判断；本模块提供两类可注册策略：
-- 默认接收：激活裁决（S1）+ 忙时准入（S10），参数从角色卡 plugin_config["activation"] 读取；
-- decision：判断器契约与 install_decision_gates，把 DecisionProvider 接成
-  激活前/发起前闸门，仅在显式安装时参与。
+- 默认接收：统一激活裁决（S1）+ 忙时准入（S10），参数从角色卡
+  plugin_config["activation"] 读取；
+- decision：判断器契约与 install_decision_gate，把 DecisionProvider 接成
+  AUTO 激活的同一个策略链；场景专用判断应另行注册自己的策略。
 
-不安装时核心默认放行激活；判断器失败按各 gate 的默认值处理。
+不安装时核心默认放行 AUTO 激活；判断器失败按默认值处理。
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from conversation.role.types import LLMRequest, Message, REPLY
-from conversation.types import (
-    Activation,
-    ActivationContext,
-    BusyContext,
-    Effect,
-    InitiateContext,
-)
-from conversation.turn_events import HistoryCommitted
+from conversation.role.types import LLMRequest, Message
+from conversation.types import Activation, ActivationContext, BusyContext, Effect
+from conversation.turn_events import HistoryCommitted, RoleClosed
 
 log = logging.getLogger(__name__)
 
@@ -41,12 +37,16 @@ class ActivationTracker:
         self._last_active: dict[str, float] = {}
 
     def mark(self, role_id: str, now: float | None = None) -> None:
-        """记录角色上一次提交回合的时间。"""
-        self._last_active[role_id] = time.time() if now is None else now
+        """记录角色上一次提交回合的单调时钟时间。"""
+        self._last_active[role_id] = time.monotonic() if now is None else now
 
     def last_active(self, role_id: str) -> float | None:
         """返回上次活跃时间；从未活跃则为 None。"""
         return self._last_active.get(role_id)
+
+    def forget(self, role_id: str) -> None:
+        """角色关闭后丢弃其冷却状态，避免长驻进程累积与重开角色串味。"""
+        self._last_active.pop(role_id, None)
 
 
 @dataclass(frozen=True)
@@ -58,23 +58,30 @@ class ActivationPolicy:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "ActivationPolicy":
-        """从角色卡配置构造参数，数值做范围兜底。"""
-        data = data or {}
+        """从角色卡配置构造参数，非法数值回退默认并限制到有效范围。"""
+        data = data if isinstance(data, dict) else {}
+        threshold = _finite_number(data.get("threshold"), 0.6)
+        cooldown = _finite_number(data.get("cooldown_seconds"), 15.0)
         return cls(
-            threshold=max(0.0, min(1.0, float(data.get("threshold", 0.6)))),
-            cooldown_seconds=max(
-                0.0, float(data.get("cooldown_seconds", 15.0))
-            ),
+            threshold=max(0.0, min(1.0, threshold)),
+            cooldown_seconds=max(0.0, cooldown),
         )
 
 
+def _finite_number(value: Any, default: float) -> float:
+    """把配置数值转换为有限浮点数；布尔与非法值使用默认值。"""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
 def _is_urgent(effect: Effect) -> bool:
-    """回复意图或显式 urgent 标记视为紧急，可以打断在途工作。"""
-    return (
-        effect.intent == REPLY
-        or bool(effect.meta.get("urgent"))
-        or bool(effect.data.get("urgent"))
-    )
+    """仅显式布尔 True 视为紧急，避免字符串 `false` 意外强制顶替。"""
+    return effect.meta.get("urgent") is True or effect.data.get("urgent") is True
 
 
 def install_activation(api: Any) -> None:
@@ -89,7 +96,12 @@ def install_activation(api: Any) -> None:
         """记录提交时间，作为冷却依据。"""
         tracker.mark(event.role_id)
 
+    def forget(event: RoleClosed) -> None:
+        """角色关闭后清理冷却状态。"""
+        tracker.forget(event.role_id)
+
     api.on_event(HistoryCommitted, remember)
+    api.on_event(RoleClosed, forget)
 
     async def gate(context: ActivationContext) -> Activation:
         """激活裁决：直接/紧急 FORCE；环境信息按显著度与冷却过滤。"""
@@ -102,14 +114,20 @@ def install_activation(api: Any) -> None:
             return Activation.FORCE
         config = context.role.card.plugin_config.get("activation")
         policy = ActivationPolicy.from_dict(config)
-        salience = trigger.data.get("salience")
-        if salience is None:
+        if "salience" not in trigger.data:
             return Activation.AUTO  # 无显著度的环境事件不参与粗筛，交给忙时策略缓冲
-        if float(salience) < policy.threshold:
+        raw_salience = trigger.data.get("salience")
+        if isinstance(raw_salience, bool):
+            return Activation.NEVER
+        try:
+            salience = float(raw_salience)
+        except (TypeError, ValueError):
+            return Activation.NEVER
+        if not math.isfinite(salience) or salience < policy.threshold:
             return Activation.NEVER
         last_active = tracker.last_active(context.role_id)
         if policy.cooldown_seconds > 0 and last_active is not None:
-            if time.time() - last_active < policy.cooldown_seconds:
+            if time.monotonic() - last_active < policy.cooldown_seconds:
                 return Activation.NEVER
         return Activation.AUTO
 
@@ -256,8 +274,7 @@ class LLMDecisionProvider:
         if data is None:
             return Decision(default, 0.0, "decision_failed")
         answer = str(data.get("answer", "")).lower()
-        conf = float(data.get("confidence", 0.0) or 0.0)
-        conf = max(0.0, min(1.0, conf))
+        conf = max(0.0, min(1.0, _finite_number(data.get("confidence"), 0.0)))
         if answer not in ("yes", "no"):
             return Decision(default, 0.0, "decision_invalid")
         yes = answer == "yes" and conf >= self._threshold
@@ -292,7 +309,7 @@ class LLMDecisionProvider:
             idx = idx_default
         if idx < 0 or idx >= len(options):
             idx = idx_default
-        conf = max(0.0, min(1.0, float(data.get("confidence", 0.0) or 0.0)))
+        conf = max(0.0, min(1.0, _finite_number(data.get("confidence"), 0.0)))
         return Choice(idx, options[idx], conf, "llm_choice")
 
 
@@ -306,28 +323,23 @@ def _trigger_text(context: ActivationContext) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
 
 
-def install_decision_gates(api: Any, provider: Any) -> None:
-    """把判断器安装为激活前与发起前两道闸门。"""
+def install_decision_gate(api: Any, provider: Any) -> None:
+    """把判断器安装为统一激活链上的一条条件策略。"""
 
-    async def activate_gate(context: ActivationContext) -> bool:
-        """精筛触发；判断失败默认放行。"""
-        trigger = _trigger_text(context)
-        decision = await provider.yes_no(
-            "这个角色现在应该开口回应吗？", context=trigger, default=True
-        )
-        return decision.yes
+    async def decision_gate(context: ActivationContext) -> Activation:
+        """精筛触发；判断器异常按其默认值语义放行。"""
+        try:
+            decision = await provider.yes_no(
+                "这个角色现在应该开口回应吗？",
+                context=_trigger_text(context),
+                default=True,
+            )
+            return Activation.AUTO if decision.yes else Activation.NEVER
+        except Exception:
+            log.exception("判断器异常 -> 按默认值放行")
+            return Activation.AUTO
 
-    async def initiate_gate(context: InitiateContext) -> bool:
-        """自检主动发起是否合适；判断失败默认不发。"""
-        decision = await provider.yes_no(
-            "以这个角色的身份主动发起这个对话合适吗？",
-            context=context.goal,
-            default=False,
-        )
-        return decision.yes
-
-    api.register_activation_policy(activate_gate)
-    api.register_initiate_policy(initiate_gate)
+    api.register_activation_policy(decision_gate)
 
 
 __all__ = [
@@ -339,5 +351,5 @@ __all__ = [
     "LLMDecisionProvider",
     "ScriptedDecisionProvider",
     "install_activation",
-    "install_decision_gates",
+    "install_decision_gate",
 ]

@@ -8,7 +8,7 @@ import json
 from typing import Any
 
 from conversation.role.protocols import ContextContributor, ContextRolePort
-from conversation.role.types import Message, StabilityTier
+from conversation.role.types import GameView, Message, StabilityTier
 
 HISTORY_WINDOW_OPTION = "history_window"
 
@@ -26,12 +26,12 @@ SYSTEM_INSTRUCTIONS = """你是游戏中的 NPC 对话引擎。根据下面的�
 产出该 NPC 的回应。保持角色一致，不要承认自己是 AI。
 只输出一个符合下面 JSON Schema 的对象，不要输出任何其他内容：
 {schema}
-say 是 NPC 说的话；如果本回合选择沉默，say 为 null。
-actions 是伴随动作列表，可以为空数组。
+version 必须为 1。say 是 NPC 说的话；如果本回合选择沉默，say 为 null。
+actions 是伴随动作列表，可以为空数组。role_updates 只在 schema 声明时可用。
 effects 是可选的内部影响列表；未知效果会使本回合解析失败，越权效果在投递时被拒绝。
 tools 是可选的工具调用列表；需要外部信息时只输出 tools（say 为 null），
 工具结果会再次提供给你。没有权限的工具会被拒绝。
-当上下文出现"[你注意到]"时，表示你感知到了某个事件，你可以回应，也可以保持沉默。"""
+当上下文出现"[本轮触发]"时，表示有一条新信息；你可以回应，也可以保持沉默。"""
 
 
 class SystemInstructions:
@@ -43,9 +43,8 @@ class SystemInstructions:
     def render(
         self,
         role: ContextRolePort,
-        intent_kind: str,
         trigger: dict[str, Any],
-        game_view: dict[str, Any] | None,
+        game_view: GameView | None,
     ) -> list[Message]:
         """渲染系统指令块。"""
         return [
@@ -71,9 +70,8 @@ class WorldLore:
     def render(
         self,
         role: ContextRolePort,
-        intent_kind: str,
         trigger: dict[str, Any],
-        game_view: dict[str, Any] | None,
+        game_view: GameView | None,
     ) -> list[Message]:
         """渲染世界观块。"""
         return [Message("system", f"[世界观]\n{self._lore}")]
@@ -88,9 +86,8 @@ class RolePersona:
     def render(
         self,
         role: ContextRolePort,
-        intent_kind: str,
         trigger: dict[str, Any],
-        game_view: dict[str, Any] | None,
+        game_view: GameView | None,
     ) -> list[Message]:
         """渲染角色卡块。"""
         card = role.card
@@ -106,9 +103,8 @@ class RoleSecrets:
     def render(
         self,
         role: ContextRolePort,
-        intent_kind: str,
         trigger: dict[str, Any],
-        game_view: dict[str, Any] | None,
+        game_view: GameView | None,
     ) -> list[Message]:
         """按开关渲染角色秘密。"""
         secrets = role.card.secrets
@@ -127,9 +123,8 @@ class RoleGoals:
     def render(
         self,
         role: ContextRolePort,
-        intent_kind: str,
         trigger: dict[str, Any],
-        game_view: dict[str, Any] | None,
+        game_view: GameView | None,
     ) -> list[Message]:
         """按开关渲染静态目标。"""
         if not role.card.goals:
@@ -151,9 +146,8 @@ class DialogueHistory:
     def render(
         self,
         role: ContextRolePort,
-        intent_kind: str,
         trigger: dict[str, Any],
-        game_view: dict[str, Any] | None,
+        game_view: GameView | None,
     ) -> list[Message]:
         """把最近的中立历史条目渲染成 LLM 消息。"""
         limit = max(
@@ -169,11 +163,12 @@ class DialogueHistory:
             history = history[-limit:]
         messages: list[Message] = []
         for entry in history:
-            speaker = (
-                "assistant"
-                if entry.kind == "dialogue" and entry.source_id == role.id
-                else "user"
-            )
+            if entry.kind == "dialogue":
+                speaker = "assistant" if entry.source_id == role.id else "user"
+            elif entry.kind == "observation":
+                speaker = entry.message_role
+            else:
+                continue
             messages.append(Message(speaker, _trigger_text(entry.payload)))
         return messages
 
@@ -187,20 +182,14 @@ class GameStateContributor:
     def render(
         self,
         role: ContextRolePort,
-        intent_kind: str,
         trigger: dict[str, Any],
-        game_view: dict[str, Any] | None,
+        game_view: GameView | None,
     ) -> list[Message]:
         """渲染角色已知游戏视图，跳过插件私有键。"""
-        if not game_view:
+        if game_view is None or not game_view.data:
             return []
-        visible = {
-            key: value
-            for key, value in game_view.items()
-            if not str(key).startswith("_")
-        }
         snapshot = json.dumps(
-            visible, ensure_ascii=False, sort_keys=True, default=str
+            game_view.data, ensure_ascii=False, sort_keys=True, default=str
         )
         return [Message("system", f"[当前状态]\n{snapshot}")]
 

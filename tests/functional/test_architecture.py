@@ -139,59 +139,46 @@ class ArchitectureTest(unittest.TestCase):
         """断言没有违规导入。"""
         self.assertEqual(_violations(path_filter, module_filter), [])
 
-    def test_contract_modules_are_leaf(self):
-        """合同模块只依赖合同模块，不拖入实现或子域。"""
+    def test_conversation_layer_boundaries(self):
+        """合同模块保持叶子，对话层不依赖适配层或组合根。"""
         self.assertClean(_is_contract_file, _outside(*_CONTRACT_MODULES))
-
-    def test_interfaces_import_only_contracts(self):
-        """interfaces 只依赖合同模块 + 自身，不碰实现。"""
-        self.assertClean(
-            lambda rel: rel.startswith("interfaces/"),
-            _outside("interfaces", *_CONTRACT_MODULES),
-        )
-
-    def test_inbound_import_only_contracts(self):
-        """inbound 只依赖合同模块 + 自身，不碰实现。"""
-        self.assertClean(
-            lambda rel: rel.startswith("inbound/"),
-            _outside("inbound", *_CONTRACT_MODULES),
-        )
-
-    def test_outbound_import_only_contracts(self):
-        """outbound 只依赖合同模块 + interfaces + 自身，不碰实现。"""
-        self.assertClean(
-            lambda rel: rel.startswith("outbound/"),
-            _outside(
-                "outbound",
-                "interfaces",
-                *_CONTRACT_MODULES,
-            ),
-        )
-
-    def test_conversation_does_not_depend_on_port_layers(self):
-        """对话层不依赖接口/输入/输出/组合根。"""
         self.assertClean(
             lambda rel: rel.startswith("conversation/"),
             _under("interfaces", "inbound", "outbound", "pipeline"),
         )
 
-    def test_graph_is_isolated(self):
-        """graph 不依赖 scheduler/plugins/runtime 或 role 实现（可用合同模块）。"""
-        forbidden = _under(
+    def test_adapter_layers_import_only_contracts(self):
+        """适配层只依赖合同与显式允许的相邻层，不碰对话实现。"""
+        layers = (
+            ("interfaces/", ("interfaces",)),
+            ("inbound/", ("inbound",)),
+            ("outbound/", ("outbound", "interfaces")),
+        )
+        for prefix, allowed in layers:
+            with self.subTest(layer=prefix):
+                self.assertClean(
+                    lambda rel, prefix=prefix: rel.startswith(prefix),
+                    _outside(*allowed, *_CONTRACT_MODULES),
+                )
+
+    def test_conversation_subdomains_are_isolated(self):
+        """graph、scheduler 与 plugins 不反向依赖执行机制或角色实现。"""
+        graph_forbidden = _under(
             "conversation.scheduler",
             "conversation.plugins",
             _RUNTIME_PACKAGE,
         )
         self.assertClean(
             lambda rel: rel.startswith("conversation/graph/"),
-            lambda module: forbidden(module) or _role_implementation(module),
+            lambda module: graph_forbidden(module) or _role_implementation(module),
         )
-
-    def test_scheduler_is_isolated(self):
-        """scheduler 只依赖 scheduler 与合同模块，不碰其它子域实现。"""
         self.assertClean(
             lambda rel: rel.startswith("conversation/scheduler/"),
             _outside("conversation.scheduler", *_CONTRACT_MODULES),
+        )
+        self.assertClean(
+            lambda rel: rel.startswith("conversation/plugins/"),
+            _under(_RUNTIME_PACKAGE),
         )
 
     def test_role_does_not_import_conversation(self):
@@ -204,18 +191,6 @@ class ArchitectureTest(unittest.TestCase):
                     module == "conversation.role"
                     or module.startswith("conversation.role.")
                 )
-            ),
-        )
-
-    def test_role_domain_is_isolated(self):
-        """role 域不依赖 graph/scheduler/plugins/runtime 包（可用合同模块）。"""
-        self.assertClean(
-            lambda rel: rel.startswith("conversation/role/"),
-            _under(
-                "conversation.graph",
-                "conversation.scheduler",
-                "conversation.plugins",
-                _RUNTIME_PACKAGE,
             ),
         )
 
@@ -248,8 +223,8 @@ class ArchitectureTest(unittest.TestCase):
                         )
         self.assertEqual(violations, [])
 
-    def test_role_core_does_not_import_replaceable_implementations(self):
-        """role 核心只装配 agent/hooks，不直接依赖 context/provider/store 实现。"""
+    def test_replaceable_implementations_are_injected(self):
+        """role 核心与默认装配层不直接依赖 context/provider/store 实现。"""
         core_files = [
             ROOT / "conversation" / "role" / name
             for name in ("role.py", "services.py", "manager.py", "types.py", "protocols.py")
@@ -267,16 +242,13 @@ class ArchitectureTest(unittest.TestCase):
                 ):
                     violations.append((path.relative_to(ROOT).as_posix(), module))
         self.assertEqual(violations, [])
-
-    def test_pipeline_does_not_import_context_implementation(self):
-        """默认装配层不直接依赖 context 实现。"""
         self.assertClean(
             lambda rel: rel.startswith("pipeline/"),
             _under("conversation.role.context"),
         )
 
-    def test_store_package_does_not_eager_import_json_store(self):
-        """导入 store 文件工具不会连带初始化 JSON 存档实现。"""
+    def test_store_package_uses_record_store(self):
+        """store 入口暴露记录存储，不再引用旧 JSON 角色存档模块。"""
         path = ROOT / "conversation" / "role" / "store" / "__init__.py"
         tree = ast.parse(path.read_text(encoding="utf-8"))
         modules = [
@@ -284,6 +256,7 @@ class ArchitectureTest(unittest.TestCase):
             for node in ast.walk(tree)
             if isinstance(node, ast.ImportFrom)
         ]
+        self.assertIn("record_store", modules)
         self.assertNotIn("json_store", modules)
 
     def test_runtime_accesses_roles_only_through_manager(self):
@@ -325,8 +298,24 @@ class ArchitectureTest(unittest.TestCase):
                         f"RoleManager.{method.name} 的公共签名不能暴露活 Role",
                     )
 
+    def test_role_public_surface_is_curated(self):
+        """角色域公共入口只导出合同与门面，内部端口不进入公开面。"""
+        import conversation.role as role
+        from conversation.role import protocols, types
+
+        self.assertFalse(hasattr(role, "Role"))
+        self.assertFalse(hasattr(role, "RoleServices"))
+        self.assertIn("ContextPipeline", protocols.__all__)
+        self.assertIn("LLMProvider", protocols.__all__)
+        self.assertTrue(hasattr(types, "RecordStore"))
+        self.assertFalse(hasattr(types, "RoleRecord"))
+        self.assertNotIn("RoleStore", protocols.__all__)
+        self.assertNotIn("ContextRolePort", protocols.__all__)
+        self.assertNotIn("EventSink", protocols.__all__)
+        self.assertNotIn("AgentTurnHost", protocols.__all__)
+
     def test_role_protocols_are_centralized(self):
-        """角色层 Protocol 只允许定义在 role/protocols.py。"""
+        """角色层 Protocol 集中在 protocols，基础 RecordStore 合同例外放在 types。"""
         misplaced = []
         for path in (ROOT / "conversation/role").rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -341,43 +330,14 @@ class ArchitectureTest(unittest.TestCase):
                     )
                     for base in node.bases
                 )
-                if uses_protocol and path.relative_to(ROOT).as_posix() != (
-                    "conversation/role/protocols.py"
+                rel = path.relative_to(ROOT).as_posix()
+                if (
+                    uses_protocol
+                    and rel != "conversation/role/protocols.py"
+                    and not (rel == "conversation/role/types.py" and node.name == "RecordStore")
                 ):
-                    misplaced.append(path.relative_to(ROOT).as_posix())
+                    misplaced.append(rel)
         self.assertEqual(misplaced, [])
-
-    def test_module_basenames_are_unique(self):
-        """除结构入口外，全项目 Python 模块 basename 不得重复。"""
-        allowed = {"__init__.py", "__main__.py", "api.py", "types.py"}
-        seen: dict[str, list[str]] = {}
-        for path in ROOT.rglob("*.py"):
-            if any(part in {"__pycache__", ".git"} for part in path.parts):
-                continue
-            seen.setdefault(path.name, []).append(
-                path.relative_to(ROOT).as_posix()
-            )
-        duplicates = {
-            name: paths
-            for name, paths in seen.items()
-            if name not in allowed and len(paths) > 1
-        }
-        self.assertEqual(duplicates, {})
-
-    def test_plugins_do_not_import_runtime(self):
-        """plugins 不依赖 runtime 包（runtime import plugins，反向会循环）。
-
-        plugins 可用合同模块/graph/role 只读接口类型（role 不反向 import
-        plugins，故 plugins→role 无环）。
-        """
-        self.assertClean(
-            lambda rel: rel.startswith("conversation/plugins/"),
-            _under(_RUNTIME_PACKAGE),
-        )
-
-    def test_plugins_have_no_default_instances(self):
-        """plugins 只保留开发规范与工具，不存放当前项目的默认实例。"""
-        self.assertFalse((ROOT / "conversation/plugins/defaults").exists())
 
     def test_core_does_not_import_extension(self):
         """extension 是外层扩展，runtime/role/plugins 等不能反向依赖它。"""

@@ -12,13 +12,14 @@ from typing import Any
 from conversation.graph.topology import GraphTopology
 from conversation.tool_registry import ToolRegistry
 from conversation.role.protocols import (
+    ContextContributor,
     ContextPipeline,
     LLMProvider,
-    MemoryStrategy,
-    RoleHooksStack,
-    RoleStore,
-    ToolGateway,
+    ResponseParse,
+    ResultRouter,
 )
+from conversation.role.store.record_store import MemoryRecordStore
+from conversation.role.types import RecordStore
 from conversation.runtime import SingleRuntime
 from inbound.adapters import InputAdapter
 from pipeline.core import Pipeline
@@ -33,17 +34,18 @@ def build_game_session(
     input_adapter: InputAdapter,
     llm_provider: LLMProvider,
     context_builder: ContextPipeline,
-    role_store: RoleStore,
+    record_store: RecordStore | None = None,
     topology: GraphTopology | None = None,
     tool_registry: ToolRegistry | None = None,
     max_concurrent_turns: int = 4,
     llm_timeout_seconds: float | None = 20.0,
-    tool_gateway: ToolGateway | None = None,
     runtime_cls: type[SingleRuntime] = SingleRuntime,
+    response_parse: ResponseParse | None = None,
+    result_router: ResultRouter | None = None,
     preset: str | None = "standard",
     memory_store: Any | None = None,
-    memory_strategy: MemoryStrategy | None = None,
-    hooks_factory: Callable[[RoleHooksStack | None], RoleHooksStack] | None = None,
+    memory_contributor: ContextContributor | None = None,
+    memory_view_provider: Callable[[str], dict[str, Any]] | None = None,
     channel_permissions: dict | None = None,
     **preset_overrides: bool | None,
 ) -> GameSession:
@@ -51,23 +53,25 @@ def build_game_session(
 
     适配器同时作为 game_input/game_output；只有 start/stop 或 export/import 成对
     实现时才绑定可选端口。preset=None 表示完全显式装配，不安装任何默认组件；
-    预设覆盖在创建 Pipeline 前校验，避免配置错误留下半装配资源。
+    response_parse/result_router 是高级装配能力，不属于角色 hooks。预设覆盖在
+    创建 Pipeline 前校验，避免配置错误留下半装配资源。
     """
     validate_preset_overrides(preset_overrides)
+    if record_store is None:
+        record_store = MemoryRecordStore()
     pipeline = Pipeline(
         llm_provider=llm_provider,
         context_builder=context_builder,
-        role_store=role_store,
+        record_store=record_store,
         game_input=adapter,
         game_output=adapter,
         topology=topology,
         tool_registry=tool_registry,
-        tool_gateway=tool_gateway,
         max_concurrent_turns=max_concurrent_turns,
         llm_timeout_seconds=llm_timeout_seconds,
         runtime_cls=runtime_cls,
-        memory_strategy=memory_strategy,
-        hooks_factory=hooks_factory,
+        response_parse=response_parse,
+        result_router=result_router,
     )
     stack = None
     if preset is not None:
@@ -75,7 +79,8 @@ def build_game_session(
             pipeline,
             preset=preset,
             memory_store=memory_store,
-            memory_strategy=memory_strategy,
+            memory_contributor=memory_contributor,
+            memory_view_provider=memory_view_provider,
             channel_permissions=channel_permissions,
             **preset_overrides,
         )

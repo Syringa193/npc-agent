@@ -32,7 +32,7 @@ from conversation.turn_events import (
 )
 from conversation.effects import EffectRegistry
 from conversation.event_stream import EventStream
-from conversation.role.types import HistoryEntry, INITIATE, TurnPhase, TurnToken
+from conversation.role.types import HistoryEntry, TurnPhase, TurnToken
 from conversation.types import (
     Activation,
     AdmissionTicket,
@@ -41,7 +41,6 @@ from conversation.types import (
     Effect,
     EffectReceipt,
     EffectResult,
-    InitiateContext,
     PendingActivation,
     SlotState,
     TurnResult,
@@ -75,7 +74,6 @@ class RoleRuntime:
         runtime: "SingleRuntime",
         events: EventStream,
         activation_gate: "GateChain",
-        initiate_gate: "GateChain",
         busy_policy: "BusyPolicyChain",
         precommit_policy: "PrecommitChain",
         effect_registry: EffectRegistry,
@@ -90,7 +88,6 @@ class RoleRuntime:
         self._scheduler = runtime.scheduler
         self._events = events
         self._activation_gate = activation_gate
-        self._initiate_gate = initiate_gate
         self._busy_policy = busy_policy
         self._precommit_policy = precommit_policy
         self._effects = effect_registry
@@ -188,37 +185,19 @@ class RoleRuntime:
         """异步分发 effect 到 handler；扩展可覆盖注册表或增加分支。"""
         return await self._effects.apply(self, effect)
 
-    def _intent_kind_for(self, effect: Effect) -> str:
-        """返回效果携带的显式回合意图。"""
-        return effect.intent
-
     def _trigger_for(self, effect: Effect) -> dict:
         """返回效果携带的开放触发载荷。"""
         return effect.data
 
     async def _decide_activation(self, effect: Effect) -> Activation:
-        """激活裁决；默认走 S1/S2 闸门链，返回三态。"""
-        role = self._roles.view(self.id)
+        """激活裁决；所有触发共用同一条策略链并返回三态。"""
         current = self.current_ticket
-        turn_id = current.token.turn_id if current is not None else ""
-        intent_kind = self._intent_kind_for(effect)
-        if effect.intent == INITIATE:
-            return await self._initiate_gate.gate(
-                InitiateContext(
-                    role_id=self.id,
-                    intent_kind=intent_kind,
-                    goal=str(effect.data.get("goal", "")),
-                    role=role,
-                    trigger=effect,
-                )
-            )
         return await self._activation_gate.gate(
             ActivationContext(
                 role_id=self.id,
-                turn_id=turn_id,
-                intent_kind=intent_kind,
+                turn_id=current.token.turn_id if current is not None else "",
                 trigger=effect,
-                role=role,
+                role=self._roles.view(self.id),
                 current_ticket=current,
             )
         )
@@ -232,7 +211,6 @@ class RoleRuntime:
             BusyContext(
                 role_id=self.id,
                 turn_id=current.token.turn_id if current is not None else "",
-                intent_kind=self._intent_kind_for(effect),
                 stage=stage,
                 trigger=effect,
                 role=self._roles.view(self.id),
@@ -269,6 +247,13 @@ class RoleRuntime:
             )
             return EffectReceipt(effect, False, "self_target")
         async with self._lock:
+            if not self.enabled and not (
+                effect.kind == "cancel"
+                and effect.meta.get("runtime_internal") is True
+            ):
+                return EffectReceipt(effect, False, "target_disabled")
+            if not self._roles.has(self.id):
+                return EffectReceipt(effect, False, "missing_role")
             before_seq = self._roles.last_seq(self.id)
             try:
                 result = await self._apply_effect(effect)
@@ -296,7 +281,7 @@ class RoleRuntime:
             await self._events.emit(
                 EffectApplied(
                     effect,
-                    activate=result.activate,
+                    request_work=result.request_work,
                     detail=result.detail,
                 )
             )
@@ -309,7 +294,7 @@ class RoleRuntime:
                         seq=observation_seq,
                     )
                 )
-            if not result.activate:
+            if not result.request_work:
                 return EffectReceipt(effect, True, result.reason)
             future, reason = await self._request_activation(
                 effect, observation_seq
@@ -333,13 +318,21 @@ class RoleRuntime:
         """闸门 → 准入裁决 → 发票或暂缓；返回结果 future 与受理原因。"""
         if not self._roles.has(self.id):
             return None, "missing_role"
-        mode = effect.activation or Activation.AUTO
-        if mode is Activation.NEVER:
+        if effect.activation is Activation.NEVER:
             return None, "record_only"
-        if mode is Activation.FORCE:
+        if effect.activation is Activation.FORCE:
             decision = Activation.FORCE
         else:
             decision = await self._decide_activation(effect)
+        self.runtime._append_record(
+            "turn_admitted",
+            {
+                "role_id": self.id,
+                "admitted": decision is not Activation.NEVER,
+                "activation": decision.value,
+                "reason": effect.reason,
+            },
+        )
         if decision is Activation.NEVER:
             await self._events.emit(
                 TurnAdmitted(self.id, effect, False, "gate_rejected")
@@ -426,7 +419,6 @@ class RoleRuntime:
         await self._clear_pending("superseded")
         self._pending = PendingActivation(
             trigger=effect,
-            intent_kind=self._intent_kind_for(effect),
             meta=dict(effect.meta),
             observation_seq=observation_seq,
             required=required,
@@ -463,7 +455,6 @@ class RoleRuntime:
         token = self._runtime.new_turn_token(self.id, self.generation)
         ticket = AdmissionTicket(
             role_id=self.id,
-            intent_kind=self._intent_kind_for(effect),
             token=token,
             trigger=effect,
             meta=dict(effect.meta),
@@ -630,7 +621,6 @@ class RoleRuntime:
             "ticket_id": self._ticket.ticket_id if self._ticket else "",
             "pending": (
                 {
-                    "intent_kind": self._pending.intent_kind,
                     "required": self._pending.required,
                     "observation_seq": self._pending.observation_seq,
                     "reason": self._pending.reason,

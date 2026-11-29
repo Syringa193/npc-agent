@@ -50,10 +50,7 @@ class SessionBoundary:
                     return EffectDrop(effect, "outside_audience")
                 if effect.target_id not in source_scope.current_visible_to:
                     return EffectDrop(effect, "not_visible")
-            if effect.kind == "activate" or effect.activation in (
-                Activation.AUTO,
-                Activation.FORCE,
-            ):
+            if effect.activation in (Activation.AUTO, Activation.FORCE):
                 source_scope.request_candidate(effect.target_id)
                 return replace(stamped, activation=Activation.NEVER)
             return stamped

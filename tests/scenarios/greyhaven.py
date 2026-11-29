@@ -40,7 +40,7 @@ class ScriptedProvider:
         """返回下一句台词；用尽后返回省略号。"""
         self.requests.append(request)
         line = self._lines.pop(0) if self._lines else "……"
-        return LLMResponse(text='{"say": "%s", "actions": []}' % line)
+        return LLMResponse(text='{"version": 1, "say": "%s", "actions": []}' % line)
 
     def prompt(self) -> str:
         """把最近一次请求的消息拼成可断言文本。"""

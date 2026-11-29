@@ -68,9 +68,17 @@ class CompositeRule:
         ordered = sorted(tickets, key=lambda ticket: ticket.token.turn_seq)
         for order in self._orders:
             try:
-                ordered = order(ordered)
+                candidate = order(list(ordered))
+                if not isinstance(candidate, list):
+                    raise TypeError("调度排序策略必须返回列表")
+                expected = {ticket.ticket_id for ticket in ordered}
+                actual = [ticket.ticket_id for ticket in candidate]
+                if len(actual) != len(expected) or set(actual) != expected:
+                    raise ValueError("调度排序策略必须返回全部排队票且不能重复")
             except Exception:
                 log.exception("调度排序策略失败（保留当前顺序）")
+                continue
+            ordered = candidate
         return ordered
 
     def is_ready(self, ticket: "AdmissionTicket") -> bool:

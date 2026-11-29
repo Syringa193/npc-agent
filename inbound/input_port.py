@@ -2,11 +2,13 @@
 
 from typing import Any, Protocol
 
+from conversation.role.types import GameView
+
 
 class GameInputPort(Protocol):
     """角色上下文所需的最小输入能力：返回角色实际已知的游戏视图。"""
 
-    def get_role_view(self, role_id: str) -> dict[str, Any] | None:
+    def get_role_view(self, role_id: str) -> GameView | None:
         """返回角色已知视图；未知角色或无需视图时允许返回 None。"""
         ...
 

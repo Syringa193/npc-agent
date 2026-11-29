@@ -13,10 +13,17 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from conversation.event_stream import EventStream
+from conversation.role.types import GameView
 
 if TYPE_CHECKING:
     from conversation.role.manager import RoleManager
-    from conversation.role.types import HistoryEntry, RoleView, TurnPhase
+    from conversation.role.types import (
+        HistoryEntry,
+        Record,
+        RecordStore,
+        RoleView,
+        TurnPhase,
+    )
     from conversation.runtime import SingleRuntime
     from conversation.runtime.role_runtime import RoleRuntime
     from conversation.types import AdmissionTicket, SlotState
@@ -153,8 +160,8 @@ class ReadOnlyRoleRuntime:
 
     @property
     def current_ticket(self) -> "AdmissionTicket | None":
-        """当前排队票或活跃 Turn 的票；空闲/暂缓时为 None。"""
-        return self._role_runtime.current_ticket
+        """当前排队票或活跃 Turn 的票快照；空闲/暂缓时为 None。"""
+        return copy.deepcopy(self._role_runtime.current_ticket)
 
     def snapshot(self) -> dict:
         """返回运行时可观测快照。"""
@@ -192,11 +199,16 @@ class PluginGameView:
         """绑定游戏输入端口。"""
         self._game_input = game_input
 
-    def role_view(self, role_id: str) -> dict[str, Any] | None:
+    def role_view(self, role_id: str) -> GameView | None:
         """读取角色已知视图。"""
         if self._game_input is None:
             return None
-        return copy.deepcopy(self._game_input.get_role_view(role_id))
+        view = copy.deepcopy(self._game_input.get_role_view(role_id))
+        if view is not None and not isinstance(view, GameView):
+            raise TypeError("GameInputPort 必须返回 GameView 或 None")
+        if view is not None and view.role_id != role_id:
+            raise ValueError("GameView.role_id 与请求角色不匹配")
+        return view
 
 
 class TopologyView:
@@ -235,12 +247,38 @@ class SchedulerView:
         return self._scheduler.snapshot()
 
     def queued_tickets(self, role_id: str) -> list[Any]:
-        """返回某角色排队中的取餐票。"""
-        return self._scheduler.queued_tickets(role_id)
+        """返回某角色排队中的取餐票快照。"""
+        return copy.deepcopy(self._scheduler.queued_tickets(role_id))
 
     def wake(self) -> None:
         """就绪条件变化时触发重扫（排序/就绪插件使用）。"""
         self._scheduler.wake()
+
+
+class PluginRecords:
+    """插件记录接口：顺序读取与追加自定义记录。"""
+
+    def __init__(self, store: "RecordStore") -> None:
+        """绑定记录存储。"""
+        self._store = store
+
+    def append(self, kind: str, data: Any) -> "Record":
+        """追加一条插件记录。"""
+        return self._store.append(kind, data)
+
+    def read(
+        self,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+        kind: str | None = None,
+    ) -> list["Record"]:
+        """按顺序读取记录。"""
+        return self._store.read(
+            after_seq=after_seq,
+            limit=limit,
+            kind=kind,
+        )
 
 
 @dataclass(frozen=True)
@@ -253,3 +291,4 @@ class PluginViews:
     scheduler: SchedulerReadPort
     game: GameReadPort
     events: EventStream
+    records: PluginRecords

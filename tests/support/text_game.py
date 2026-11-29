@@ -9,6 +9,7 @@ from typing import Any
 
 from conversation.actions import Action, Say
 from conversation.actions import Emote, MoveTo
+from conversation.role.types import GameView
 from outbound.output_port import ActionResult
 
 
@@ -28,28 +29,47 @@ class TextGame:
         }
         self.received: list[tuple[str, Action]] = []
         self.role_views: dict[str, dict[str, Any]] = {}
+        self._revision = 0
 
     def get_world_state(self) -> dict[str, Any]:
         """世界真实状态：调试/UI 用，不直接进角色上下文。"""
         return copy.deepcopy(self.state)
 
-    def get_role_view(self, role_id: str) -> dict[str, Any]:
-        """该角色能感知到的状态视图，知识边界在这里收口。"""
+    def get_role_view(self, role_id: str) -> GameView:
+        """该角色能感知到的状态快照，知识边界在这里收口。"""
         view = {
             "time_of_day": self.state.get("time_of_day"),
             "player_location": self.state.get("player_location"),
             "my_location": self.state.get("role_locations", {}).get(role_id),
         }
-        view.update(copy.deepcopy(self.role_views.get(role_id, {})))
+        extra = self.get_memory_view(role_id)
+        view.update(
+            {
+                key: value
+                for key, value in extra.items()
+                if key not in {"secrets", "events", "summaries"}
+            }
+        )
+        return GameView(role_id, str(self._revision), view)
+
+    def get_memory_view(self, role_id: str) -> dict[str, Any]:
+        """返回记忆模块需要的私有状态上下文。"""
+        view = copy.deepcopy(self.role_views.get(role_id, {}))
+        memory = view.get("_memory")
+        if isinstance(memory, dict):
+            view = {**view, **memory}
+        view.pop("_memory", None)
         return view
 
     def set_role_view(self, role_id: str, view: dict[str, Any]) -> None:
         """测试/场景用：追加该角色的感知视图；真实游戏由引擎提供。"""
         self.role_views[role_id] = copy.deepcopy(view)
+        self._revision += 1
 
     def apply_state_update(self, updates: dict[str, Any]) -> None:
         """应用廉价状态更新。"""
         self.state.update(updates)
+        self._revision += 1
 
     async def execute(self, role_id: str, action: Action) -> ActionResult:
         """执行中性动作，并用结构化回执说明拒绝原因。"""

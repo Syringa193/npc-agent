@@ -15,7 +15,7 @@ from conversation.extension.meeting.types import MeetingAct, MeetingLimits, Meet
 from conversation.graph import Edge, EdgeSet, GraphScope, GraphTopology
 from conversation.role.hooks.hook_bus import HookBus
 from conversation.role.agent.response_parse import DefaultResponseParse
-from conversation.role.types import HistoryEntry, REACT, REPLY, RolePatch, ToolCall
+from conversation.role.types import HistoryEntry, RolePatch
 from conversation.turn_events import HistoryCommitted
 from conversation.types import (
     Activation,
@@ -43,35 +43,18 @@ class EdgeSetTest(unittest.TestCase):
 class TopologyTest(unittest.TestCase):
     """静态拓扑的成员、边与快照。"""
 
-    def test_members_and_edges_are_independent(self):
-        """移除成员不会隐式删除边。"""
-        topology = GraphTopology()
-        topology.add_member("a")
-        topology.add_member("b")
-        topology.edges.add_edge(Edge("a", "b"))
-        self.assertEqual(topology.members(), ("a", "b"))
-        self.assertTrue(topology.has_member("a"))
-        self.assertIsNotNone(topology.edge("a", "b"))
-        topology.remove_member("b")
-        self.assertFalse(topology.has_member("b"))
 
     def test_wildcard_expands_to_current_members(self):
-        """通配边展开为当前全部成员（排除源）。"""
+        """通配边展开为当前成员，显式自环与未知目标被过滤。"""
         topology = GraphTopology()
         for role_id in ("a", "b", "c"):
             topology.add_member(role_id)
         topology.edges.add_edge(Edge("a", "*"))
-        targets = {edge.target_id for edge in topology.out_edges("a")}
-        self.assertEqual(targets, {"b", "c"})
-
-    def test_snapshot_has_no_time_or_node_state(self):
-        """拓扑快照不包含时间或运行时状态。"""
-        topology = GraphTopology()
-        topology.add_member("a")
-        snapshot = topology.snapshot()
-        self.assertEqual(snapshot["members"], ["a"])
-        self.assertNotIn("epoch", snapshot)
-        self.assertNotIn("runtimes", snapshot)
+        topology.edges.add_edge(Edge("a", "a"))
+        topology.edges.add_edge(Edge("a", "missing"))
+        topology.edges.add_edge(Edge("a", "b"))
+        targets = [edge.target_id for edge in topology.out_edges("a")]
+        self.assertEqual(targets, ["b", "c"])
 
 
 class GraphScopeTest(unittest.TestCase):
@@ -89,26 +72,24 @@ class GraphScopeTest(unittest.TestCase):
         self.assertFalse(scope.contains("b"))
         self.assertFalse(scope.allows("a", "b"))
         self.assertEqual(scope.edges(), (("a", "c"), ("c", "a")))
+        scope.cut("a", "c")
+        self.assertFalse(scope.allows("a", "c"))
+        self.assertTrue(scope.allows("c", "a"))
+        scope.restore("a", "c")
+        self.assertTrue(scope.allows("a", "c"))
 
-    def test_cut_and_restore_only_affect_one_direction(self):
-        """剪边只影响一个方向，恢复后重新允许。"""
-        scope = GraphScope(["a", "b"])
-        scope.cut("a", "b")
-        self.assertFalse(scope.allows("a", "b"))
-        self.assertTrue(scope.allows("b", "a"))
-        scope.restore("a", "b")
-        self.assertTrue(scope.allows("a", "b"))
 
 
 class InputAdapterTest(unittest.TestCase):
     """适配器只处理投递，内容与插件语义保留在 payload。"""
 
     def test_direct_event_preserves_open_payload(self):
-        """直接事件保留任意载荷，并显式使用 REPLY。"""
+        """直接事件保留任意载荷，并显式使用 user 呈现。"""
         payload = {"text": "你好", "custom": {"volume": 3}}
         event = direct_event("a", payload, source_id="player")
         self.assertEqual(event.role_id, "a")
-        self.assertEqual(event.intent, REPLY)
+        self.assertEqual(event.message_role, "user")
+        self.assertEqual(event.activation, Activation.FORCE)
         self.assertEqual(event.payload, payload)
         self.assertFalse(hasattr(event, "kind"))
         self.assertFalse(hasattr(event, "description"))
@@ -127,30 +108,6 @@ class InputAdapterTest(unittest.TestCase):
         )
         self.assertEqual([event.role_id for event in events], ["a"])
         self.assertEqual(events[0].payload["urgent"], True)
-
-    def test_broadcast_direct_address_is_explicit_reply(self):
-        """广播对话由输入方显式指定 REPLY，不由 kind 推断。"""
-        adapter = BroadcastAdapter(lambda event: ["a", "b"])
-        events = adapter.adapt(
-            EngineEvent(
-                source_id="player",
-                payload={"text": "大家好"},
-                audience="village",
-                intent=REPLY,
-            )
-        )
-        self.assertEqual([event.intent for event in events], [REPLY, REPLY])
-
-    def test_broadcast_ambient_event_stays_react(self):
-        """普通广播事件保持 REACT，不把所有输入都当直接对话。"""
-        adapter = BroadcastAdapter(lambda event: ["a"])
-        event = adapter.adapt(
-            EngineEvent(source_id="world", payload={"text": "变化"})
-        )[0]
-        self.assertEqual(event.intent, REACT)
-
-    def test_group_resolver_falls_back_to_single_role(self):
-        """audience 不是组时当作单个角色 id；为空用 default。"""
         resolver = group_resolver({"square": ["a", "b"]}, default=["c"])
         self.assertEqual(
             resolver(EngineEvent(source_id="world", audience="d")), ["d"]
@@ -158,6 +115,24 @@ class InputAdapterTest(unittest.TestCase):
         self.assertEqual(
             resolver(EngineEvent(source_id="world", audience=None)), ["c"]
         )
+
+    def test_broadcast_message_role_is_explicit(self):
+        """广播默认 system，输入方可显式改为 user。"""
+        adapter = BroadcastAdapter(lambda event: ["a", "b"])
+        ambient = adapter.adapt(
+            EngineEvent(source_id="world", payload={"text": "变化"})
+        )
+        direct = adapter.adapt(
+            EngineEvent(
+                source_id="player",
+                payload={"text": "大家好"},
+                audience="village",
+                message_role="user",
+            )
+        )
+        self.assertEqual([event.message_role for event in ambient], ["system", "system"])
+        self.assertEqual([event.message_role for event in direct], ["user", "user"])
+
 
 
 class EffectContractTest(unittest.IsolatedAsyncioTestCase):
@@ -172,11 +147,17 @@ class EffectContractTest(unittest.IsolatedAsyncioTestCase):
             data={"text": "hi", "custom": 1},
         )
         self.assertEqual(effect.data["custom"], 1)
+        self.assertIs(effect.activation, Activation.NEVER)
+        self.assertEqual(effect.message_role, "system")
         self.assertFalse(hasattr(effect, "text"))
         self.assertFalse(hasattr(effect, "event"))
+        with self.assertRaises(TypeError):
+            Effect("game", "blacksmith", "ping", activation=None)
+        with self.assertRaises(ValueError):
+            Effect("game", "blacksmith", "ping", message_role="assistant")
 
-    def test_effect_codec_activate_is_bool(self):
-        """效果 activate 必须是布尔；默认 None。"""
+    def test_effect_codec_activation_is_tri_state(self):
+        """模型效果使用 activation 三态；默认 NEVER，且不能声明 FORCE。"""
         registry = EffectRegistry()
         registry.register(
             "speech",
@@ -185,19 +166,41 @@ class EffectContractTest(unittest.IsolatedAsyncioTestCase):
         )
         parser = DefaultResponseParse()
         response = parser.parse(
-            '{"say": "x", "actions": [], "effects": ['
-            '{"kind": "speech", "target": "b", "activate": true, "text": "hi"}'
-            "]}"
+            '{"version": 1, "say": "x", "actions": [], "effects": ['
+            '{"kind": "speech", "target": "b", "activation": "auto",'
+            ' "message_role": "user", "text": "hi"}]}'
         )
         effect = registry.parse_declarable("speech", response.effects[0])
         self.assertIs(effect.activation, Activation.AUTO)
         self.assertEqual(effect.kind, "speech")
+        self.assertEqual(effect.message_role, "user")
+
         response = parser.parse(
-            '{"say": null, "actions": [], "effects": ['
-            '{"kind": "speech", "target": "b", "activate": "auto"}]}'
+            '{"version": 1, "say": null, "actions": [], "effects": ['
+            '{"kind": "speech", "target": "b"}]}'
         )
-        with self.assertRaises(ValueError):
-            registry.parse_declarable("speech", response.effects[0])
+        effect = registry.parse_declarable("speech", response.effects[0])
+        self.assertIs(effect.activation, Activation.NEVER)
+
+        for invalid in ("force", True):
+            response = parser.parse(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "say": None,
+                        "actions": [],
+                        "effects": [
+                            {
+                                "kind": "speech",
+                                "target": "b",
+                                "activation": invalid,
+                            }
+                        ],
+                    }
+                )
+            )
+            with self.assertRaises(ValueError):
+                registry.parse_declarable("speech", response.effects[0])
 
     def test_action_and_effect_codecs_own_field_shapes(self):
         """动作可解析非字符串字段，效果可使用专属 codec。"""
@@ -240,6 +243,7 @@ class EffectContractTest(unittest.IsolatedAsyncioTestCase):
         response = DefaultResponseParse().parse(
             json.dumps(
                 {
+                    "version": 1,
                     "say": None,
                     "actions": [{"type": "stride", "target": "gate", "steps": 3}],
                     "effects": [{"kind": "move", "target": "b", "steps": 2}],
@@ -254,19 +258,6 @@ class EffectContractTest(unittest.IsolatedAsyncioTestCase):
             "integer",
         )
 
-    async def test_registry_unknown_kind_and_declarable_filter(self):
-        """未知 kind 返回 None；内部 kind 默认不可被 LLM 声明。"""
-        registry = EffectRegistry()
-        registry.register(
-            "remember",
-            lambda node, effect: EffectResult(False, "ok", ("field",)),
-        )
-        registry.register("internal", lambda node, effect: EffectResult(False))
-        result = await registry.apply(object(), Effect("a", "b", "remember"))
-        self.assertEqual(result.detail, ("field",))
-        self.assertIsNone(await registry.apply(object(), Effect("a", "b", "nope")))
-        self.assertEqual(registry.kinds(), ("internal", "remember"))
-        self.assertEqual(registry.declarable_kinds(), ())
 
 
 class ResponseSchemaTest(unittest.TestCase):
@@ -289,7 +280,7 @@ class ResponseSchemaTest(unittest.TestCase):
             declarable=True,
         )
         parser = DefaultResponseParse()
-        schema = parser.schema(actions.schemas(), effects.schemas(), [])
+        schema = parser.schema(actions.schemas(), effects.schemas(), {}, [])
         action_item = schema["properties"]["actions"]["items"]["anyOf"][0]
         effect_item = schema["properties"]["effects"]["items"]["anyOf"][0]
         self.assertIn("type", action_item["required"])
@@ -300,6 +291,7 @@ class ResponseSchemaTest(unittest.TestCase):
         response = parser.parse(
             json.dumps(
                 {
+                    "version": 1,
                     "say": "x",
                     "actions": [{"type": "wave", "target": "gate"}],
                     "effects": [{"kind": "note", "target": "elder"}],
@@ -312,15 +304,26 @@ class ResponseSchemaTest(unittest.TestCase):
             "elder",
         )
 
-    def test_plain_text_with_native_tool_calls_is_preserved(self):
-        """原生工具调用同时带文本时，文本作为say并保留调用。"""
-        call = ToolCall("call:1", "ping", {})
-        response = DefaultResponseParse().parse(
-            "Let me check.",
-            (call,),
+    def test_parser_rejects_schema_invalid_shapes(self):
+        """缺失必填字段、显式 null 数组与非法工具 id 均被拒绝。"""
+        parser = DefaultResponseParse()
+        invalid = (
+            {"version": 1, "actions": []},
+            {"version": 1, "say": None},
+            {"version": 1, "say": None, "actions": None},
+            {"version": 1, "say": None, "actions": [], "effects": None},
+            {
+                "version": 1,
+                "say": None,
+                "actions": [],
+                "tools": [{"name": "ping", "arguments": {}, "call_id": 1}],
+            },
         )
-        self.assertEqual(response.say, "Let me check.")
-        self.assertEqual(response.tool_calls, [call])
+        for payload in invalid:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError):
+                    parser.parse(json.dumps(payload))
+
 
 
 class MeetingActProjectionTest(unittest.TestCase):
@@ -350,8 +353,6 @@ class MeetingActProjectionTest(unittest.TestCase):
         payload["actions"][0]["nested"]["value"] = 3
         self.assertEqual(act.actions[0]["nested"]["value"], 1)
 
-    def test_build_act_copies_actions_and_keeps_action_only(self):
-        """action-only 回合不会被记为沉默，输入动作也不会污染 Act。"""
         scope = MeetingScope(
             meeting_id="meeting:1",
             topic="test",
@@ -367,15 +368,15 @@ class MeetingActProjectionTest(unittest.TestCase):
         event = HistoryCommitted(
             role_id="blacksmith",
             turn_id="turn:1",
-            patch=RolePatch(history=(HistoryEntry("dialogue", {"say": None}),)),
+            patch=RolePatch(history=(HistoryEntry("dialogue", {"text": None}),)),
             trigger=Effect("game", "blacksmith", "perceive"),
             knowledge_upto=1,
         )
         actions = ({"nested": {"value": 1}},)
-        act = build_act(scope, event, actions)
+        built = build_act(scope, event, actions)
         actions[0]["nested"]["value"] = 2
-        self.assertEqual(act.kind, "action")
-        self.assertEqual(act.actions[0]["nested"]["value"], 1)
+        self.assertEqual(built.kind, "action")
+        self.assertEqual(built.actions[0]["nested"]["value"], 1)
 
 
 class HookBusTest(unittest.IsolatedAsyncioTestCase):

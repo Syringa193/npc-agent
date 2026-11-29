@@ -11,6 +11,12 @@ from conversation.role.types import ToolResult
 router = GroupRouter()
 
 
+def configure(config: dict) -> None:
+    """从宿主配置加载组索引。"""
+    for group_id, members in config.get("groups", {}).items():
+        router.add_group(group_id, members)
+
+
 def setup(api: PluginAPI) -> None:
     """注册只读 group_members 工具。"""
 

@@ -7,6 +7,7 @@ quota/billing/auth 等错误立即抛出；429、5xx、连接瞬断和超时才�
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import logging
 
@@ -113,7 +114,7 @@ class RetryingProvider:
             if remaining is not None and remaining <= 0:
                 raise asyncio.TimeoutError("provider 总超时")
             try:
-                call = self._provider.complete(request)
+                call = self._provider.complete(copy.deepcopy(request))
                 if remaining is None:
                     return await call
                 return await asyncio.wait_for(call, timeout=remaining)

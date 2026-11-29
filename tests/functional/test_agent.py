@@ -2,17 +2,19 @@
 
 
 import asyncio
+import copy
 import json
 import tempfile
 import unittest
-from dataclasses import dataclass, replace
-from pathlib import Path
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from conversation.actions import ActionRegistry, DataclassActionCodec, default_action_registry
+from conversation.actions import default_action_registry
 from conversation.tool_registry import ToolRegistry
-from conversation.role import Role, RoleCard, RoleServices
+from conversation.role import RoleCard
+from conversation.role.role import Role
+from conversation.role.services import RoleServices
 from conversation.role.agent.agent_loop import run_agent_loop
 from conversation.role.agent.response_parse import DefaultResponseParse
 from conversation.role.agent.role_agent import RoleAgent
@@ -24,11 +26,15 @@ from conversation.role.provider.mock import MockProvider
 from conversation.role.provider.openai_compat import OpenAICompatProvider
 from conversation.role.provider.retry import RetryingProvider, is_retryable
 from conversation.role.provider.model_routing import RoutingProvider
+from conversation.role.store.record_store import MemoryRecordStore
 from conversation.role.types import (
+    GameView,
     ContextBlock,
     ContextBuild,
+    ContextBuilt,
     HistoryEntry,
     LLMRequest,
+    LLMRequestOptions,
     LLMResponse,
     LLMResponseReceived,
     Message,
@@ -43,16 +49,16 @@ from conversation.role.types import (
     ToolCompleted,
     ToolExchange,
     ToolInvoked,
+    ToolRejected,
     ToolResult,
     TurnPhase,
     TurnToken,
     TurnProduct,
 )
 from conversation.turn_events import HistoryCommitted, TurnAborted
-from conversation.effects import EffectRegistry, default_effect_registry
+from conversation.effects import default_effect_registry
 from conversation.event_stream import EventStream
 from conversation.types import EffectResult
-from tests.support.assets import load_role_cards
 from tests.support.harness import build as build_scenario
 
 
@@ -91,16 +97,12 @@ class ToolArgumentValidationTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(wrong_type.ok)
         self.assertTrue(valid.ok)
         self.assertEqual([call.call_id for call in calls], ["3"])
-
-    def test_falsey_non_object_tool_arguments_are_rejected(self):
-        """只有 None 或缺失参数按空对象处理，其他 falsey 值必须拒绝。"""
-        parser = DefaultResponseParse()
         for value in ([], "", 0, False):
             with self.subTest(value=value):
                 with self.assertRaises(ResponseParseError):
-                    parser.parse(
+                    DefaultResponseParse().parse(
                         json.dumps(
-                            {"tools": [{"name": "look", "arguments": value}]}
+                            {"version": 1, "tools": [{"name": "look", "arguments": value}]}
                         )
                     )
 
@@ -108,8 +110,8 @@ class ToolArgumentValidationTest(unittest.IsolatedAsyncioTestCase):
 class ToolOutputLimitTest(unittest.IsolatedAsyncioTestCase):
     """工具文本同时受字节与行数约束。"""
 
-    def test_truncation_respects_utf8_and_retain_side(self):
-        """中文按 UTF-8 字节裁剪，头尾选择符合配置。"""
+    async def test_tool_output_limits_and_failure_passthrough(self):
+        """工具文本按字节与行数裁剪，失败结果保持原样。"""
         text = "第一行\n第二行\n第三行"
         head, changed = truncate_tool_text(
             text, max_bytes=100, max_lines=2, retain="head"
@@ -124,12 +126,10 @@ class ToolOutputLimitTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("第一行", tail)
         self.assertIn("截断", head)
 
-    async def test_default_hook_limits_successful_results_only(self):
-        """默认钩子裁剪成功结果，不改变失败结果。"""
         hooks = RoleHooks()
         api = RoleHookAPI(hooks, builder=ContextBuilder())
         install_tool_limits(api, max_bytes=100, max_lines=1, retain="tail")
-        context = RoleHookContext(TurnToken("t", "npc", 1, 0), "react")
+        context = RoleHookContext(TurnToken("t", "npc", 1, 0))
         call = ToolCall("1", "logs", {})
         limited = await hooks.after_tool_call(
             context,
@@ -161,7 +161,7 @@ class _ToolThenSpeechProvider:
                 text="",
                 tool_calls=[ToolCall("call:1", "look", {})],
             )
-        return LLMResponse(text='{"say": "done", "actions": []}')
+        return LLMResponse(text='{"version": 1, "say": "done", "actions": []}')
 
 
 class _TurnHost:
@@ -184,6 +184,213 @@ class _TurnHost:
         return None
 
 
+class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
+    """工具调用身份、失败观测与单批额度保持一致。"""
+
+    def test_duplicate_call_ids_are_rejected(self):
+        """文本与原生工具协议都拒绝重复 id。"""
+        parser = DefaultResponseParse()
+        for call_id in ("same", "tool:0"):
+            with self.subTest(call_id=call_id):
+                with self.assertRaises(ResponseParseError):
+                    parser.parse(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "tools": [
+                                    {"name": "look", "call_id": call_id},
+                                    {"name": "look", "call_id": call_id},
+                                ],
+                            }
+                        )
+                    )
+        with self.assertRaises(ResponseParseError):
+            parser.parse(
+                "", (ToolCall("same", "look"), ToolCall("same", "look"))
+            )
+
+    async def test_after_parse_rewrites_text_tool_envelope(self):
+        """hook 改写调用参数后，assistant 声明与实际执行使用同一调用。"""
+        requests = []
+        executed = []
+
+        class Provider:
+            """返回文本工具信封与最终台词。"""
+
+            async def complete(self, request):
+                """记录每次请求。"""
+                requests.append(request)
+                if len(requests) == 1:
+                    return LLMResponse(
+                        text=json.dumps(
+                            {
+                                "version": 1,
+                                "say": None,
+                                "actions": [],
+                                "tools": [{"name": "look", "arguments": {}}],
+                            }
+                        )
+                    )
+                return LLMResponse(text='{"version":1,"say":"done","actions":[]}')
+
+        async def look(call):
+            """记录实际执行参数。"""
+            executed.append(call)
+            return ToolResult(call.call_id, True)
+
+        def rewrite(context, response):
+            """改写工具参数，并保留自动调用 id。"""
+            if response.tool_calls:
+                response.tool_calls = [ToolCall("hooked", "look", {"target": "new"})]
+            return response
+
+        hooks = RoleHooks()
+        hooks.on_after_parse(rewrite)
+        token = TurnToken("npc:1", "npc", 1, 0)
+        result = await run_agent_loop(
+            LLMRequest(messages=[Message("user", "查看")]),
+            Provider(),
+            hooks,
+            EventStream(),
+            Role(RoleCard("npc")),
+            _TurnHost(token),
+            hook_context=RoleHookContext(token),
+            response_parse=DefaultResponseParse(),
+            tool_executor=look,
+            max_tool_rounds=1,
+        )
+        envelope = json.loads(requests[1].messages[1].content)
+        self.assertEqual(envelope["tools"][0]["call_id"], "hooked")
+        self.assertEqual(envelope["tools"][0]["arguments"], {"target": "new"})
+        self.assertEqual(executed[0].call_id, "hooked")
+        self.assertEqual(result.response.say, "done")
+
+    async def test_failed_tools_pass_through_after_hook(self):
+        """超时与异常产生完成事实，并统一进入后置变换。"""
+        for failure in ("timeout", "error"):
+            with self.subTest(failure=failure):
+                events = EventStream()
+                completed = []
+                rejected = []
+                after = []
+
+                async def broken(call):
+                    """模拟超时或普通异常。"""
+                    if failure == "timeout":
+                        await asyncio.sleep(1)
+                    raise RuntimeError("boom")
+
+                def record_after(context, exchange):
+                    """记录后置 hook 收到的失败结果。"""
+                    after.append(exchange.result.error)
+                    return exchange
+
+                hooks = RoleHooks()
+                hooks.on_after_tool_call(record_after)
+                events.on_event(ToolCompleted, completed.append)
+                events.on_event(ToolRejected, rejected.append)
+                token = TurnToken("npc:1", "npc", 1, 0)
+                await run_agent_loop(
+                    LLMRequest(messages=[Message("user", "查看")]),
+                    _ToolThenSpeechProvider(),
+                    hooks,
+                    events,
+                    Role(RoleCard("npc")),
+                    _TurnHost(token),
+                    hook_context=RoleHookContext(token),
+                    response_parse=DefaultResponseParse(),
+                    tool_executor=broken,
+                    max_tool_rounds=1,
+                    tool_timeout_seconds=0.01,
+                )
+                self.assertEqual(after, [f"tool_{failure}"])
+                self.assertEqual(len(completed), 1)
+                self.assertEqual(rejected, [])
+
+    async def test_batch_limit_rejects_excess_without_execution(self):
+        """单批超额调用回填拒绝结果，但不执行工具。"""
+        requests = []
+        executed = []
+        rejected = []
+
+        class Provider:
+            """一轮返回两个调用，次轮返回台词。"""
+
+            async def complete(self, request):
+                """记录模型请求。"""
+                requests.append(request)
+                if len(requests) == 1:
+                    return LLMResponse(
+                        text="",
+                        tool_calls=[
+                            ToolCall("1", "look"),
+                            ToolCall("2", "look"),
+                        ],
+                    )
+                return LLMResponse(text='{"version":1,"say":"done","actions":[]}')
+
+        async def look(call):
+            """记录实际执行调用。"""
+            executed.append(call.call_id)
+            return ToolResult(call.call_id, True)
+
+        events = EventStream()
+        events.on_event(ToolRejected, rejected.append)
+        token = TurnToken("npc:1", "npc", 1, 0)
+        await run_agent_loop(
+            LLMRequest(messages=[Message("user", "查看")]),
+            Provider(),
+            RoleHooks(),
+            events,
+            Role(RoleCard("npc")),
+            _TurnHost(token),
+            hook_context=RoleHookContext(token),
+            response_parse=DefaultResponseParse(),
+            tool_executor=look,
+            max_tool_rounds=1,
+            max_tool_calls_per_round=1,
+        )
+        self.assertEqual(executed, ["1"])
+        self.assertEqual(rejected[0].reason, "tool_batch_limit")
+        self.assertIn("tool_batch_limit", requests[1].messages[-1].content)
+
+    async def test_provider_cannot_mutate_persistent_request_data(self):
+        """provider 对请求嵌套 data 的修改不会污染下一轮请求。"""
+        seen = []
+        data = {"nested": {"value": "original"}}
+
+        class Provider:
+            """先请求工具，并篡改当前请求。"""
+
+            async def complete(self, request):
+                """记录下一轮数据并篡改本次请求。"""
+                seen.append(copy.deepcopy(request.data))
+                request.data["nested"]["value"] = "mutated"
+                if len(seen) == 1:
+                    return LLMResponse(text="", tool_calls=[ToolCall("1", "look")])
+                return LLMResponse(text='{"version":1,"say":"done","actions":[]}')
+
+        async def look(call):
+            """返回空观察。"""
+            return ToolResult(call.call_id, True)
+
+        token = TurnToken("npc:1", "npc", 1, 0)
+        await run_agent_loop(
+            LLMRequest(messages=[Message("user", "查看")], data=data),
+            Provider(),
+            RoleHooks(),
+            EventStream(),
+            Role(RoleCard("npc")),
+            _TurnHost(token),
+            hook_context=RoleHookContext(token),
+            response_parse=DefaultResponseParse(),
+            tool_executor=look,
+            max_tool_rounds=1,
+        )
+        self.assertEqual(seen, [data, data])
+        self.assertEqual(data["nested"]["value"], "original")
+
+
 class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
     """观测事件使用独立快照，订阅者不能改写执行数据。"""
 
@@ -202,6 +409,7 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
                     return LLMResponse(
                         text=json.dumps(
                             {
+                                "version": 1,
                                 "say": None,
                                 "actions": [],
                                 "tools": [
@@ -211,7 +419,7 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
                             ensure_ascii=False,
                         )
                     )
-                return LLMResponse(text='{"say":"完成","actions":[]}')
+                return LLMResponse(text='{"version":1,"say":"完成","actions":[]}')
 
         async def look(call):
             """记录工具实际收到的参数。"""
@@ -222,7 +430,7 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
 
         def mutate_llm(event):
             """尝试改写模型响应文本。"""
-            event.response.text = '{"say":"被篡改","actions":[]}'
+            event.response.text = '{"version":1,"say":"被篡改","actions":[]}'
 
         def mutate_tool_call(event):
             """尝试改写工具参数。"""
@@ -243,7 +451,7 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
             events,
             Role(RoleCard("npc")),
             _TurnHost(token),
-            hook_context=RoleHookContext(token, "reply"),
+            hook_context=RoleHookContext(token),
             response_parse=DefaultResponseParse(),
             tool_executor=look,
             max_tool_rounds=1,
@@ -252,6 +460,28 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tool_calls[0].arguments, {"target": "原值"})
         self.assertIn("原结果", requests[1].messages[-1].content)
         self.assertNotIn("被篡改", requests[1].messages[-1].content)
+
+    async def test_invalid_provider_response_falls_back(self):
+        """provider 违反返回合同时走降级，不中断整个回合。"""
+        class InvalidProvider:
+            """返回非法对象。"""
+
+            async def complete(self, request):
+                """模拟有缺陷的自定义 provider。"""
+                return None
+
+        token = TurnToken("npc:1", "npc", 1, 0)
+        result = await run_agent_loop(
+            LLMRequest(messages=[Message("user", "你好")]),
+            InvalidProvider(),
+            RoleHooks(),
+            EventStream(),
+            Role(RoleCard("npc", fallback_lines=("离线",))),
+            _TurnHost(token),
+            hook_context=RoleHookContext(token),
+            response_parse=DefaultResponseParse(),
+        )
+        self.assertEqual(result.response.say, "离线")
 
     async def test_fallback_preserves_usage_from_previous_tool_round(self):
         """后续模型失败降级时保留前一轮已获得的 provider 用量。"""
@@ -268,6 +498,7 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
                     return LLMResponse(
                         text=json.dumps(
                             {
+                                "version": 1,
                                 "say": None,
                                 "actions": [],
                                 "tools": [{"name": "look", "arguments": {}}],
@@ -289,7 +520,7 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
             EventStream(),
             Role(RoleCard("npc")),
             _TurnHost(token),
-            hook_context=RoleHookContext(token, "reply"),
+            hook_context=RoleHookContext(token),
             response_parse=DefaultResponseParse(),
             tool_executor=look,
             max_tool_rounds=1,
@@ -303,6 +534,7 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_finish_after_tool_batch_skips_next_request_and_routes_model(self):
         """继续闸门拒绝后保留响应、清空工具调用并应用模型路由。"""
+        self.assertFalse(hasattr(LLMRequestOptions(), "messages"))
         async def look(call, role_id):
             """返回只读观察。"""
             return ToolResult(call.call_id, True, {"target": "gate"})
@@ -320,9 +552,9 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
 
         hooks.on_tool_loop_continue(stop)
 
-        def route_request(context, request):
+        def route_request(context, options):
             """为每次模型请求设置显式路由与输出上限。"""
-            return replace(request, model="cheap", max_tokens=64)
+            return replace(options, model="cheap", max_tokens=64)
 
         hooks.on_before_llm_request(route_request)
         role = Role(RoleCard("npc", tool_config={"allowed": ["look"]}))
@@ -330,10 +562,10 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
             RoleServices(
                 context=ContextBuilder(),
                 provider=provider,
-                store=Mock(),
+                records=MemoryRecordStore(),
                 hooks=hooks,
                 events=EventStream(),
-                game_view_provider=lambda role_id: {},
+                game_view_provider=lambda role_id: GameView(role_id, "test"),
                 effects=default_effect_registry(),
                 actions=default_action_registry(),
                 tool_gateway=tools,
@@ -346,10 +578,11 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
             llm_provider=provider,
             role_hooks=hooks,
             events=EventStream(),
-            game_view_provider=lambda role_id: {},
+            records=MemoryRecordStore(),
+            game_view_provider=lambda role_id: GameView(role_id, "test"),
             tool_gateway=tools,
             tool_schema_provider=tools,
-        ).run(role, "react", {"text": "看"}, token, _TurnHost(token))
+        ).run(role, {"text": "看"}, token, _TurnHost(token))
         self.assertIsNone(outcome.model_response.say)
         self.assertEqual(outcome.model_response.tool_calls, [])
         self.assertEqual(len(provider.requests), 1)
@@ -370,13 +603,13 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
         hooks = RoleHooks()
         calls = 0
 
-        def set_once(context, request):
+        def set_once(context, options):
             """只在首轮写入扩展数据。"""
             nonlocal calls
             if calls == 0:
-                request.data["trace"] = "x"
+                options.data["trace"] = "x"
             calls += 1
-            return request
+            return options
 
         hooks.on_before_llm_request(set_once)
         role = Role(RoleCard("npc", tool_config={"allowed": ["look"]}))
@@ -384,10 +617,10 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
             RoleServices(
                 context=ContextBuilder(),
                 provider=provider,
-                store=Mock(),
+                records=MemoryRecordStore(),
                 hooks=hooks,
                 events=EventStream(),
-                game_view_provider=lambda role_id: {},
+                game_view_provider=lambda role_id: GameView(role_id, "test"),
                 effects=default_effect_registry(),
                 actions=default_action_registry(),
                 tool_gateway=tools,
@@ -395,7 +628,7 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
             )
         )
         token = TurnToken("npc:1", "npc", 1, 0)
-        await role.run_turn("react", {"text": "看"}, token, _RoleContractTurnHost(token))
+        await role.run_turn({"text": "看"}, token, _RoleContractTurnHost(token))
         self.assertEqual(len(provider.requests), 2)
         self.assertEqual(provider.requests[0].data, {"trace": "x"})
         self.assertEqual(provider.requests[1].data, {"trace": "x"})
@@ -404,29 +637,7 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
 class RoleHookContextTest(unittest.IsolatedAsyncioTestCase):
     """角色钩子收到显式回合身份。"""
 
-    async def test_hook_context_identifies_role_and_turn(self):
-        """全局钩子可区分并发角色与回合。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(save_dir=directory)
-            seen = []
 
-            def capture(context, build):
-                """记录上下文并保持原组装结果。"""
-                seen.append(context)
-                return None
-
-            h.stack.role_api.on_after_context_build(capture)
-            result = await h.pipeline.perceive_role(
-                "blacksmith",
-                {"text": "你好"},
-                source_id="player",
-                intent="reply",
-            )
-            self.assertIsNotNone(result)
-            context = seen[-1]
-            self.assertEqual(context.role_id, "blacksmith")
-            self.assertEqual(context.turn_id, result.turn_id)
-            self.assertEqual(context.intent_kind, "reply")
 
     async def test_all_role_hooks_run_through_public_pipeline(self):
         """LLM、parse 与 tool 钩子通过公共 Pipeline 路径端到端执行。"""
@@ -460,24 +671,23 @@ class RoleHookContextTest(unittest.IsolatedAsyncioTestCase):
                     say="hooked",
                     actions=response.actions,
                     effects=response.effects,
+                    role_updates=response.role_updates,
                     tool_calls=response.tool_calls,
                     data=response.data,
                 )
 
             h.stack.role_api.on_before_llm_request(capture("before_llm"))
-            h.stack.role_api.on_before_parse(capture("before_parse"))
             h.stack.role_api.on_after_parse(rewrite_response)
             h.stack.role_api.on_before_tool_call(allow_tool)
             h.stack.role_api.on_after_tool_call(capture("after_tool"))
             result = await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "看看"},
-                intent="reply",
+                message_role="user",
             )
             self.assertIsNotNone(result)
             self.assertEqual(result.response.say, "hooked")
             self.assertIn("before_llm", seen)
-            self.assertIn("before_parse", seen)
             self.assertIn("after_parse", seen)
             self.assertIn("before_tool", seen)
             self.assertIn("after_tool", seen)
@@ -495,10 +705,10 @@ class RoleHookContextTest(unittest.IsolatedAsyncioTestCase):
             h = await build_scenario(provider, save_dir=directory)
             seen = []
 
-            async def route_request(context, request):
+            async def route_request(context, options):
                 """异步设置模型路由并记录调用。"""
                 seen.append("before_llm")
-                return replace(request, model="cheap")
+                return replace(options, model="cheap")
 
             async def rewrite_response(context, response):
                 """异步改写最终台词并保留工具轮次。"""
@@ -518,7 +728,7 @@ class RoleHookContextTest(unittest.IsolatedAsyncioTestCase):
             result = await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "看看"},
-                intent="reply",
+                message_role="user",
             )
             self.assertIsNotNone(result)
             self.assertEqual(result.response.say, "async hooked")
@@ -547,7 +757,7 @@ class _ToolProvider:
                 text="",
                 tool_calls=[ToolCall("call:1", self.tool_name, {})],
             )
-        return LLMResponse(text='{"say": "done", "actions": []}')
+        return LLMResponse(text='{"version": 1, "say": "done", "actions": []}')
 
 
 class _RoleContractTurnHost:
@@ -577,38 +787,91 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
     async def test_role_agent_invokes_compaction_with_history_snapshot_count(self):
         """RoleAgent 在公共回合路径传入快照历史数量与显式回合身份。"""
         requests = []
+        seen = []
 
         def compact(request):
-            """记录压缩请求并保持原上下文。"""
+            """记录压缩请求并返回带压缩块的新上下文。"""
             requests.append(request)
             total = sum(len(message.content) for message in request.build.messages)
-            report = CompactionReport(False, "spy", total, total)
-            return CompactionResult(request.build, report)
+            build = ContextBuild(
+                [
+                    ContextBlock(
+                        "history",
+                        StabilityTier.APPEND_ONLY,
+                        (Message(
+                            "system",
+                            "compacted",
+                            tool_calls=(ToolCall("1", "look", {"value": "original"}),),
+                        ),),
+                    )
+                ],
+                trigger=request.build.trigger,
+                data=request.build.data,
+            )
+            after = sum(len(message.content) for message in build.messages)
+            report = CompactionReport(True, "spy", total, after)
+            return CompactionResult(build, report)
+
+        hooks = RoleHooks()
+        hooks.on_after_context_build(lambda context, build: seen.append(build))
+        events = EventStream()
+
+        def mutate_context(event):
+            """修改事件中的工具参数，尝试污染实际上下文。"""
+            event.blocks[0].messages[0].tool_calls[0].arguments["value"] = "mutated"
+
+        events.on_event(ContextBuilt, mutate_context)
 
         role = Role(RoleCard("x"))
+        role.attach_services(
+            RoleServices(
+                context=ContextBuilder(compactor=compact),
+                provider=MockProvider(),
+                records=MemoryRecordStore(),
+                hooks=hooks,
+                events=events,
+                game_view_provider=lambda role_id: GameView(role_id, "test"),
+                effects=default_effect_registry(),
+                actions=default_action_registry(),
+            )
+        )
         role.apply(
             RolePatch(
                 history=(HistoryEntry("observation", {"text": "已知"}),)
             )
         )
-        role.attach_services(
-            RoleServices(
-                context=ContextBuilder(compactor=compact),
-                provider=MockProvider(),
-                store=Mock(),
-                hooks=RoleHooks(),
-                events=EventStream(),
-                game_view_provider=lambda role_id: {},
-                effects=default_effect_registry(),
-                actions=default_action_registry(),
-            )
-        )
         token = TurnToken("x:1", "x", 1, 0)
-        await role.run_turn("react", {"text": "go"}, token, _RoleContractTurnHost(token))
+        await role.run_turn({"text": "go"}, token, _RoleContractTurnHost(token))
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0].history_count, 1)
         self.assertEqual(requests[0].role_id, "x")
         self.assertEqual(requests[0].turn_id, token.turn_id)
+        self.assertEqual(seen[0].blocks[0].messages[0].content, "compacted")
+        self.assertEqual(
+            seen[0].blocks[0].messages[0].tool_calls[0].arguments["value"],
+            "original",
+        )
+
+    async def test_services_hide_tool_schema_without_execution_gateway(self):
+        """没有执行 gateway 时不向模型声明无法执行的工具。"""
+        schemas = Mock()
+        schemas.schemas.return_value = [
+            {"type": "function", "function": {"name": "look"}}
+        ]
+        services = RoleServices(
+            context=ContextBuilder(),
+            provider=MockProvider(),
+            records=MemoryRecordStore(),
+            hooks=RoleHooks(),
+            events=EventStream(),
+            game_view_provider=lambda role_id: GameView(role_id, "test"),
+            effects=default_effect_registry(),
+            actions=default_action_registry(),
+            tool_schema_provider=schemas,
+        )
+        schema = services.response_schema(Role(RoleCard("x")))
+        schemas.schemas.assert_not_called()
+        self.assertEqual(schema["properties"]["tools"]["items"], {"type": "object"})
 
     async def test_services_accept_custom_context_pipeline(self):
         """RoleServices 只依赖 ContextPipeline 协议，可替换上下文实现。"""
@@ -622,7 +885,7 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 calls.append("register")
                 return lambda: None
 
-            def build(self, role, intent_kind, trigger, game_view):
+            def build(self, role, trigger, game_view, message_role="system"):
                 """返回自定义块与尾部 trigger。"""
                 calls.append("build")
                 return ContextBuild(
@@ -646,16 +909,16 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
             RoleServices(
                 context=_Pipeline(),
                 provider=MockProvider(),
-                store=Mock(),
+                records=MemoryRecordStore(),
                 hooks=RoleHooks(),
                 events=EventStream(),
-                game_view_provider=lambda role_id: {},
+                game_view_provider=lambda role_id: GameView(role_id, "test"),
                 effects=default_effect_registry(),
                 actions=default_action_registry(),
             )
         )
         token = TurnToken("x:1", "x", 1, 0)
-        await role.run_turn("react", {"text": "go"}, token, _RoleContractTurnHost(token))
+        await role.run_turn({"text": "go"}, token, _RoleContractTurnHost(token))
         self.assertEqual(calls, ["build", "compact"])
 
     async def test_context_build_open_data_reaches_result_router(self):
@@ -671,9 +934,11 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 """转发来源注册。"""
                 return self._inner.register(contributor)
 
-            def build(self, role, intent_kind, trigger, game_view):
+            def build(self, role, trigger, game_view, message_role="system"):
                 """构建并附加 trace 数据。"""
-                build = self._inner.build(role, intent_kind, trigger, game_view)
+                build = self._inner.build(
+                    role, trigger, game_view, message_role
+                )
                 build.data["trace"] = "x"
                 return build
 
@@ -702,17 +967,17 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
             RoleServices(
                 context=_Pipeline(),
                 provider=MockProvider(),
-                store=Mock(),
+                records=MemoryRecordStore(),
                 hooks=RoleHooks(),
                 events=EventStream(),
-                game_view_provider=lambda role_id: {},
+                game_view_provider=lambda role_id: GameView(role_id, "test"),
                 effects=default_effect_registry(),
                 actions=default_action_registry(),
                 result_router=router,
             )
         )
         token = TurnToken("x:1", "x", 1, 0)
-        await role.run_turn("react", {"text": "go"}, token, _RoleContractTurnHost(token))
+        await role.run_turn({"text": "go"}, token, _RoleContractTurnHost(token))
         self.assertEqual(router.data, {"trace": "x"})
 
     async def test_native_tool_schema_and_empty_result_survive_loop(self):
@@ -742,10 +1007,10 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
             RoleServices(
                 context=ContextBuilder(),
                 provider=provider,
-                store=Mock(),
+                records=MemoryRecordStore(),
                 hooks=RoleHooks(),
                 events=EventStream(),
-                game_view_provider=lambda role_id: {},
+                game_view_provider=lambda role_id: GameView(role_id, "test"),
                 effects=default_effect_registry(),
                 actions=default_action_registry(),
                 tool_gateway=tools,
@@ -754,7 +1019,7 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
         )
         token = TurnToken("x:1", "x", 1, 0)
         outcome = await role.run_turn(
-            "react", {"text": "go"}, token, _RoleContractTurnHost(token)
+            {"text": "go"}, token, _RoleContractTurnHost(token)
         )
         self.assertEqual(outcome.model_response.say, "done")
         self.assertEqual(len(provider.requests), 2)
@@ -776,6 +1041,7 @@ class AgentJsonSpeak:
         return LLMResponse(
             text=json.dumps(
                 {
+                    "version": 1,
                     "say": "structured",
                     "actions": [],
                     "effects": [
@@ -795,6 +1061,26 @@ class AgentPlainSpeak:
         return LLMResponse(text="普通文本回答")
 
 
+class AgentMoodSpeak:
+    """返回一条可声明角色状态更新。"""
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """生成固定角色更新。"""
+        return LLMResponse(
+            text=json.dumps(
+                {
+                    "version": 1,
+                    "say": "我放心了。",
+                    "actions": [],
+                    "role_updates": [
+                        {"kind": "mood", "data": {"mood": "calm"}}
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        )
+
+
 class AgentUnknownActionSpeak:
     """返回 Runtime 无法解析的动作规格。"""
 
@@ -802,7 +1088,7 @@ class AgentUnknownActionSpeak:
         """生成未知动作。"""
         return LLMResponse(
             text=json.dumps(
-                {"say": "不应提交", "actions": [{"type": "missing"}]},
+                {"version": 1, "say": "不应提交", "actions": [{"type": "missing"}]},
                 ensure_ascii=False,
             )
         )
@@ -828,7 +1114,7 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 "blacksmith",
                 {"text": "go"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertEqual(result.response.say, "structured")
             self.assertEqual(len(result.effects), 1)
@@ -838,27 +1124,52 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 for entry in h.pipeline.get_role_history("blacksmith")
                 if entry.kind == "dialogue"
             ]
-            self.assertEqual(dialogue[-1].payload, {"say": "structured"})
+            self.assertEqual(dialogue[-1].payload, {"text": "structured"})
             self.assertEqual(committed[-1].patch.history[-1], dialogue[-1])
             self.assertGreater(committed[-1].patch.history[-1].seq, 0)
             api.close()
 
-    async def test_plain_text_defaults_to_say(self):
-        """纯文本默认整体作为 say，不进入 fallback。"""
+    async def test_declarable_role_update_commits_and_rebuilds(self):
+        """模型角色更新经白名单提交，并在重开后从快照恢复。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(AgentPlainSpeak(), save_dir=directory)
+            h = await build_scenario(AgentMoodSpeak(), save_dir=directory)
+            api = h.pipeline.make_api()
+
+            def mood(target, update):
+                """写入角色私有状态。"""
+                target.replace_state({"mood": update.data["mood"]})
+
+            api.register_role_update(
+                "mood",
+                mood,
+                schema={
+                    "type": "object",
+                    "properties": {"mood": {"type": "string"}},
+                    "required": ["mood"],
+                },
+                declarable=True,
+            )
             result = await h.pipeline.perceive_role(
                 "blacksmith",
-                {"text": "go"},
+                {"text": "安全了"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
-            self.assertEqual(result.response.say, "普通文本回答")
-            self.assertEqual(result.effects, [])
+            self.assertIsNotNone(result)
             self.assertEqual(
-                h.pipeline.get_role_history("blacksmith")[-1].payload,
-                {"say": "普通文本回答"},
+                h.pipeline.get_role_view("blacksmith").state,
+                {"mood": "calm"},
             )
+            await h.pipeline.close_role("blacksmith")
+            await h.pipeline.open_role(
+                next(card for card in h.cards if card.id == "blacksmith")
+            )
+            self.assertEqual(
+                h.pipeline.get_role_view("blacksmith").state,
+                {"mood": "calm"},
+            )
+            api.close()
+
 
     async def test_custom_result_router_controls_role_patch_and_runtime(self):
         """开发者可取消默认历史、改角色卡并指定唯一 Runtime 输出。"""
@@ -876,13 +1187,16 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 )
 
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(AgentPlainSpeak(), save_dir=directory)
-            remove = h.stack.role_api.register_result_router(CustomRouter())
+            h = await build_scenario(
+                AgentPlainSpeak(),
+                save_dir=directory,
+                result_router=CustomRouter(),
+            )
             result = await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "go"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertEqual(result.response.say, "自定义输出")
             self.assertEqual(
@@ -893,7 +1207,6 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 [entry.kind for entry in h.pipeline.get_role_history("blacksmith")],
                 ["observation"],
             )
-            remove()
 
     async def test_custom_role_update_handler_is_applied_at_commit(self):
         """自定义 RoleUpdate 由注册处理器在 Role.apply 提交点调用。"""
@@ -910,7 +1223,11 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 )
 
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(AgentPlainSpeak(), save_dir=directory)
+            h = await build_scenario(
+                AgentPlainSpeak(),
+                save_dir=directory,
+                result_router=MoodRouter(),
+            )
             api = h.pipeline.make_api()
 
             def set_mood(role, update):
@@ -918,12 +1235,11 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 role.update_card({"data": {"mood": update.data["value"]}})
 
             api.register_role_update("mood", set_mood)
-            h.stack.role_api.register_result_router(MoodRouter())
             await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "go"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertEqual(
                 h.pipeline.get_role_view("blacksmith").card.data["mood"],
@@ -940,11 +1256,11 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
             before_seq = roles.last_seq("blacksmith")
             before_view = roles.view("blacksmith")
             role_patch = RolePatch(
-                history=(HistoryEntry("dialogue", {"say": "不会落盘"}),),
+                history=(HistoryEntry("dialogue", {"text": "不会落盘"}),),
                 updates=(RoleUpdate("update_card", {"persona": "不会生效"}),),
             )
             with patch.object(
-                h.store, "save", side_effect=OSError("disk full")
+                h.store, "append_many", side_effect=OSError("disk full")
             ):
                 with self.assertRaises(OSError):
                     roles.apply("blacksmith", role_patch)
@@ -967,15 +1283,18 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 )
 
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(AgentPlainSpeak(), save_dir=directory)
-            h.stack.role_api.register_result_router(UnknownRouter())
+            h = await build_scenario(
+                AgentPlainSpeak(),
+                save_dir=directory,
+                result_router=UnknownRouter(),
+            )
             aborted = []
             h.events.on_event(TurnAborted, aborted.append)
             result = await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "go"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertIsNone(result)
             self.assertEqual(aborted[-1].reason, "commit_failed")
@@ -994,7 +1313,7 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 "blacksmith",
                 {"text": "go"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertIsNone(result)
             self.assertEqual(aborted[-1].reason, "runtime_product_invalid")
@@ -1004,11 +1323,11 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_custom_response_parse_replaces_model_format(self):
-        """角色可用自定义 ResponseParse 接管原始文本格式。"""
+        """装配期可注入自定义 ResponseParse 接管原始文本格式。"""
         class XmlResponseParse:
             """把 <say>...</say> 解析为模型中间响应。"""
 
-            def schema(self, actions, effects, tools):
+            def schema(self, actions, effects, role_updates, tools):
                 """返回文本协议提示。"""
                 return {"format": "<say>text</say>"}
 
@@ -1027,13 +1346,16 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 return LLMResponse(text="<say>xml台词</say>")
 
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(XmlSpeak(), save_dir=directory)
-            h.stack.role_api.register_response_parse(XmlResponseParse())
+            h = await build_scenario(
+                XmlSpeak(),
+                save_dir=directory,
+                response_parse=XmlResponseParse(),
+            )
             result = await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "go"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertEqual(result.response.say, "xml台词")
 
@@ -1051,7 +1373,7 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 "blacksmith",
                 {"text": "go"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertIsNone(result)
             self.assertEqual(
@@ -1108,10 +1430,7 @@ class OpenAICompatProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured["top_p"], 0.2)
         self.assertEqual(captured["max_tokens"], 10)
 
-    async def test_empty_choices_are_rejected(self):
-        """空 choices 明确报错，不触发无意义重试。"""
-
-        class Completions:
+        class EmptyCompletions:
             """返回空选择列表。"""
 
             async def create(self, **kwargs):
@@ -1122,12 +1441,9 @@ class OpenAICompatProviderTest(unittest.IsolatedAsyncioTestCase):
                     choices=[],
                 )
 
-        provider = OpenAICompatProvider.__new__(OpenAICompatProvider)
         provider._client = SimpleNamespace(
-            chat=SimpleNamespace(completions=Completions())
+            chat=SimpleNamespace(completions=EmptyCompletions())
         )
-        provider._model = "fallback"
-        provider._json_mode = False
         with self.assertRaisesRegex(ValueError, "空 choices"):
             await provider.complete(LLMRequest(messages=[]))
 
@@ -1135,40 +1451,38 @@ class OpenAICompatProviderTest(unittest.IsolatedAsyncioTestCase):
 class ClassificationTest(unittest.TestCase):
     """provider 错误是否可重试的分类。"""
 
-    def test_non_retryable_statuses(self):
-        """客户端错误状态不可重试。"""
-        for s in (400, 401, 403, 404, 422):
-            self.assertFalse(is_retryable(StatusError(s)))
-
-    def test_retryable_statuses(self):
-        """限流与服务端错误可重试。"""
-        for s in (429, 500, 502, 503):
-            self.assertTrue(is_retryable(StatusError(s)))
-
-    def test_quota_message_non_retryable(self):
-        """额度耗尽消息不可重试。"""
-        self.assertFalse(is_retryable(Exception("insufficient quota")))
-
-    def test_unknown_transient_retryable(self):
-        """未知连接瞬断默认可重试。"""
-        self.assertTrue(is_retryable(Exception("connection reset")))
-
-    def test_programming_errors_not_retryable(self):
-        """编程错误不可重试。"""
-        self.assertFalse(is_retryable(TypeError("bad shape")))
-        self.assertFalse(is_retryable(ValueError("bad value")))
+    def test_retry_classification(self):
+        """状态码、额度消息、瞬断与编程错误按同一合同分类。"""
+        cases = [
+            (StatusError(400), False),
+            (StatusError(401), False),
+            (StatusError(403), False),
+            (StatusError(404), False),
+            (StatusError(422), False),
+            (StatusError(429), True),
+            (StatusError(500), True),
+            (StatusError(502), True),
+            (StatusError(503), True),
+            (Exception("insufficient quota"), False),
+            (Exception("connection reset"), True),
+            (TypeError("bad shape"), False),
+            (ValueError("bad value"), False),
+        ]
+        for error, expected in cases:
+            with self.subTest(error=error):
+                self.assertIs(is_retryable(error), expected)
 
 
 class RoutingProviderTest(unittest.IsolatedAsyncioTestCase):
     """模型名路由与默认回退。"""
 
-    async def test_routes_by_request_model_and_preserves_request(self):
-        """命名模型走对应 provider，未知模型回退默认且原样转发。"""
+    async def test_routes_by_request_model_and_applies_default(self):
+        """命名模型走对应 provider，未知模型按配置回退且原样转发。"""
 
         class RecordingProvider:
             """记录收到的请求并返回标识响应。"""
 
-            def __init__(self, name):
+            def __init__(self, name="default"):
                 """保存 provider 标识与请求列表。"""
                 self.name = name
                 self.requests = []
@@ -1188,25 +1502,12 @@ class RoutingProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(cheap.requests[0], routed)
         self.assertIs(default.requests[0], fallback)
 
-    async def test_unknown_model_uses_configured_default_model(self):
-        """配置回退模型后，未知模型名被归一化再转发。"""
-
-        class RecordingProvider:
-            """记录默认 provider 收到的请求。"""
-
-            def __init__(self):
-                """初始化请求列表。"""
-                self.requests = []
-
-            async def complete(self, request):
-                """记录请求并返回空响应。"""
-                self.requests.append(request)
-                return LLMResponse(text="ok")
-
-        default = RecordingProvider()
-        router = RoutingProvider(default, default_model="fallback-model")
-        await router.complete(LLMRequest(messages=[], model="unknown"))
-        self.assertEqual(default.requests[0].model, "fallback-model")
+        configured = RecordingProvider()
+        fallback_router = RoutingProvider(
+            configured, default_model="fallback-model"
+        )
+        await fallback_router.complete(LLMRequest(messages=[], model="unknown"))
+        self.assertEqual(configured.requests[0].model, "fallback-model")
 
 
 class RetryingProviderTest(unittest.IsolatedAsyncioTestCase):
@@ -1230,6 +1531,33 @@ class RetryingProviderTest(unittest.IsolatedAsyncioTestCase):
         resp = await provider.complete(LLMRequest(messages=[]))
         self.assertEqual(resp.text, "ok")
         self.assertEqual(calls["n"], 3)
+
+    async def test_retry_attempts_receive_independent_requests(self):
+        """一次失败尝试对请求的修改不能污染后续重试。"""
+        seen = []
+
+        class Flaky:
+            """篡改请求后首次失败，次轮成功。"""
+
+            async def complete(self, request):
+                """记录嵌套数据并修改当前请求。"""
+                seen.append(copy.deepcopy(request.data))
+                request.messages[0] = Message("user", "mutated")
+                request.data["nested"]["value"] = "mutated"
+                if len(seen) == 1:
+                    raise StatusError(503)
+                return LLMResponse(text="ok")
+
+        request = LLMRequest(
+            messages=[Message("user", "original")],
+            data={"nested": {"value": "original"}},
+        )
+        await RetryingProvider(Flaky(), max_retries=1, base_delay=0.001).complete(
+            request
+        )
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(request.messages[0].content, "original")
+        self.assertEqual(request.data["nested"]["value"], "original")
 
     async def test_non_retryable_raises_immediately(self):
         """不可重试错误只调用一次。"""

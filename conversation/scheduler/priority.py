@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -23,7 +24,7 @@ class PriorityRule:
         return sorted(
             tickets,
             key=lambda r: (
-                -int(r.meta.get("priority", 0)),
+                -_priority(r.meta),
                 r.token.turn_seq,
             ),
         )
@@ -43,9 +44,17 @@ class AgingRule:
     def __init__(
         self, *, aging_seconds: float = 30.0, max_boost: int = 100
     ) -> None:
-        """设置增益周期与上限。"""
-        self._aging_seconds = float(aging_seconds)
-        self._max_boost = max(0, int(max_boost))
+        """设置增益周期与上限；非法周期回退默认，非法上限按 0。"""
+        try:
+            self._aging_seconds = float(aging_seconds)
+        except (TypeError, ValueError, OverflowError):
+            self._aging_seconds = 30.0
+        if not math.isfinite(self._aging_seconds):
+            self._aging_seconds = 30.0
+        try:
+            self._max_boost = max(0, int(max_boost))
+        except (TypeError, ValueError, OverflowError):
+            self._max_boost = 0
 
     def order(
         self, tickets: list["AdmissionTicket"]
@@ -56,7 +65,7 @@ class AgingRule:
             tickets,
             key=lambda ticket: (
                 -(
-                    int(ticket.meta.get("priority", 0))
+                    _priority(ticket.meta)
                     + _boost(
                         now - ticket.enqueued_at,
                         self._aging_seconds,
@@ -78,6 +87,17 @@ class AgingRule:
             "aging_seconds": self._aging_seconds,
             "max_boost": self._max_boost,
         }
+
+
+def _priority(meta: dict[str, Any]) -> int:
+    """读取整数优先级；布尔与非法值按 0，避免单票拖垮整条排序链。"""
+    value = meta.get("priority", 0)
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 def _boost(waited: float, aging_seconds: float, max_boost: int) -> int:

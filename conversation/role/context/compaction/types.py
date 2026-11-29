@@ -59,8 +59,8 @@ def validate_compaction_result(
 ) -> ContextBuild:
     """校验压缩结果并返回 ContextBuild，报告仍保留在结果对象中。
 
-    trigger 内容与尾部位置不可改变；实际消息字数必须满足声明预算，报告的
-    after_chars 必须与真实结果一致。策略不能靠伪造报告绕过核心不变量。
+    trigger 内容与尾部位置不可改变；开放 data 必须保留。实际消息字数必须满足
+    声明预算，报告的前后字数必须与真实结果一致，未触发的策略不能改动构建。
     """
     if not isinstance(result, CompactionResult):
         raise ContextCompactionError("compactor 必须返回 CompactionResult")
@@ -70,17 +70,29 @@ def validate_compaction_result(
         raise ContextCompactionError("compaction 结果缺少 CompactionReport")
     if result.build.trigger != request.build.trigger:
         raise ContextCompactionError("compaction 不得改写当前 trigger")
+    if result.build.data != request.build.data:
+        raise ContextCompactionError("compaction 不得改写开放 data")
     if request.build.trigger and tuple(
         result.build.messages[-len(request.build.trigger) :]
     ) != request.build.trigger:
         raise ContextCompactionError("compaction 必须保留尾部 trigger")
+    before = sum(len(message.content) for message in request.build.messages)
     total = sum(len(message.content) for message in result.build.messages)
+    if result.report.before_chars != before:
+        raise ContextCompactionError("compaction 报告原始字数与实际结果不一致")
+    if result.report.after_chars != total:
+        raise ContextCompactionError("compaction 报告字数与实际结果不一致")
     if max_prompt_chars is not None and total > max_prompt_chars:
         raise ContextCompactionError(
             f"compaction 后仍有 {total} 字符，超过预算 {max_prompt_chars}"
         )
-    if result.report.after_chars != total:
-        raise ContextCompactionError("compaction 报告字数与实际结果不一致")
+    if result.report.dropped_blocks < 0 or result.report.dropped_messages < 0:
+        raise ContextCompactionError("compaction 丢弃数量不能为负数")
+    if not result.report.applied and (
+        result.build.blocks != request.build.blocks
+        or result.build.data != request.build.data
+    ):
+        raise ContextCompactionError("未触发的 compaction 不得修改构建")
     return result.build
 
 

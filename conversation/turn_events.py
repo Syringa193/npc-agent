@@ -41,6 +41,7 @@ class ResponseParsed:
     role_id: str
     turn_id: str
     response: GameResponse
+    effects: tuple[Effect, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -69,11 +70,17 @@ class ActionRejected:
 
 @dataclass(frozen=True)
 class TurnCompleted:
-    """一个回合正常结束，载荷为完整结果。"""
+    """一个回合正常结束，载荷为完整结果与触发上下文。"""
 
     name: ClassVar[str] = "turn_completed"
     role_id: str
     result: TurnResult
+    trigger: Effect
+
+    @property
+    def turn_id(self) -> str:
+        """返回本回合标识，兼容按 turn_id 清理的订阅方。"""
+        return self.result.turn_id
 
 
 @dataclass(frozen=True)
@@ -115,7 +122,6 @@ class TicketQueued:
     name: ClassVar[str] = "ticket_queued"
     role_id: str
     ticket_id: str
-    intent_kind: str
     reason: str = ""
 
 
@@ -312,7 +318,7 @@ class EffectApplied:
     name: ClassVar[str] = "effect_applied"
     effect: Effect
     turn_id: str = ""
-    activate: bool = False
+    request_work: bool = False
     detail: tuple[str, ...] = ()
 
 
@@ -344,7 +350,6 @@ class TurnMetrics:
     name: ClassVar[str] = "turn_metrics"
     role_id: str
     turn_id: str
-    intent_kind: str
     timings_ms: dict[str, float] = field(default_factory=dict)
     prompt_chars: int = 0
     block_count: int = 0

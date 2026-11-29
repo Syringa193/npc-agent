@@ -48,15 +48,22 @@ class GraphTopology:
     def out_edges(self, source_id: str) -> list[Edge]:
         """展开通配边，并排除 source 自身与不在拓扑成员中的目标。"""
         expanded: list[Edge] = []
+        seen: set[str] = set()
         for edge in self.edges.edges_from(source_id):
-            if edge.target_id != "*":
-                expanded.append(edge)
-                continue
-            expanded.extend(
-                Edge(source_id, target)
-                for target in self._members
-                if target != source_id
+            candidates = (
+                sorted(self._members)
+                if edge.target_id == "*"
+                else (edge.target_id,)
             )
+            for target in candidates:
+                if (
+                    target == source_id
+                    or target in seen
+                    or target not in self._members
+                ):
+                    continue
+                seen.add(target)
+                expanded.append(Edge(source_id, target))
         return expanded
 
     def snapshot(self) -> dict:

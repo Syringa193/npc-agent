@@ -24,7 +24,7 @@ class NumberedProvider:
         """返回一句带序号的发言。"""
         self.calls += 1
         return LLMResponse(
-            text='{"say": "发言%d", "actions": []}' % self.calls
+            text='{"version": 1, "say": "发言%d", "actions": []}' % self.calls
         )
 
 

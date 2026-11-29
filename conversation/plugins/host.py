@@ -41,7 +41,6 @@ class PluginHost:
         runtime: Any,
         tool_registry: ToolRegistry,
         activation_gate: GateChain,
-        initiate_gate: GateChain,
         busy_policy: BusyPolicyChain,
         precommit_policy: PrecommitChain,
         effects: EffectRegistry,
@@ -53,7 +52,6 @@ class PluginHost:
         self.runtime = runtime
         self.tool_registry = tool_registry
         self.activation_gate = activation_gate
-        self.initiate_gate = initiate_gate
         self.busy_policy = busy_policy
         self.precommit_policy = precommit_policy
         self.effects = effects
@@ -134,7 +132,6 @@ class PluginHost:
             views=self.runtime.plugin_views,
             tool_registry=self.tool_registry,
             activation_gate=self.activation_gate,
-            initiate_gate=self.initiate_gate,
             busy_policy=self.busy_policy,
             precommit_policy=self.precommit_policy,
             effect_registry=self.effects,
@@ -185,7 +182,6 @@ class PluginHost:
             "scheduler_orders": len(self._scheduler_orders),
             "scheduler_readiness": len(self._scheduler_readiness),
             "activation_policies": self.activation_gate.count,
-            "initiate_policies": self.initiate_gate.count,
             "busy_policies": self.busy_policy.count,
             "precommit_policies": self.precommit_policy.count,
             "route_middlewares": len(self._route_middlewares),

@@ -15,8 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from conversation.role.store.memory import MemoryStore
-from conversation.role.store.json_store import JsonRoleStore
-from conversation.role.types import HistoryEntry
+from conversation.role.store.record_store import JsonRecordStore
 from conversation.types import Effect
 
 from .greyhaven_chain import (
@@ -25,7 +24,7 @@ from .greyhaven_chain import (
     build_greyhaven,
 )
 
-SAVE_VERSION = 4
+SAVE_VERSION = 5
 CARD_FIELDS = (
     "name",
     "data",
@@ -39,26 +38,20 @@ CARD_FIELDS = (
 )
 
 
-def _payload(card: Any, history) -> dict[str, Any]:
-    """把一张角色卡与历史序列化成存档片段。"""
+def _payload(card: Any, records) -> dict[str, Any]:
+    """把一张角色卡与权威记录序列化成存档片段。"""
     return {
-        "history": [
-            {
-                "kind": entry.kind,
-                "payload": entry.payload,
-                "source_id": entry.source_id,
-                "meta": dict(entry.meta),
-                "seq": entry.seq,
-            }
-            for entry in history
+        "records": [
+            {"kind": record.kind, "data": record.data}
+            for record in records
         ],
         "card": {field: getattr(card, field) for field in CARD_FIELDS},
     }
 
 
-def _role_payload(view: Any, history) -> dict[str, Any]:
-    """从只读视图与历史构造角色存档片段。"""
-    return _payload(view.card, history)
+def _role_payload(view: Any, records) -> dict[str, Any]:
+    """从只读视图与权威记录构造角色存档片段。"""
+    return _payload(view.card, records)
 
 
 def save_combined(harness: GreyhavenHarness, path: str | Path) -> None:
@@ -69,11 +62,13 @@ def save_combined(harness: GreyhavenHarness, path: str | Path) -> None:
         view = harness.pipeline.get_role_view(role_id)
         if view is not None:
             roles[role_id] = _role_payload(
-                view, harness.pipeline.get_role_history(role_id)
+                view, harness.pipeline.get_role_records(role_id)
             )
         else:
-            record = harness.pipeline.get_saved_role(role_id)
-            roles[role_id] = _payload(cards[role_id], record.history)
+            roles[role_id] = _payload(
+                cards[role_id],
+                harness.pipeline.get_role_records(role_id),
+            )
     data = {
         "version": SAVE_VERSION,
         "game": harness.game.snapshot(),
@@ -92,21 +87,18 @@ async def load_combined(
 ) -> GreyhavenHarness:
     """恢复组合存档并返回重新装配的灰港 harness。"""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    store = JsonRoleStore(Path(save_dir))
-    for role_id, record in data.get("roles", {}).items():
-        store.save(
-            role_id,
-            [
-                HistoryEntry(
-                    item["kind"],
-                    dict(item.get("payload") or {}),
-                    source_id=item.get("source_id"),
-                    meta=dict(item.get("meta") or {}),
-                    seq=int(item.get("seq", 0)),
-                )
-                for item in record.get("history", [])
-            ],
+    if data.get("version") != SAVE_VERSION:
+        raise ValueError(
+            f"不支持灰港组合存档版本 {data.get('version')!r}，"
+            f"当前版本为 {SAVE_VERSION}"
         )
+    store = JsonRecordStore(Path(save_dir) / "records.jsonl")
+    store.clear()
+    for role_id, record in data.get("roles", {}).items():
+        for item in record.get("records", []):
+            payload = dict(item.get("data") or {})
+            payload["role_id"] = role_id
+            store.append(str(item["kind"]), payload)
 
     memory = MemoryStore.from_dict(data.get("memory", {}))
     harness = await build_greyhaven(provider, save_dir, memory_store=memory)
@@ -133,19 +125,18 @@ async def load_combined(
 async def run() -> dict:
     """运行灰港组合存档的保存与恢复示例。"""
     provider = GreyhavenPolicyProvider()
-    with tempfile.TemporaryDirectory() as save_dir:
-        harness = await build_greyhaven(provider, save_dir)
-        await harness.director.beacon_out()
-        await harness.director.player_talk("eileen", "你看见谁上塔了吗？")
-        await harness.director.mill_fire(save_lea=True)
-        await harness.director.next_day()
-        await harness.director.act2_council("mara")
-        await harness.director.act2_eileen_talk(promise=True)
-        await harness.director.act2_night_transfer()
-
     with tempfile.TemporaryDirectory() as directory:
         save_path = Path(directory) / "greyhaven_save.json"
-        save_combined(harness, save_path)
+        with tempfile.TemporaryDirectory() as save_dir:
+            harness = await build_greyhaven(provider, save_dir)
+            await harness.director.beacon_out()
+            await harness.director.player_talk("eileen", "你看见谁上塔了吗？")
+            await harness.director.mill_fire(save_lea=True)
+            await harness.director.next_day()
+            await harness.director.act2_council("mara")
+            await harness.director.act2_eileen_talk(promise=True)
+            await harness.director.act2_night_transfer()
+            save_combined(harness, save_path)
 
         loaded_provider = GreyhavenPolicyProvider()
         with tempfile.TemporaryDirectory() as restored_dir:
@@ -169,7 +160,12 @@ async def run() -> dict:
         and result is not None
         and result.response.say
     ):
-        raise AssertionError("灰港组合存档未恢复世界、历史、记忆与后续对话")
+        raise AssertionError(
+            "灰港组合存档未恢复世界、历史、记忆与后续对话: "
+            f"lea_alive={state['flags']['lea_alive']}, "
+            f"history={'你看见谁上塔了吗？' in history_text}, "
+            f"memory={memory_count}, result={result!r}"
+        )
 
     return {
         "game_time": state["time"],

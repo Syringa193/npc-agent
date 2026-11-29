@@ -17,6 +17,7 @@ conversation.plugins.policy_chains.GateChain 是专用的否决链，语义与 g
 执行顺序 = 注册顺序；handler 可同步可异步。
 """
 
+import copy
 import inspect
 import logging
 from collections.abc import Callable
@@ -63,7 +64,7 @@ class HookBus:
         """依次执行观察钩子；单个失败不影响其余钩子。"""
         for fn in tuple(self._observers.get(name, ())):
             try:
-                await self._call(fn, payload)
+                await self._call(fn, copy.deepcopy(payload))
             except Exception:
                 log.exception("观察钩子 %s 失败（已隔离）", name)
 

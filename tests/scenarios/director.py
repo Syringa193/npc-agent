@@ -25,9 +25,9 @@ class ScriptedProvider:
         """返回下一句预设台词；用尽后返回沉默。"""
         if self.calls < len(self.lines):
             line = self.lines[self.calls]
-            text = '{"say": "%s", "actions": []}' % line
+            text = '{"version": 1, "say": "%s", "actions": []}' % line
         else:
-            text = '{"say": null, "actions": []}'
+            text = '{"version": 1, "say": null, "actions": []}'
         self.calls += 1
         return LLMResponse(text=text, model="scenario")
 

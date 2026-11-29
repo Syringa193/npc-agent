@@ -32,11 +32,12 @@ class CausalRule:
         return sorted(tickets, key=lambda r: r.token.turn_seq)
 
     def is_ready(self, ticket: "AdmissionTicket") -> bool:
-        """依赖的 turn_id 全部提交后才就绪。"""
-        return all(
-            turn_id in self._committed
-            for turn_id in _dependencies(ticket.meta)
-        )
+        """依赖的 turn_id 全部提交后才就绪；非法依赖形状保持持留。"""
+        try:
+            dependencies = _dependencies(ticket.meta)
+        except ValueError:
+            return False
+        return all(turn_id in self._committed for turn_id in dependencies)
 
 
 class CausalGuard:
@@ -50,7 +51,10 @@ class CausalGuard:
     def route(self, effect: Effect) -> Effect | EffectDrop:
         """记录新依赖；若新边闭合环路则丢弃效果。"""
         origin = str(effect.meta.get("origin_turn_id", ""))
-        dependencies = _dependencies(effect.meta)
+        try:
+            dependencies = _dependencies(effect.meta)
+        except ValueError:
+            return EffectDrop(effect, "dependency_invalid")
         if not origin or not dependencies:
             return effect
         if any(item in self._failed for item in dependencies):
@@ -157,11 +161,17 @@ class CausalPolicy:
 
 
 def _dependencies(meta: dict[str, Any]) -> tuple[str, ...]:
-    """把 meta.depends_on 规范化为字符串元组。"""
-    raw = meta.get("depends_on") or ()
+    """把 meta.depends_on 规范化为非空字符串元组；非法形状按失败处理。"""
+    raw = meta.get("depends_on", ())
+    if raw is None:
+        return ()
     if isinstance(raw, str):
         raw = (raw,)
-    return tuple(str(item) for item in raw)
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        raise ValueError("meta.depends_on 必须是字符串或字符串集合")
+    if any(not isinstance(item, str) or not item for item in raw):
+        raise ValueError("meta.depends_on 只能包含非空 turn_id")
+    return tuple(raw)
 
 
 def install_causal(api: Any) -> None:

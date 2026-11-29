@@ -114,7 +114,7 @@ class ScriptStep:
 
     audience: str
     text: str
-    intent: str = "reply"
+    message_role: str = "user"
     source_id: str = "player"
     activation: Activation = Activation.AUTO
     reveals: tuple[str, ...] = ()
@@ -275,7 +275,7 @@ class StudioProject:
                 {
                     "audience": step.audience,
                     "text": step.text,
-                    "intent": step.intent,
+                    "message_role": step.message_role,
                     "source_id": step.source_id,
                     "activation": step.activation.value,
                     "reveals": list(step.reveals),
@@ -474,7 +474,9 @@ def _script_step(value: Any) -> ScriptStep:
     return ScriptStep(
         audience=audience,
         text=text,
-        intent=_text(data.get("intent", "reply"), "script.intent"),
+        message_role=_text(
+            data.get("message_role", "user"), "script.message_role"
+        ),
         source_id=_text(data.get("source_id", "player"), "script.source_id"),
         activation=parse_activation(
             data.get("activation", "auto"), "script.activation"

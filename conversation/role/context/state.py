@@ -1,7 +1,7 @@
 """默认角色状态来源：场景、关系、情绪、目标、承诺与证据。
 
-本组件只读取游戏视图中的 `_memory` 状态并渲染 VOLATILE 上下文，不存储记忆、
-不执行检索。关系数值容忍非数字输入，其余字段按固定顺序输出。
+本组件只读取 GameView 提供的角色状态并渲染 VOLATILE 上下文，不存储记忆、不执行检索。
+关系数值容忍非数字输入，其余字段按固定顺序输出。
 """
 
 from __future__ import annotations
@@ -9,11 +9,11 @@ from __future__ import annotations
 from typing import Any, TypedDict
 
 from conversation.role.protocols import ContextContributor, ContextRolePort
-from conversation.role.types import Message, StabilityTier
+from conversation.role.types import GameView, Message, StabilityTier
 
 
 class RoleStateView(TypedDict, total=False):
-    """游戏视图 _memory 槽的默认状态形状；具体语义仍由游戏侧拥有。"""
+    """GameView 角色状态的默认形状；具体语义仍由游戏侧拥有。"""
 
     time: str
     location: str
@@ -46,7 +46,7 @@ def _as_float(value: Any) -> float | None:
 
 
 class RoleStateContributor(ContextContributor):
-    """把游戏视图 _memory 中的角色状态按固定顺序渲染为易变上下文。
+    """把 GameView 角色状态按固定顺序渲染为易变上下文。
 
     只读取当前角色已知视图，不访问世界全量状态；场景、关系、情绪、目标、承诺
     与证据各自拥有稳定标签，最终统一受字符预算限制。
@@ -62,13 +62,11 @@ class RoleStateContributor(ContextContributor):
     def render(
         self,
         role: ContextRolePort,
-        intent_kind: str,
         trigger: dict[str, Any],
-        game_view: dict[str, Any] | None,
+        game_view: GameView | None,
     ) -> list[Message]:
         """按固定顺序渲染易变状态。"""
-        raw_view = (game_view or {}).get("_memory")
-        view: RoleStateView = raw_view if isinstance(raw_view, dict) else {}
+        view: RoleStateView = game_view.data if game_view is not None else {}
         if not view:
             return []
         lines: list[str] = []

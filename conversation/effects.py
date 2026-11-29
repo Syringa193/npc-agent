@@ -21,12 +21,16 @@ from conversation.types import (
     EffectResult,
     EffectTarget,
 )
-from conversation.turn_events import TurnAborted, TurnCompleted
+from conversation.turn_events import TurnAborted, TurnCompleted, TurnSettled
 
 
 @dataclass(frozen=True)
 class GenericEffectCodec:
-    """通用效果 codec：保留 target/reason/data 的开放信封。"""
+    """通用效果 codec：保留 target/message_role/activation/reason/data 信封。
+
+    模型只能声明 NEVER 或 AUTO；FORCE 是外部权威输入，不允许由模型效果绕过
+    激活策略。省略 activation 时按 NEVER 处理，message_role 默认 system。
+    """
 
     def parse(self, item: dict[str, Any]) -> Effect:
         """解析通用效果信封，专属字段进入 data。"""
@@ -38,19 +42,22 @@ class GenericEffectCodec:
             raise ValueError("效果 target 必须是非空字符串")
         if not isinstance(reason, str):
             raise ValueError("效果 reason 必须是字符串")
-        activate = item.get("activate")
-        if activate is not None and not isinstance(activate, bool):
-            raise ValueError("效果 activate 必须是 true/false")
-        activation = (
-            None
-            if activate is None
-            else (Activation.AUTO if activate else Activation.NEVER)
-        )
+        message_role = item.get("message_role", "system")
+        if message_role not in ("user", "system"):
+            raise ValueError("效果 message_role 必须是 user/system")
+        raw_activation = item.get("activation", Activation.NEVER.value)
+        try:
+            activation = Activation(raw_activation)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("效果 activation 必须是 never/auto") from exc
+        if activation is Activation.FORCE:
+            raise ValueError("模型效果不能声明 FORCE 激活")
         known = {
             "kind",
             "target",
             "target_id",
-            "activate",
+            "message_role",
+            "activation",
             "reason",
             "data",
         }
@@ -64,6 +71,7 @@ class GenericEffectCodec:
             kind=str(item.get("kind", "")),
             reason=reason,
             data=extra,
+            message_role=message_role,
             activation=activation,
         )
 
@@ -74,7 +82,16 @@ class GenericEffectCodec:
             "properties": {
                 "kind": {"type": "string"},
                 "target": {"type": "string"},
-                "activate": {"type": "boolean"},
+                "message_role": {
+                    "type": "string",
+                    "enum": ["user", "system"],
+                    "default": "system",
+                },
+                "activation": {
+                    "type": "string",
+                    "enum": [Activation.NEVER.value, Activation.AUTO.value],
+                    "default": Activation.NEVER.value,
+                },
                 "reason": {"type": "string"},
                 "data": {"type": "object"},
             },
@@ -201,6 +218,7 @@ class EffectGuardPlugin:
         api.register_route_middleware(self._route)
         api.on_event(TurnCompleted, self._release)
         api.on_event(TurnAborted, self._release)
+        api.on_event(TurnSettled, self._release)
 
     def _permission(self, source: str, target: str) -> dict | None:
         """取精确权限条目；不存在时回退到该源的通配权限。"""

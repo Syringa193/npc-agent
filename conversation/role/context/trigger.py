@@ -1,13 +1,13 @@
 """把本次回合的开放触发载荷渲染为上下文尾部消息。
 
-REPLY 使用 user 消息；REACT/INITIATE 使用带沉默提示的 system 消息；未知意图
-使用中性回合边界。trigger 内容与尾部位置在压缩后必须保持不变。
+触发原因由投递方写入 payload，呈现方式由投递方单独声明；Role 不解释信息类别。
+trigger 内容与尾部位置在压缩后必须保持不变。
 """
 
 import json
 from typing import Any
 
-from conversation.role.types import INITIATE, REACT, REPLY, Message
+from conversation.role.types import Message
 
 
 def _trigger_text(payload: dict[str, Any]) -> str:
@@ -20,26 +20,16 @@ def _trigger_text(payload: dict[str, Any]) -> str:
 
 
 def render_trigger(
-    intent_kind: str, payload: dict[str, Any]
+    payload: dict[str, Any], message_role: str = "system"
 ) -> list[Message]:
     """把本次回合的触发原因渲染成尾部消息。"""
     text = _trigger_text(payload)
-    if intent_kind == REPLY:
+    if message_role == "user":
         return [Message("user", text)]
-    if intent_kind == REACT:
-        return [
-            Message(
-                "system",
-                f"[你注意到]\n{text}\n\n"
-                "你可以选择回应，也可以保持沉默（say 为 null）。",
-            )
-        ]
-    if intent_kind == INITIATE:
-        return [
-            Message(
-                "system",
-                f"[你的目标]\n{text}\n\n"
-                "你可以选择开口，也可以保持沉默（say 为 null）。",
-            )
-        ]
-    return [Message("system", f"[回合边界]\n{text}")]
+    return [
+        Message(
+            "system",
+            f"[本轮触发]\n{text}\n\n"
+            "你可以选择回应，也可以保持沉默（say 为 null）。",
+        )
+    ]

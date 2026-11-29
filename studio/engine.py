@@ -10,15 +10,12 @@ import asyncio
 import copy
 import time
 import uuid
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from conversation.graph import GraphTopology
-from conversation.role.store.json_store import JsonRoleStore
-from conversation.turn_events import TURN_EVENTS
-from conversation.role.types import HistoryEntry, RoleRecord
+from conversation.role.store.record_store import JsonRecordStore, MemoryRecordStore
 from conversation.types import Activation
 from inbound.adapters import BroadcastAdapter, EngineEvent
 from pipeline import GameSession, build_game_session
@@ -34,7 +31,7 @@ from studio.project import (
     save_project,
 )
 from studio.providers import build_provider
-from studio.recorder import EventRecorder, to_jsonable
+from studio.recorder import to_jsonable
 
 
 @dataclass(frozen=True)
@@ -64,41 +61,6 @@ class SubmissionRecord:
         }
 
 
-class MemoryRoleStore:
-    """不写磁盘的角色历史存储，供无存档目录的 Studio 运行使用。"""
-
-    def __init__(self) -> None:
-        """创建空历史表。"""
-        self._records: dict[str, RoleRecord] = {}
-
-    def load(self, role_id: str) -> RoleRecord:
-        """读取角色历史副本。"""
-        record = self._records.get(role_id, RoleRecord())
-        return RoleRecord(
-            history=copy.deepcopy(record.history),
-            version=record.version,
-            saved_at=record.saved_at,
-        )
-
-    def save(self, role_id: str, history: Sequence[HistoryEntry]) -> None:
-        """保存角色历史副本。"""
-        self._records[role_id] = RoleRecord(
-            history=copy.deepcopy(list(history)), saved_at=time.time()
-        )
-
-    def delete(self, role_id: str) -> bool:
-        """删除指定角色历史。"""
-        return self._records.pop(role_id, None) is not None
-
-    def list_ids(self) -> tuple[str, ...]:
-        """列出已保存角色 id。"""
-        return tuple(sorted(self._records))
-
-    def clear(self) -> None:
-        """清空全部角色历史。"""
-        self._records.clear()
-
-
 class StudioRuntime:
     """在现有框架之上提供项目编辑、模拟运行与观测快照。
 
@@ -119,15 +81,14 @@ class StudioRuntime:
         self._profile: ProfileDefinition = get_profile(project.profile)
         self._facts: dict[str, FactSpec] = project.fact_map()
         self._known_by = {fact.id: set(fact.known_by) for fact in project.facts}
-        self._recorder = EventRecorder()
         self._submissions: list[SubmissionRecord] = []
-        self._unsubscribers: list[Any] = []
         self._lock = asyncio.Lock()
         self._store = (
-            JsonRoleStore(Path(save_dir) / "roles")
+            JsonRecordStore(Path(save_dir) / "records.jsonl")
             if save_dir is not None
-            else MemoryRoleStore()
+            else MemoryRecordStore()
         )
+        self._rebuild_derived_state()
         self._project_path = Path(project_path) if project_path is not None else None
         self._session: GameSession | None = None
         self._adapter: StudioAdapter | None = None
@@ -148,6 +109,45 @@ class StudioRuntime:
         """表示底层会话是否已启动。"""
         return self._session is not None
 
+    def _rebuild_derived_state(self) -> None:
+        """从记录重建提交摘要、输出与事实知识台账。"""
+        records = self._store.read()
+        completed = {
+            str(record.data.get("id")): record.data
+            for record in records
+            if record.kind == "submission_completed"
+        }
+        submissions = []
+        for record in records:
+            if record.kind != "submission_started":
+                continue
+            data = record.data
+            done = completed.get(str(data.get("id")), {})
+            submissions.append(
+                SubmissionRecord(
+                    id=str(data.get("id", "")),
+                    audience=str(data.get("audience", "")),
+                    text=str(data.get("text", "")),
+                    status=str(done.get("status", "submitted")),
+                    result_count=int(done.get("result_count", 0)),
+                    event_count=int(done.get("event_count", 0)),
+                    output_count=int(done.get("output_count", 0)),
+                    created_at=float(data.get("created_at", 0.0)),
+                )
+            )
+        self._submissions = submissions
+        for record in records:
+            if record.kind != "input_received":
+                continue
+            data = record.data
+            role_id = data.get("role_id")
+            payload = data.get("payload")
+            if not isinstance(role_id, str) or not isinstance(payload, dict):
+                continue
+            for fact_id in payload.get("revealed_facts", ()):
+                if fact_id in self._facts:
+                    self._known_by.setdefault(str(fact_id), set()).add(role_id)
+
     async def start(self) -> None:
         """装配并打开项目中的全部角色。"""
         if self._session is not None:
@@ -159,7 +159,6 @@ class StudioRuntime:
         session = self._session
         if session is None:
             return
-        self._clear_subscriptions()
         try:
             await session.stop()
         finally:
@@ -170,6 +169,12 @@ class StudioRuntime:
         adapter = StudioAdapter(self._project.state, self._project.role_views)
         if previous_state is not None:
             adapter.import_state(previous_state)
+        action_records = [
+            record.data
+            for record in self._store.read(kind="action_result")
+        ]
+        if action_records:
+            adapter.restore_outputs(action_records)
         provider = build_provider(
             self._project.provider,
             speech_only=self._profile.speech_only,
@@ -194,38 +199,39 @@ class StudioRuntime:
             input_adapter=resolver,
             llm_provider=provider,
             context_builder=builder,
-            role_store=self._store,
+            record_store=self._store,
             topology=channels.topology,
             preset=self._profile.preset,
+            memory_view_provider=adapter.memory_view,
             channel_permissions=channels.permissions,
             **self._profile.override_dict(),
         )
         self._adapter = adapter
         self._provider = provider
         self._session = session
-        self._subscribe(session)
         try:
             await session.start()
             for role in self._project.roles:
                 await session.open_role(role.to_card())
         except Exception:
-            self._clear_subscriptions()
             self._session = None
             await session.stop()
             raise
 
-    def _subscribe(self, session: GameSession) -> None:
-        """订阅全部类型化事件并保留退订句柄。"""
-        for event_type in TURN_EVENTS:
-            self._unsubscribers.append(
-                session.events.on_observe(event_type.name, self._recorder.record)
-            )
-
-    def _clear_subscriptions(self) -> None:
-        """撤销当前会话的全部事件订阅。"""
-        for unsubscribe in reversed(self._unsubscribers):
-            unsubscribe()
-        self._unsubscribers.clear()
+    def _record_events(self, after_seq: int = 0) -> list[dict[str, Any]]:
+        """把记录流投影为 UI 可消费的事件快照。"""
+        records = self._store.read(after_seq=after_seq)
+        if len(records) > 2000:
+            records = records[-2000:]
+        return [
+            {
+                "sequence": record.seq,
+                "name": record.kind,
+                "type": record.kind,
+                "data": to_jsonable(record.data),
+            }
+            for record in records
+        ]
 
     async def reset(self) -> None:
         """恢复初始世界与知识状态，并清空追踪和输出。"""
@@ -239,20 +245,17 @@ class StudioRuntime:
         self._known_by = {
             fact.id: set(fact.known_by) for fact in self._project.facts
         }
-        self._recorder = EventRecorder()
         self._submissions.clear()
         self._adapter = None
         await self.start()
-        self._recorder = EventRecorder()
         self._submissions.clear()
 
     def _clear_store(self) -> None:
         """清空角色历史存储。"""
-        if isinstance(self._store, MemoryRoleStore):
+        if isinstance(self._store, MemoryRecordStore):
             self._store.clear()
             return
-        for role_id in self._store.list_ids():
-            self._store.delete(role_id)
+        self._store.clear()
 
     async def set_profile(self, profile: str) -> None:
         """切换策略模板并保留当前世界、历史与输出。"""
@@ -267,7 +270,7 @@ class StudioRuntime:
         audience: str,
         text: str,
         *,
-        intent: str = "reply",
+        message_role: str = "user",
         source_id: str = "player",
         activation: Activation | str = Activation.AUTO,
         reveals: tuple[str, ...] = (),
@@ -280,7 +283,7 @@ class StudioRuntime:
             targets,
             text,
             audience=audience,
-            intent=intent,
+            message_role=message_role,
             source_id=source_id,
             activation=mode,
             reveals=reveals,
@@ -294,7 +297,7 @@ class StudioRuntime:
         text: str,
         *,
         audience: str,
-        intent: str,
+        message_role: str,
         source_id: str,
         activation: Activation,
         reveals: tuple[str, ...],
@@ -309,7 +312,18 @@ class StudioRuntime:
         self._reveal(reveals)
         async with self._lock:
             submission_id = uuid.uuid4().hex
-            start_sequence = self._recorder.last_sequence
+            created_at = time.time()
+            existing = self._store.read()
+            start_sequence = existing[-1].seq if existing else 0
+            self._store.append(
+                "submission_started",
+                {
+                    "id": submission_id,
+                    "audience": audience,
+                    "text": text,
+                    "created_at": created_at,
+                },
+            )
             output_start = len(self._adapter.outputs) if self._adapter else 0
             event_payload = copy.deepcopy(payload)
             event_payload["text"] = text
@@ -319,7 +333,7 @@ class StudioRuntime:
                     source_id=source_id,
                     audience=target,
                     payload=copy.deepcopy(event_payload),
-                    intent=intent,
+                    message_role=message_role,
                     activation=activation,
                     meta={"studio_submission_id": submission_id},
                 )
@@ -328,7 +342,7 @@ class StudioRuntime:
             results = await self._session.submit_engine_batch(events)
             if wait:
                 await self._session.wait_idle()
-            observed = self._recorder.since(start_sequence)
+            observed = self._record_events(start_sequence)
             status = self._submission_status(observed, results)
             output_count = (
                 len(self._adapter.outputs) - output_start if self._adapter else 0
@@ -341,7 +355,11 @@ class StudioRuntime:
                 result_count=sum(result is not None for result in results),
                 event_count=len(observed),
                 output_count=output_count,
-                created_at=time.time(),
+                created_at=created_at,
+            )
+            self._store.append(
+                "submission_completed",
+                {"id": submission_id, **record.to_dict()},
             )
             self._submissions.append(record)
             return {
@@ -360,9 +378,9 @@ class StudioRuntime:
             return "completed"
         if "turn_admitted" in names and not any(results):
             return "rejected"
-        if "event_dropped" in names:
+        if names & {"event_dropped", "input_rejected", "effect_dropped"}:
             return "dropped"
-        if "observation_recorded" in names:
+        if "msg_append" in names:
             return "recorded"
         return "submitted"
 
@@ -398,7 +416,7 @@ class StudioRuntime:
             scene.participants,
             str(payload["text"]),
             audience=scene.id,
-            intent=str(payload.pop("intent", "react")),
+            message_role=str(payload.pop("message_role", "system")),
             source_id=str(payload.pop("source_id", "world")),
             activation=parse_activation(
                 payload.pop("activation", "auto"), "scene.activation"
@@ -414,7 +432,7 @@ class StudioRuntime:
             await self.submit(
                 step.audience,
                 step.text,
-                intent=step.intent,
+                message_role=step.message_role,
                 source_id=step.source_id,
                 activation=step.activation,
                 reveals=step.reveals,
@@ -433,8 +451,26 @@ class StudioRuntime:
             raise ValueError(f"不支持的角色字段: {', '.join(sorted(unknown))}")
         for role in data["roles"]:
             if role["id"] == role_id:
-                role.update(copy.deepcopy(updates))
+                project_updates = copy.deepcopy(updates)
+                for key in ("data", "context", "tools", "plugin_config"):
+                    if key in project_updates:
+                        project_updates[key] = {
+                            **copy.deepcopy(role.get(key, {})),
+                            **project_updates[key],
+                        }
+                role.update(project_updates)
                 break
+        if self._session is not None:
+            card_updates = {
+                key: copy.deepcopy(value)
+                for key, value in updates.items()
+                if key in {"name", "persona", "goals", "data", "plugin_config"}
+            }
+            if "context" in updates:
+                card_updates["context_config"] = copy.deepcopy(updates["context"])
+            if "tools" in updates:
+                card_updates["tool_config"] = copy.deepcopy(updates["tools"])
+            self._session.update_role_card(role_id, card_updates)
         await self._replace_project(StudioProject.from_dict(data))
 
     async def _replace_project(self, project: StudioProject) -> None:
@@ -490,7 +526,7 @@ class StudioRuntime:
                 output.to_dict() for output in (self._adapter.outputs if self._adapter else [])
             ],
             "submissions": [item.to_dict() for item in self._submissions],
-            "events": self._recorder.snapshot(),
+            "events": self._record_events(),
             "facts": [
                 {
                     **fact.to_dict(),
@@ -504,18 +540,16 @@ class StudioRuntime:
         """在空闲点导出项目、游戏状态、历史与知识台账。"""
         if self._session is not None:
             await self._session.wait_idle()
-        histories = {}
-        if self._session is not None:
-            for role_id in self._session.list_role_ids():
-                histories[role_id] = to_jsonable(
-                    self._session.get_role_history(role_id) or ()
-                )
+        records: dict[str, list[Any]] = {}
+        for record in self._store.read():
+            role_id = str(record.data.get("role_id", "session"))
+            records.setdefault(role_id, []).append(to_jsonable(record))
         return {
             "version": 1,
             "saved_at": time.time(),
             "project": self._project.to_dict(),
             "game": self._adapter.export_state() if self._adapter else {},
-            "histories": histories,
+            "records": records,
             "knowledge": {
                 fact_id: sorted(holders)
                 for fact_id, holders in self._known_by.items()

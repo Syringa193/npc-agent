@@ -6,13 +6,14 @@
   唯一途径，且不能指向自己）。
 
 graph 只提供静态关系；scheduler 只发放执行许可；role 只提供持久领域。
-核心内置 effect kind 只有 perceive / cancel / activate；语义 kind 由插件注册。
+核心内置 effect kind 只有 perceive / cancel；语义 kind 由插件注册。
 没有 flow/epoch/barrier 时序机；因果顺序由插件组合实现。
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import itertools
 import json
@@ -32,12 +33,12 @@ from conversation.plugins.host import PluginHost
 from conversation.runtime.views import ReadOnlyRoleRuntimes, RoleViews
 from conversation.tool_registry import ToolRegistry
 from conversation.role.manager import RoleManager
+from conversation.role.recording import to_jsonable
 from conversation.role.types import (
     HistoryEntry,
-    INITIATE,
-    REACT,
+    Record,
+    RecordStore,
     RoleCard,
-    RoleRecord,
     RoleView,
     TurnToken,
     TurnProduct,
@@ -46,6 +47,7 @@ from conversation.runtime.output import OutputGateway, OutputSink, ResolvedTurnP
 from conversation.runtime.role_runtime import RoleRuntime
 from conversation.runtime.views import (
     PluginGameView,
+    PluginRecords,
     PluginViews,
     SchedulerView,
     TopologyView,
@@ -98,6 +100,7 @@ class SingleRuntime:
         *,
         output_sink: OutputSink,
         events: EventStream,
+        records: RecordStore,
         roles: RoleManager,
         effects: EffectRegistry,
         action_registry: ActionRegistry,
@@ -116,6 +119,7 @@ class SingleRuntime:
         self._inbound_gate = inbound_gate
         self._inbound_middleware = inbound_middleware
         self.events = events
+        self.records = records
         self.effects = effects
         self._action_registry = action_registry
         self.roles = roles
@@ -123,7 +127,6 @@ class SingleRuntime:
         self._max_concurrent_turns = max(1, int(max_concurrent_turns))
         self.scheduler = self._create_scheduler()
         self._activation_gate = GateChain()
-        self._initiate_gate = GateChain()
         self._busy_policy = BusyPolicyChain()
         self._precommit_policy = PrecommitChain()
         self._output_gateway = self._create_output_gateway(output_sink)
@@ -139,13 +142,13 @@ class SingleRuntime:
             scheduler=SchedulerView(self.scheduler),
             game=PluginGameView(self._game_input),
             events=events,
+            records=PluginRecords(records),
         )
         self.plugins = PluginHost(
             events=events,
             runtime=self,
             tool_registry=tool_registry,
             activation_gate=self._activation_gate,
-            initiate_gate=self._initiate_gate,
             busy_policy=self._busy_policy,
             precommit_policy=self._precommit_policy,
             effects=self.effects,
@@ -163,7 +166,11 @@ class SingleRuntime:
 
     def _create_output_gateway(self, output_sink: OutputSink) -> OutputGateway:
         """创建输出网关；扩展可替换交付/补偿策略。"""
-        return OutputGateway(events=self.events, output_sink=output_sink)
+        return OutputGateway(
+            events=self.events,
+            output_sink=output_sink,
+            records=self.records,
+        )
 
     def resolve_turn_product(self, product: TurnProduct) -> ResolvedTurnProduct:
         """在提交前解析 Runtime 命令规格，失败则不写 Role。"""
@@ -186,14 +193,11 @@ class SingleRuntime:
 
     # -- 核心内置 effect handler -----------------------------------------
     def _install_core_effects(self) -> None:
-        """注册核心内置 kind：perceive / cancel / activate。"""
+        """注册核心内置 kind：perceive / cancel。"""
         self.effects.register(
             "perceive", self._effect_perceive, "记录感知观察（先记录后排队）"
         )
         self.effects.register("cancel", self._effect_cancel, "取消节点当前工作")
-        self.effects.register(
-            "activate", self._effect_activate, "请求开工（走激活闸门）"
-        )
 
     @staticmethod
     def _effect_perceive(node: EffectTarget, effect: Effect) -> EffectResult:
@@ -203,6 +207,10 @@ class SingleRuntime:
                 "observation",
                 dict(effect.data),
                 source_id=effect.source_id,
+                message_role=effect.message_role,
+                turn_id=str(
+                    effect.meta.get("turn_id", effect.meta.get("origin_turn_id", ""))
+                ),
             )
         )
         return EffectResult(
@@ -215,11 +223,6 @@ class SingleRuntime:
         canceled = await node.cancel(effect.reason or "canceled")
         return EffectResult(False, "canceled", tuple(canceled))
 
-    @staticmethod
-    def _effect_activate(node: EffectTarget, effect: Effect) -> EffectResult:
-        """请求开工；不记录新观察，由 intent 选择激活或发起闸门。"""
-        return EffectResult(True, "activate")
-
     # -- 生命周期：开关角色 ----------------------------------------------
     def _create_role_runtime(self, role_id: str) -> RoleRuntime:
         """按 `_role_runtime_class` 为角色创建节点动态外壳。"""
@@ -229,7 +232,6 @@ class SingleRuntime:
             runtime=self,
             events=self.events,
             activation_gate=self._activation_gate,
-            initiate_gate=self._initiate_gate,
             busy_policy=self._busy_policy,
             precommit_policy=self._precommit_policy,
             effect_registry=self.effects,
@@ -361,15 +363,59 @@ class SingleRuntime:
         """投递前路由；默认走插件中间件，丢弃决定终止本次投递。"""
         return await self.plugins.route(effect)
 
+    def _append_record(self, kind: str, data: dict[str, Any]) -> None:
+        """尽力记录执行事实，记录失败不改变对话机制。"""
+        try:
+            self.records.append(kind, to_jsonable(data))
+        except Exception:
+            log.exception("[%s] 执行记录失败: %s", data.get("role_id", "session"), kind)
+
+    def _record_effect(
+        self, kind: str, effect: Effect, **extra: Any
+    ) -> None:
+        """记录效果路由或处理事实。"""
+        self._append_record(
+            kind,
+            {
+                "role_id": effect.target_id,
+                "source_id": effect.source_id,
+                "target_id": effect.target_id,
+                "effect_kind": effect.kind,
+                "turn_id": str(
+                    effect.meta.get("turn_id", effect.meta.get("origin_turn_id", ""))
+                ),
+                "effect": {
+                    "data": copy.deepcopy(effect.data),
+                    "message_role": effect.message_role,
+                    "activation": effect.activation.value,
+                    "reason": effect.reason,
+                    "meta": copy.deepcopy(effect.meta),
+                },
+                **extra,
+            },
+        )
+
     async def deliver_effect(
         self, effect: Effect, *, wait: bool = True
     ) -> EffectReceipt:
         """唯一投递路径，支持路由钩子、自目标拒绝与可选结果等待。
 
         路由前后都拒绝 source==target；accepted 只表示 handler 受理，不保证激活
-        或完成。Turn 内用 wait=False 只取回执，外部 perceive/initiate 才等待结果。
+        或完成。Turn 内用 wait=False 只取回执，外部 perceive 才等待结果。
         """
+        if self._closed:
+            self._record_effect("effect_dropped", effect, reason="runtime_closed")
+            await self.events.emit(
+                EffectDropped(
+                    effect.source_id,
+                    effect.target_id,
+                    effect.kind,
+                    "runtime_closed",
+                )
+            )
+            return EffectReceipt(effect, False, "runtime_closed")
         if effect.source_id and effect.source_id == effect.target_id:
+            self._record_effect("effect_dropped", effect, reason="self_target")
             await self.events.emit(
                 EffectDropped(
                     effect.source_id,
@@ -381,6 +427,7 @@ class SingleRuntime:
             return EffectReceipt(effect, False, "self_target")
         routed = await self._route_effect(effect)
         if isinstance(routed, EffectDrop):
+            self._record_effect("effect_dropped", routed.effect, reason=routed.reason)
             await self.events.emit(
                 EffectDropped(
                     routed.effect.source_id,
@@ -391,6 +438,7 @@ class SingleRuntime:
             )
             return EffectReceipt(routed.effect, False, routed.reason)
         if routed is None:
+            self._record_effect("effect_dropped", effect, reason="route_drop")
             await self.events.emit(
                 EffectDropped(
                     effect.source_id, effect.target_id, effect.kind, "route_drop"
@@ -398,6 +446,7 @@ class SingleRuntime:
             )
             return EffectReceipt(effect, False, "route_drop")
         if routed.source_id and routed.source_id == routed.target_id:
+            self._record_effect("effect_dropped", routed, reason="self_target")
             await self.events.emit(
                 EffectDropped(
                     routed.source_id,
@@ -412,6 +461,7 @@ class SingleRuntime:
             reason = (
                 "unknown_target" if target is None else "target_disabled"
             )
+            self._record_effect("effect_dropped", routed, reason=reason)
             await self.events.emit(
                 EffectDropped(
                     routed.source_id,
@@ -421,6 +471,7 @@ class SingleRuntime:
                 )
             )
             return EffectReceipt(routed, False, reason)
+        self._record_effect("effect_sent", routed)
         await self.events.emit(
             EffectDelivered(
                 routed.source_id,
@@ -433,7 +484,14 @@ class SingleRuntime:
                 ),
             )
         )
-        return await target.receive_effect(routed, wait=wait)
+        receipt = await target.receive_effect(routed, wait=wait)
+        self._record_effect(
+            "effect_result",
+            routed,
+            accepted=receipt.accepted,
+            reason=receipt.reason,
+        )
+        return receipt
 
     async def send_effect(self, effect: Effect) -> EffectReceipt:
         """发送一条回合内 effect：只取受理回执，不等待目标回合。"""
@@ -443,11 +501,29 @@ class SingleRuntime:
         self, event: PerceivedEvent, *, inbound_checked: bool = False
     ) -> EffectReceipt:
         """按需过入站边界闸门，再构造并投递感知效果。"""
+        self._append_record(
+            "input_received",
+            {
+                "role_id": event.role_id,
+                "source_id": event.source_id,
+                "payload": copy.deepcopy(event.payload),
+                "message_role": event.message_role,
+                "activation": event.activation.value,
+                "meta": copy.deepcopy(event.meta),
+            },
+        )
         if (
             not inbound_checked
             and self._inbound_gate is not None
             and not await self._inbound_gate(event)
         ):
+            self._append_record(
+                "input_rejected",
+                {
+                    "role_id": event.role_id,
+                    "reason": "inbound_gate_rejected",
+                },
+            )
             await self.events.emit(
                 EventDropped(
                     event.role_id,
@@ -457,25 +533,25 @@ class SingleRuntime:
             )
             return EffectReceipt(
                 Effect(
-                    source_id=event.source_id or "game",
+                    source_id=event.source_id or "",
                     target_id=event.role_id,
                     kind="perceive",
                     data=dict(event.payload),
-                    intent=event.intent,
+                    message_role=event.message_role,
                     activation=event.activation,
                     meta=dict(event.meta),
                 ),
                 False,
                 "inbound_gate_rejected",
             )
-        source = event.source_id or "game"
+        source = event.source_id or ""
         return await self.deliver_effect(
             Effect(
                 source_id=source,
                 target_id=event.role_id,
                 kind="perceive",
                 data=dict(event.payload),
-                intent=event.intent,
+                message_role=event.message_role,
                 activation=event.activation,
                 meta=dict(event.meta),
             )
@@ -487,7 +563,7 @@ class SingleRuntime:
         payload: dict | None = None,
         *,
         source_id: str | None = None,
-        intent: str = REACT,
+        message_role: str = "system",
         activation: Activation = Activation.AUTO,
         meta: dict | None = None,
     ) -> TurnResult | None:
@@ -496,7 +572,7 @@ class SingleRuntime:
             role_id=role_id,
             payload=dict(payload or {}),
             source_id=source_id,
-            intent=intent,
+            message_role=message_role,
             activation=activation,
             meta=dict(meta or {}),
         )
@@ -517,29 +593,6 @@ class SingleRuntime:
                 meta={"runtime_internal": True},
             )
         )
-
-    async def initiate_role(
-        self, role_id: str, goal: str, *, meta: dict | None = None
-    ) -> TurnResult | None:
-        """让角色尝试主动发起一次回合；目标不存在或被闸门拒绝时返回 None。"""
-        role_runtime = self.get_role_runtime(role_id)
-        if role_runtime is None or not role_runtime.enabled:
-            reason = "unknown_role" if role_runtime is None else "target_disabled"
-            await self.events.emit(
-                EventDropped(role_id, reason, goal)
-            )
-            return None
-        receipt = await self.deliver_effect(
-            Effect(
-                source_id="",
-                target_id=role_id,
-                kind="activate",
-                data={"goal": goal},
-                meta={**dict(meta or {}), "runtime_internal": True},
-                intent=INITIATE,
-            )
-        )
-        return receipt.turn_result
 
     # -- 外部输入 --------------------------------------------------------
     @staticmethod
@@ -626,6 +679,10 @@ class SingleRuntime:
         """返回全部角色运行时。"""
         return list(self._runtimes.values())
 
+    def update_role_card(self, role_id: str, updates: dict) -> tuple[str, ...] | None:
+        """通过角色域统一提交卡更新。"""
+        return self.roles.update_card(role_id, updates)
+
     def get_role_view(self, role_id: str) -> RoleView | None:
         """返回角色只读视图。"""
         return self.roles.view(role_id)
@@ -640,9 +697,9 @@ class SingleRuntime:
         """返回已打开角色 id。"""
         return self.roles.ids()
 
-    def get_saved_role(self, role_id: str) -> RoleRecord:
-        """从存档读取角色记录。"""
-        return self.roles.load_saved_role(role_id)
+    def get_role_records(self, role_id: str) -> list[Record]:
+        """读取角色权威记录流。"""
+        return self.roles.records(role_id)
 
     # -- 令牌与序号 ------------------------------------------------------
     def _next_seq(self) -> int:
@@ -663,6 +720,8 @@ class SingleRuntime:
     async def wait_idle(self) -> None:
         """等待运行中回合清空；被就绪规则持留的票不算忙。"""
         while True:
+            # 让已创建的 _execute 先完成入队，避免发票后尚未 schedule 时误判空闲。
+            await asyncio.sleep(0)
             await self.plugins.wait_idle()
             runtimes = self.list_role_runtimes()
             running = [r for r in runtimes if r.current_token is not None]
@@ -677,7 +736,6 @@ class SingleRuntime:
                 and self.scheduler.idle
             ):
                 return
-            await asyncio.sleep(0)
 
     def snapshot(self) -> dict:
         """返回 runtime 的可观测快照。"""

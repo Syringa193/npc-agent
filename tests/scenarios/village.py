@@ -27,10 +27,10 @@ class VillageProvider:
         self.calls += 1
         if self.calls <= 2:
             return LLMResponse(
-                text='{"say": "我去广场看看。", "actions": [{"type": "emote", "name": "alert"}]}',
+                text='{"version": 1, "say": "我去广场看看。", "actions": [{"type": "emote", "name": "alert"}]}',
                 model="scenario",
             )
-        return LLMResponse(text='{"say": null, "actions": []}', model="scenario")
+        return LLMResponse(text='{"version": 1, "say": null, "actions": []}', model="scenario")
 
 
 async def run() -> dict:

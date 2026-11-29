@@ -3,13 +3,13 @@
 依赖方向只有上层 → 下层，role 是最内层，因此 role 与 conversation 共用的数据
 合同都定义在这里，由 conversation 反向 import。按阅读顺序分节：
 
-回合意图/身份/相位 → 历史与存档 → 消息与 LLM → 上下文块 → 上下文构建 →
+回合身份/相位 → 历史与存档 → 消息与 LLM → 上下文块 → 上下文构建 →
 工具调用 → 角色响应 → role 自产观测事件 → 回合产物 → 角色卡/策略 →
 角色更新/补丁 → 钩子载荷。
 
-RoleView 是跨层读取合同，RolePatch/RoleUpdate 是对称的写合同，RoleRecord 是共享
-存档记录；全量历史走 history_snapshot，角色卡保存声明式内容与配置，
-ContextPolicy/ToolPolicy 由 Role 派生。
+RoleView 是跨层读取合同，RolePatch/RoleUpdate 是对称的写合同；RecordStore 只保存
+调用方定义的 kind/data，角色卡、状态与历史都是记录流的投影。ContextPolicy/ToolPolicy
+由 Role 派生。
 """
 
 from __future__ import annotations
@@ -17,20 +17,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 if TYPE_CHECKING:
-    from conversation.role.role import Role
-
-# -- 回合意图 --------------------------------------------------------------
-
-REPLY = "reply"
-REACT = "react"
-INITIATE = "initiate"
-
+    from conversation.role.protocols import RoleUpdateTarget
 
 # -- 回合身份与相位 --------------------------------------------------------
 
@@ -83,33 +76,72 @@ class ResponseParseError(RoleError, ValueError):
     """模型输出不符合当前 ResponseParse 的格式合同。"""
 
 
-# -- 历史 ------------------------------------------------------------------
+# -- 记录与历史 ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Record:
+    """一条有序记录；种类与内容由调用方定义，Store 不解释。"""
+
+    seq: int
+    kind: str
+    data: Any
+
+
+class RecordStore(Protocol):
+    """按顺序保存和读取记录，不解释记录种类与内容。"""
+
+    def append(self, kind: str, data: Any) -> Record:
+        """追加一条记录并返回带序号的实际记录。"""
+        ...
+
+    def append_many(self, items: Sequence[tuple[str, Any]]) -> list[Record]:
+        """原子追加一批记录，保持调用方给出的顺序。"""
+        ...
+
+    def read(
+        self,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+        kind: str | None = None,
+    ) -> list[Record]:
+        """按序号升序读取记录，可按种类过滤。"""
+        ...
+
+
+@dataclass(frozen=True)
+class GameView:
+    """游戏为某个角色构造的当前已知快照。"""
+
+    role_id: str
+    revision: str
+    data: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """校验身份与版本，并隔离开放数据。"""
+        if not isinstance(self.role_id, str) or not self.role_id:
+            raise ValueError("GameView.role_id 必须是非空字符串")
+        if not isinstance(self.revision, str) or not self.revision:
+            raise ValueError("GameView.revision 必须是非空字符串")
+        if not isinstance(self.data, dict):
+            raise TypeError("GameView.data 必须是字典")
+        object.__setattr__(self, "data", copy.deepcopy(self.data))
 
 
 @dataclass(frozen=True)
 class HistoryEntry:
-    """带角色内单调知识序号的中立历史记录。"""
+    """角色从记录流投影出的知识条目。"""
 
     kind: str
     payload: dict[str, Any] = field(default_factory=dict)
     source_id: str | None = None
+    message_role: str = "system"
+    turn_id: str = ""
+    recorded_at: float = 0.0
+    record_id: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
     seq: int = 0
-
-
-# -- 存档记录 --------------------------------------------------------------
-
-
-ROLE_RECORD_VERSION = 7
-
-
-@dataclass
-class RoleRecord:
-    """角色存档的纯数据记录；版本与保存时间由存档实现填写。"""
-
-    version: int = ROLE_RECORD_VERSION
-    saved_at: float | None = None
-    history: list[HistoryEntry] = field(default_factory=list)
 
 
 # -- 消息与模型请求/响应 ----------------------------------------------------
@@ -138,6 +170,18 @@ class LLMRequest:
     # 原生 function calling 的工具 schema（可选）；为空则走 JSON-in-text
     tools: list[dict] | None = None
     # provider 专有请求参数；核心不解释
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class LLMRequestOptions:
+    """模型请求前 hook 可调整的参数；messages 由固定上下文管线拥有。"""
+
+    model: str = ""
+    temperature: float = 0.7
+    max_tokens: int | None = None
+    timeout_seconds: float | None = None
+    tools: list[dict] | None = None
     data: dict[str, Any] = field(default_factory=dict)
 
 
@@ -239,6 +283,7 @@ class ModelResponse:
     say: str | None
     actions: list[dict[str, Any]] = field(default_factory=list)
     effects: list[dict[str, Any]] = field(default_factory=list)
+    role_updates: list["RoleUpdate"] = field(default_factory=list)
     tool_calls: list[ToolCall] = field(default_factory=list)
     data: dict[str, Any] = field(default_factory=dict)
 
@@ -254,7 +299,6 @@ class TurnStarted:
     role_id: str
     turn_id: str
     text: str
-    intent_kind: str = "reply"
     turn_seq: int = 0
 
 
@@ -300,7 +344,7 @@ class ToolInvoked:
 
 @dataclass(frozen=True)
 class ToolCompleted:
-    """工具调用返回了结果。"""
+    """工具调用产生了最终结果，包含执行失败与超时。"""
 
     name: ClassVar[str] = "tool_completed"
     role_id: str
@@ -311,7 +355,7 @@ class ToolCompleted:
 
 @dataclass(frozen=True)
 class ToolRejected:
-    """工具调用被策略/次数/超时拒绝；不产生游戏输出。"""
+    """工具调用在策略或次数上限处被拒绝，未执行工具。"""
 
     name: ClassVar[str] = "tool_rejected"
     role_id: str
@@ -383,6 +427,7 @@ class RoleView:
     """角色跨层只读快照；由 `Role.view()` 生成。"""
 
     card: RoleCard
+    state: dict[str, Any]
     turn_count: int
 
     @property
@@ -431,13 +476,14 @@ class ToolPolicy:
 
     allowed: frozenset[str] | None = frozenset()
     max_rounds: int = 3
+    max_calls_per_round: int = 8
     timeout_seconds: float = 10.0
     # 自定义工具策略选项；核心不解释
     options: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "ToolPolicy":
-        """从 JSON 配置解析白名单、内循环轮数、超时与开放选项。"""
+        """从 JSON 配置解析白名单、轮数、单批调用上限、超时与开放选项。"""
         data = data or {}
         raw = data.get("allowed")
         allowed: frozenset[str] | None
@@ -449,10 +495,13 @@ class ToolPolicy:
             allowed = frozenset({raw})
         else:
             allowed = frozenset(str(name) for name in raw)
-        known = {"allowed", "max_rounds", "timeout_seconds"}
+        known = {"allowed", "max_rounds", "max_calls_per_round", "timeout_seconds"}
         return cls(
             allowed=allowed,
             max_rounds=max(0, int(data.get("max_rounds", 3))),
+            max_calls_per_round=max(
+                1, int(data.get("max_calls_per_round", 8))
+            ),
             timeout_seconds=max(0.1, float(data.get("timeout_seconds", 10.0))),
             options={
                 key: value for key, value in data.items() if key not in known
@@ -479,7 +528,7 @@ class RoleUpdateError(RoleError, ValueError):
     """声明式角色更新无法应用。"""
 
 
-RoleUpdateHandler = Callable[["Role", RoleUpdate], None]
+RoleUpdateHandler = Callable[["RoleUpdateTarget", RoleUpdate], None]
 
 
 @dataclass(frozen=True)
@@ -493,36 +542,82 @@ class RolePatch:
 class RoleUpdateRegistry:
     """按 kind 分发声明式角色更新，未知 kind 或 handler 异常使提交失败。
 
-    注册表属于角色提交合同；handler 在 Role.apply 的同步临界区内执行，插件
-    只能注册同步更新，异步准备工作必须提前放到 ResultRouter。
+    注册表属于角色提交合同；handler 只接收 RoleUpdateTarget，在 Role.apply 的
+    同步临界区内执行。插件只能注册同步更新，异步准备工作必须提前放到 ResultRouter。
     """
 
     def __init__(self) -> None:
         """创建空的角色更新表。"""
         self._handlers: dict[str, RoleUpdateHandler] = {}
+        self._schemas: dict[str, dict[str, Any]] = {}
+        self._declarable: set[str] = set()
 
     def register(
         self,
         kind: str,
         handler: RoleUpdateHandler,
+        *,
+        schema: dict[str, Any] | None = None,
+        declarable: bool = False,
     ) -> Callable[[], None]:
-        """注册一个角色更新处理器，返回撤销函数。"""
+        """注册角色更新处理器与可选模型声明元数据。"""
         if not kind:
             raise ValueError("角色更新 kind 不能为空")
         previous = self._handlers.get(kind)
+        previous_schema = self._schemas.get(kind)
+        previous_declarable = kind in self._declarable
         self._handlers[kind] = handler
+        if schema is None:
+            self._schemas.pop(kind, None)
+        else:
+            self._schemas[kind] = copy.deepcopy(schema)
+        if declarable:
+            self._declarable.add(kind)
+        else:
+            self._declarable.discard(kind)
 
         def remove() -> None:
-            """撤销本次注册并恢复旧处理器。"""
+            """撤销本次注册并恢复全部元数据。"""
             if self._handlers.get(kind) is handler:
                 if previous is None:
                     self._handlers.pop(kind, None)
                 else:
                     self._handlers[kind] = previous
+                if previous_schema is None:
+                    self._schemas.pop(kind, None)
+                else:
+                    self._schemas[kind] = previous_schema
+                if previous_declarable:
+                    self._declarable.add(kind)
+                else:
+                    self._declarable.discard(kind)
 
         return remove
 
-    def apply_all(self, role: "Role", updates: tuple[RoleUpdate, ...]) -> None:
+    def declarable_kinds(self) -> tuple[str, ...]:
+        """返回允许模型声明的更新种类。"""
+        return tuple(sorted(self._declarable))
+
+    def schemas(self) -> dict[str, dict[str, Any]]:
+        """返回允许模型声明的更新 schema。"""
+        return {
+            kind: copy.deepcopy(self._schemas.get(kind, {"type": "object"}))
+            for kind in sorted(self._declarable)
+        }
+
+    def parse_declarable(self, item: dict[str, Any]) -> RoleUpdate:
+        """解析模型声明，拒绝未开放或形状非法的更新。"""
+        if not isinstance(item, dict):
+            raise RoleUpdateError("角色更新必须是对象")
+        kind = item.get("kind")
+        data = item.get("data", {})
+        if kind not in self._declarable:
+            raise RoleUpdateError(f"未知模型角色更新: {kind}")
+        if not isinstance(data, dict):
+            raise RoleUpdateError("角色更新 data 必须是对象")
+        return RoleUpdate(str(kind), copy.deepcopy(data))
+
+    def apply_all(self, role: "RoleUpdateTarget", updates: tuple[RoleUpdate, ...]) -> None:
         """依次同步应用更新；未知 kind、异步 handler 或异常直接抛出。
 
         提交点不能等待协程，否则无法保证卡、历史与 seq 的整体回滚；发现异步
@@ -545,19 +640,28 @@ class RoleUpdateRegistry:
         return tuple(sorted(self._handlers))
 
 
+UPDATE_CARD = "update_card"
+REPLACE_STATE = "replace_state"
+
+
 def default_role_update_registry() -> RoleUpdateRegistry:
-    """创建默认注册表，只开放角色卡白名单更新。
+    """创建默认注册表，只开放角色卡与私有状态更新。
 
     其它角色域命令由装配方通过 PluginAPI.register_role_update 显式注册，
     核心不替插件预设业务更新种类。
     """
     registry = RoleUpdateRegistry()
 
-    def update_card(role: "Role", update: RoleUpdate) -> None:
+    def update_card(role: "RoleUpdateTarget", update: RoleUpdate) -> None:
         """把更新载荷交给角色域白名单接口。"""
         role.update_card(dict(update.data))
 
-    registry.register("update_card", update_card)
+    def replace_state(role: "RoleUpdateTarget", update: RoleUpdate) -> None:
+        """把完整下一状态交给角色域。"""
+        role.replace_state(dict(update.data["state"]))
+
+    registry.register(UPDATE_CARD, update_card)
+    registry.register(REPLACE_STATE, replace_state)
     return registry
 
 
@@ -566,10 +670,9 @@ def default_role_update_registry() -> RoleUpdateRegistry:
 
 @dataclass(frozen=True)
 class RoleHookContext:
-    """角色钩子的回合身份：令牌与意图。"""
+    """角色钩子的回合身份：只暴露回合令牌。"""
 
     token: TurnToken
-    intent_kind: str
 
     @property
     def role_id(self) -> str:
@@ -587,10 +690,9 @@ class ResultRouteContext:
     """Role 层路由模型结果时可读取的完整只读上下文。"""
 
     token: TurnToken
-    intent_kind: str
     trigger: dict[str, Any]
     role_view: RoleView
-    game_view: dict[str, Any] | None
+    game_view: GameView | None
     context_build: ContextBuild
     # 自定义上下文/路由扩展；由 ContextBuild.data 透传
     data: dict[str, Any] = field(default_factory=dict)

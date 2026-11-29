@@ -2,59 +2,71 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar
 
-from conversation.role.types import HistoryEntry, LLMRequest, LLMResponse
+from conversation.role.store.record_store import MemoryRecordStore
+from conversation.role.types import LLMRequest, LLMResponse
 from studio.project import StudioProject
-from studio.engine import MemoryRoleStore, StudioRuntime, open_runtime
-from studio.recorder import EventRecorder
+from studio.engine import StudioRuntime, open_runtime
+from studio.game import StudioAdapter
+from studio.recorder import to_jsonable
 from studio.providers import ConfiguredProvider
 from studio.templates import make_template
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
-class MemoryRoleStoreTests(unittest.TestCase):
-    """Studio 内存存储与角色历史之间的复制隔离。"""
+class MemoryRecordStoreTests(unittest.TestCase):
+    """内存记录存储的顺序与复制隔离。"""
 
-    def test_load_and_save_deep_copy_history(self):
-        """保存和读取都不会共享 HistoryEntry 或嵌套 payload。"""
-        store = MemoryRoleStore()
-        entry = HistoryEntry("observation", {"nested": {"value": 1}}, seq=1)
-        store.save("x", [entry])
-        entry.payload["nested"]["value"] = 2
-        loaded = store.load("x")
-        self.assertEqual(loaded.history[0].payload["nested"]["value"], 1)
-        loaded.history[0].payload["nested"]["value"] = 3
-        self.assertEqual(store.load("x").history[0].payload["nested"]["value"], 1)
+    def test_append_and_read_are_deep_copies(self):
+        """保存和读取都不会共享嵌套 data。"""
+        store = MemoryRecordStore()
+        data = {"nested": {"value": 1}}
+        record = store.append("custom", data)
+        data["nested"]["value"] = 2
+        loaded = store.read()
+        self.assertEqual(record.seq, 1)
+        self.assertEqual(loaded[0].data["nested"]["value"], 1)
+        loaded[0].data["nested"]["value"] = 3
+        self.assertEqual(store.read()[0].data["nested"]["value"], 1)
 
 
-class EventRecorderTests(unittest.TestCase):
-    """事件追踪快照与内部缓冲隔离。"""
+class StudioAdapterViewTests(unittest.TestCase):
+    """混合角色视图的公开投影与私有记忆上下文。"""
 
-    def test_since_and_snapshot_are_deep_copies(self):
-        """调用方修改事件嵌套数据不能污染记录器。"""
-        recorder = EventRecorder()
-
-        @dataclass
-        class Event:
-            """带稳定名称的测试事件。"""
-
-            name: ClassVar[str] = "test_event"
-            data: dict = field(default_factory=lambda: {"nested": {"value": 1}})
-
-        recorder.record(Event())
-        snapshot = recorder.snapshot()
-        snapshot[0]["data"]["data"]["nested"]["value"] = 2
-        self.assertEqual(
-            recorder.snapshot()[0]["data"]["data"]["nested"]["value"], 1
+    def test_mixed_view_merges_fields_and_filters_secrets(self):
+        """平面字段与 _memory 合并，秘密只进入显式记忆上下文。"""
+        adapter = StudioAdapter(
+            role_views={
+                "lin": {
+                    "location": "square",
+                    "_memory": {
+                        "mood": {"value": "calm"},
+                        "secrets": [{"text": "secret"}],
+                    },
+                }
+            }
         )
-        sliced = recorder.since(0)
-        sliced[0]["name"] = "changed"
-        self.assertEqual(recorder.snapshot()[0]["name"], "test_event")
+        public = adapter.get_role_view("lin")
+        self.assertEqual(public.data["location"], "square")
+        self.assertEqual(public.data["mood"], {"value": "calm"})
+        self.assertNotIn("secrets", public.data)
+        self.assertIn("secrets", adapter.memory_view("lin"))
+
+
+class JsonableTests(unittest.TestCase):
+    """记录投影保持 JSON 形状与副本隔离。"""
+
+    def test_nested_values_are_converted_without_mutation(self):
+        """元组与自定义对象转成 JSON 值，原对象不被修改。"""
+        value = {"nested": (1, 2)}
+        projected = to_jsonable(value)
+        self.assertEqual(projected, {"nested": [1, 2]})
+        projected["nested"].append(3)
+        self.assertEqual(value, {"nested": (1, 2)})
 
 
 class ConfiguredProviderTests(unittest.IsolatedAsyncioTestCase):
@@ -98,7 +110,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snapshot["outputs"][0]["action_type"], "Say")
             event_names = {event["name"] for event in result["events"]}
             self.assertIn("turn_completed", event_names)
-            self.assertIn("action_executed", event_names)
+            self.assertIn("action_result", event_names)
             self.assertNotIn("output_dispatch_failed", event_names)
             self.assertNotIn("compensation_needed", event_names)
             self.assertEqual(len(runtime.provider.requests), 1)
@@ -130,7 +142,42 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await runtime.update_role("lin", {"persona": "新的记者人设"})
             exported = await runtime.export_state()
             self.assertEqual(runtime.project.role_map()["lin"].persona, "新的记者人设")
-            self.assertTrue(exported["histories"]["lin"])
+            self.assertTrue(exported["records"]["lin"])
+        finally:
+            await runtime.stop()
+
+    async def test_records_restore_submissions_and_outputs_on_restart(self) -> None:
+        """同一记录目录重启后恢复提交摘要与输出投影。"""
+        with tempfile.TemporaryDirectory() as directory:
+            first = open_runtime(EXAMPLES / "story.json", save_dir=directory)
+            await first.start()
+            await first.submit("lin", "hello")
+            await first.stop()
+
+            second = open_runtime(EXAMPLES / "story.json", save_dir=directory)
+            await second.start()
+            try:
+                snapshot = second.snapshot()
+                self.assertTrue(snapshot["outputs"])
+                self.assertTrue(snapshot["submissions"])
+                self.assertEqual(snapshot["submissions"][0]["status"], "completed")
+            finally:
+                await second.stop()
+
+    async def test_role_dictionary_updates_merge_project_and_live_card(self) -> None:
+        """字典字段更新在项目定义与活角色卡之间保持相同合并语义。"""
+        runtime = open_runtime(EXAMPLES / "story.json")
+        await runtime.start()
+        try:
+            before = runtime.project.role_map()["lin"].data
+            await runtime.update_role("lin", {"data": {"review_key": "new"}})
+            self.assertEqual(
+                runtime.project.role_map()["lin"].data["review_key"], "new"
+            )
+            for key, value in before.items():
+                self.assertEqual(runtime.project.role_map()["lin"].data[key], value)
+            card = runtime._session.get_role_view("lin").card
+            self.assertEqual(card.data["review_key"], "new")
         finally:
             await runtime.stop()
 
@@ -158,7 +205,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             snapshot = runtime.snapshot()
             self.assertEqual(snapshot["outputs"], [])
             self.assertEqual(snapshot["submissions"], [])
-            self.assertEqual(snapshot["events"], [])
+            self.assertTrue(
+                snapshot["events"]
+                and all(
+                    event["name"] == "role_opened"
+                    for event in snapshot["events"]
+                )
+            )
         finally:
             await runtime.stop()
 

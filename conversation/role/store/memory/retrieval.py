@@ -57,6 +57,8 @@ def summarize_records(
     秘密和旧摘要不参与候选；只取重要事件/承诺，并将 audience 求交集，交集为空
     时放弃摘要。结果写回 store，避免摘要扩大原记录的可见范围。
     """
+    if limit <= 0 or max_chars <= 0:
+        return None
     records = [
         record
         for record in store.for_role(role_id)

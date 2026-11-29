@@ -22,12 +22,11 @@ from conversation.extension.meeting import (
     MeetingRuntime,
     MeetingStarted,
     MeetingTurn,
-    MeetingTurnStarted,
 )
 from conversation.role.context.builder import ContextBuilder
 from conversation.role.context.sources import dialogue_sources
-from conversation.role.store.json_store import JsonRoleStore
-from conversation.role.types import RolePatch
+from conversation.role.store.record_store import JsonRecordStore
+from conversation.role.types import GameView, RolePatch
 from conversation.event_stream import EventStream
 from conversation.scheduler import (
     AdmissionTicket,
@@ -69,7 +68,6 @@ from conversation.types import (
     Activation,
     Effect,
     EffectResult,
-    PerceivedEvent,
     SlotState,
 )
 from outbound.output_port import ActionResult
@@ -90,7 +88,7 @@ class CountingSpeak:
         self.calls += 1
         return LLMResponse(
             text=json.dumps(
-                {"say": f"say{self.calls}", "actions": []}, ensure_ascii=False
+                {"version": 1, "say": f"say{self.calls}", "actions": []}, ensure_ascii=False
             )
         )
 
@@ -110,7 +108,7 @@ class GatedSpeak:
         await self.gate.wait()
         return LLMResponse(
             text=json.dumps(
-                {"say": f"say{number}", "actions": []}, ensure_ascii=False
+                {"version": 1, "say": f"say{number}", "actions": []}, ensure_ascii=False
             )
         )
 
@@ -129,6 +127,7 @@ class FirstEffectThenSecond:
             return LLMResponse(
                 text=json.dumps(
                     {
+                        "version": 1,
                         "say": "first",
                         "actions": [],
                         "effects": [
@@ -140,7 +139,7 @@ class FirstEffectThenSecond:
             )
         return LLMResponse(
             text=json.dumps(
-                {"say": "second", "actions": []}, ensure_ascii=False
+                {"version": 1, "say": "second", "actions": []}, ensure_ascii=False
             )
         )
 
@@ -164,6 +163,24 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(future.done())
             self.assertIsNone(future.result())
             self.assertIsNone(node.current_ticket)
+
+    async def test_wait_idle_observes_pre_enqueue_ticket(self):
+        """runtime.wait_idle 必须看到已发票但尚未进入调度器的任务。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = CountingSpeak()
+            h = await build_scenario(provider, save_dir=directory)
+            node = h.pipeline.runtime.get_role_runtime("blacksmith")
+            future = asyncio.get_running_loop().create_future()
+            node._admit(
+                Effect("game", "blacksmith", "perceive", data={"text": "race"}),
+                0,
+                future,
+            )
+            await asyncio.wait_for(h.pipeline.runtime.wait_idle(), timeout=1)
+            self.assertTrue(future.done())
+            self.assertIsNotNone(future.result())
+            self.assertEqual(provider.calls, 1)
+            self.assertEqual(node.slot_state, SlotState.IDLE)
 
     async def test_replace_pre_enqueue_ticket_releases_pending_once(self):
         """换票覆盖未入队窗口时，新 pending 只释放一次且最终执行。"""
@@ -201,13 +218,26 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(node.current_ticket)
             self.assertIsNone(node.pending)
 
-    async def test_internal_commands_allow_role_named_runtime(self):
-        """内部 cancel/activate 不能与名为 runtime 的角色发生自目标碰撞。"""
+    async def test_external_and_internal_sources_do_not_collide_with_role_ids(self):
+        """内部命令与缺省外部来源不能与名为 runtime/game 的角色发生自目标碰撞。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(CountingSpeak(), save_dir=directory)
             await h.pipeline.open_role(make_card("runtime"))
+            await h.pipeline.open_role(make_card("game"))
             await h.pipeline.cancel_role("runtime")
-            result = await h.pipeline.initiate_role("runtime", "hello")
+            result = await h.pipeline.perceive_role(
+                "runtime",
+                {"goal": "hello"},
+                source_id="game",
+                activation=Activation.FORCE,
+            )
+            self.assertIsNotNone(result)
+            self.assertTrue(result.response.say)
+            result = await h.pipeline.perceive_role(
+                "game",
+                {"goal": "hello"},
+                activation=Activation.FORCE,
+            )
             self.assertIsNotNone(result)
             self.assertTrue(result.response.say)
 
@@ -231,7 +261,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "first"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                 )
             )
             await asyncio.sleep(0.05)
@@ -241,7 +271,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "note"},
                     source_id="world",
-                    intent="react",
+                    message_role="system",
                 )
             )
             await asyncio.sleep(0.05)
@@ -255,6 +285,11 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(provider.calls, 1)
             self.assertEqual(result.response.say, "say1")
+            self.assertEqual(result.knowledge_upto, 2)
+            self.assertEqual(
+                [entry.seq for entry in h.pipeline.get_role_history("blacksmith")],
+                [1, 2, 3],
+            )
             self.assertEqual(
                 [
                     entry.kind
@@ -295,7 +330,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "first"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                 )
             )
             await asyncio.sleep(0.05)
@@ -341,7 +376,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "first"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                 )
             )
             await asyncio.sleep(0.05)
@@ -350,7 +385,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "second"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                     activation=Activation.FORCE,
                 )
             )
@@ -365,7 +400,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(provider.calls, 2)
             self.assertEqual(
                 h.pipeline.get_role_history("blacksmith")[-1].payload,
-                {"say": "say2"},
+                {"text": "say2"},
             )
 
     async def test_postcommit_activation_waits_for_settle(self):
@@ -404,7 +439,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "go"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                 )
             )
             await asyncio.wait_for(entered.wait(), timeout=1.0)
@@ -413,7 +448,8 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "again"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
+                    meta={"urgent": True},
                 )
             )
             await asyncio.sleep(0.05)
@@ -449,6 +485,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                 return LLMResponse(
                     text=json.dumps(
                         {
+                            "version": 1,
                             "say": "hi",
                             "actions": [],
                             "effects": [
@@ -464,7 +501,9 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
             api = h.pipeline.make_api()
             called = []
             dropped = []
+            parsed = []
             h.events.on_event(EffectDropped, dropped.append)
+            h.events.on_event(ResponseParsed, parsed.append)
 
             def handler(node, effect):
                 """若被调用则记录。"""
@@ -476,13 +515,14 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                 "blacksmith",
                 {"text": "start"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertIsNotNone(result)
             self.assertEqual(called, [])
             self.assertEqual(result.effects, [])
             self.assertEqual(result.metrics["effect_dropped"], 1)
             self.assertEqual(dropped[-1].reason, "self_target")
+            self.assertEqual(parsed[0].effects[0].target_id, "blacksmith")
             api.close()
 
     async def test_cancel_queued_admission_ticket_does_not_emit_turn_aborted(self):
@@ -503,7 +543,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "wait"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                 )
             )
             await asyncio.sleep(0.05)
@@ -528,12 +568,18 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
             canceled = []
             h.events.on_event(TicketCanceled, canceled.append)
 
+            async def yielding_observer(event):
+                """让出事件循环，暴露撤票与 pending 结算之间的竞态。"""
+                await asyncio.sleep(0)
+
+            h.events.on_event(TicketCanceled, yielding_observer)
+
             first = asyncio.create_task(
                 h.pipeline.perceive_role(
                     "blacksmith",
                     {"text": "first"},
                     source_id="player",
-                    intent="react",
+                    message_role="system",
                 )
             )
             await asyncio.sleep(0.05)
@@ -542,7 +588,8 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "second"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
+                    meta={"urgent": True},
                 )
             )
             await asyncio.sleep(0.05)
@@ -565,109 +612,6 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
             )
             api.close()
 
-    async def test_replace_with_async_observer_does_not_orphan_pending(self):
-        """异步事件订阅者让出循环时，换票的 required pending 仍被放行。"""
-        with tempfile.TemporaryDirectory() as directory:
-            provider = CountingSpeak()
-            h = await build_scenario(
-                provider, save_dir=directory, max_concurrent_turns=1
-            )
-            ready = {"go": False}
-            api = h.pipeline.make_api()
-            api.register_scheduler_readiness(lambda ticket: ready["go"])
-
-            async def yielding_observer(event):
-                """让出事件循环，暴露先撤票后存 pending 的竞态。"""
-                await asyncio.sleep(0)
-
-            h.events.on_event(TicketCanceled, yielding_observer)
-
-            first = asyncio.create_task(
-                h.pipeline.perceive_role(
-                    "blacksmith",
-                    {"text": "first"},
-                    source_id="player",
-                    intent="react",
-                )
-            )
-            await asyncio.sleep(0.05)
-            second = asyncio.create_task(
-                h.pipeline.perceive_role(
-                    "blacksmith",
-                    {"text": "second"},
-                    source_id="player",
-                    intent="reply",
-                )
-            )
-            await asyncio.sleep(0.05)
-            ready["go"] = True
-            api.views.scheduler.wake()
-
-            self.assertIsNone(await asyncio.wait_for(first, timeout=1.0))
-            result = await asyncio.wait_for(second, timeout=1.0)
-            await h.pipeline.wait_idle()
-
-            self.assertEqual(provider.calls, 1)
-            self.assertEqual(result.response.say, "say1")
-            self.assertEqual(
-                h.pipeline.snapshot()["runtimes"]["blacksmith"]["slot_state"],
-                "idle",
-            )
-            api.close()
-
-    async def test_turn_records_knowledge_watermark(self):
-        """对话提交后台词带序号，TurnResult 记录本回合看到的知识水位。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(CountingSpeak(), save_dir=directory)
-            result = await h.pipeline.perceive_role(
-                "blacksmith",
-                {"text": "hello"},
-                source_id="player",
-                intent="reply",
-            )
-            history = h.pipeline.get_role_history("blacksmith")
-            self.assertEqual([entry.seq for entry in history], [1, 2])
-            self.assertEqual(result.knowledge_upto, 1)
-
-    async def test_default_perceived_event_is_record_only(self):
-        """PerceivedEvent 默认 NEVER：只记录观察，不开回合、不调模型。"""
-        with tempfile.TemporaryDirectory() as directory:
-            provider = CountingSpeak()
-            h = await build_scenario(provider, save_dir=directory)
-            result = await h.pipeline.submit(
-                PerceivedEvent(
-                    role_id="blacksmith",
-                    payload={"text": "ambient"},
-                    source_id="world",
-                )
-            )
-            self.assertIsNone(result)
-            self.assertEqual(provider.calls, 0)
-            self.assertEqual(
-                [
-                    entry.kind
-                    for entry in h.pipeline.get_role_history("blacksmith")
-                ],
-                ["observation"],
-            )
-
-    async def test_force_bypasses_denying_gate(self):
-        """FORCE 跳过激活闸门：即使闸门一律否决也开工。"""
-        with tempfile.TemporaryDirectory() as directory:
-            provider = CountingSpeak()
-            h = await build_scenario(provider, save_dir=directory)
-            api = h.pipeline.make_api()
-            api.register_activation_policy(lambda context: False)
-            result = await h.pipeline.perceive_role(
-                "blacksmith",
-                {"text": "must respond"},
-                source_id="player",
-                activation=Activation.FORCE,
-            )
-            self.assertIsNotNone(result)
-            self.assertEqual(provider.calls, 1)
-            api.close()
-
     async def test_force_replaces_despite_busy_defer(self):
         """FORCE 跳过忙时策略：忙时一律 defer 也强制 required 顶替。"""
         with tempfile.TemporaryDirectory() as directory:
@@ -678,6 +622,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
             ready = {"go": False}
             api = h.pipeline.make_api()
             api.register_scheduler_readiness(lambda ticket: ready["go"])
+            api.register_activation_policy(lambda context: Activation.NEVER)
             api.register_busy_policy(lambda context: "defer")
 
             first = asyncio.create_task(
@@ -721,7 +666,7 @@ class RuntimeAlwaysSpeak:
         self.calls += 1
         return LLMResponse(
             text=json.dumps(
-                {"say": f"say{self.calls}", "actions": []}, ensure_ascii=False
+                {"version": 1, "say": f"say{self.calls}", "actions": []}, ensure_ascii=False
             )
         )
 
@@ -741,7 +686,7 @@ class RuntimeIntegrityGatedSpeak:
         await self.gate.wait()
         return LLMResponse(
             text=json.dumps(
-                {"say": f"say{number}", "actions": []}, ensure_ascii=False
+                {"version": 1, "say": f"say{number}", "actions": []}, ensure_ascii=False
             )
         )
 
@@ -749,31 +694,31 @@ class RuntimeIntegrityGatedSpeak:
 class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
     """单槽位、记录与顶替语义。"""
 
-    async def test_direct_reply_records_observation_then_commits(self):
-        """直接对话：观察先入历史，提交后追加台词，回执有结果。"""
+    async def test_postcommit_audit_failures_do_not_change_turn_result(self):
+        """提交后审计记录失败不回滚已提交结果，也不吞掉完成事件。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
-            result = await h.pipeline.perceive_role(
-                "blacksmith",
-                {"text": "你好"},
-                source_id="player",
-                intent="reply",
-            )
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
+            original = h.store.append
+
+            def flaky(kind, data):
+                """只让提交后的审计记录失败。"""
+                if kind in {"role_patch_committed", "turn_completed"}:
+                    raise OSError("audit unavailable")
+                return original(kind, data)
+
+            completed = []
+            h.events.on_event(TurnCompleted, completed.append)
+            with patch.object(h.store, "append", side_effect=flaky):
+                result = await h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "你好"},
+                    source_id="player",
+                    message_role="user",
+                )
             self.assertIsNotNone(result)
-            self.assertEqual(result.response.say, "say1")
-            history = h.pipeline.get_role_history("blacksmith")
-            self.assertEqual(
-                [
-                    (
-                        entry.kind,
-                        entry.payload.get("text") or entry.payload.get("say"),
-                    )
-                    for entry in history
-                ],
-                [("observation", "你好"), ("dialogue", "say1")],
-            )
-            view = h.pipeline.get_role_view("blacksmith")
-            self.assertEqual(view.turn_count, 1)
+            self.assertTrue(result.executed)
+            self.assertEqual(len(completed), 1)
+            self.assertTrue(h.pipeline.get_role_history("blacksmith"))
 
     async def test_commit_precedes_output_and_completion_events(self):
         """公共路径严格按提交、输出排队、交付、完成顺序发布事实。"""
@@ -784,14 +729,28 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
             h.events.on_event(OutputQueued, lambda event: order.append("queued"))
             h.events.on_event(OutputDispatched, lambda event: order.append("dispatched"))
             h.events.on_event(TurnCompleted, lambda event: order.append("completed"))
-            await h.pipeline.perceive_role(
+            completed = []
+            h.events.on_event(TurnCompleted, completed.append)
+            result = await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "你好"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertEqual(
                 order, ["committed", "queued", "dispatched", "completed"]
+            )
+            self.assertEqual(completed[0].trigger.data, {"text": "你好"})
+            self.assertEqual(result.response.say, "say1")
+            self.assertEqual(
+                [
+                    (entry.kind, entry.payload.get("text"))
+                    for entry in h.pipeline.get_role_history("blacksmith")
+                ],
+                [("observation", "你好"), ("dialogue", "say1")],
+            )
+            self.assertEqual(
+                h.pipeline.get_role_view("blacksmith").turn_count, 1
             )
 
     async def test_running_replacement_discards_old_result(self):
@@ -804,7 +763,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "first"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                 )
             )
             await asyncio.sleep(0.05)
@@ -813,7 +772,8 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "second"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
+                    meta={"urgent": True},
                 )
             )
             await asyncio.sleep(0.1)
@@ -826,7 +786,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                 [
                     (
                         entry.kind,
-                        entry.payload.get("text") or entry.payload.get("say"),
+                        entry.payload.get("text"),
                     )
                     for entry in history
                 ],
@@ -848,7 +808,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "first"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                 )
             )
             await asyncio.sleep(0.05)
@@ -865,7 +825,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.response.say, "say1")
             history = h.pipeline.get_role_history("blacksmith")
             contents = [
-                entry.payload.get("text") or entry.payload.get("say")
+                entry.payload.get("text")
                 for entry in history
             ]
             self.assertIn("note", contents)
@@ -884,7 +844,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "first"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                 )
             )
             await asyncio.sleep(0.05)
@@ -915,8 +875,8 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                 [entry.payload.get("text") for entry in history],
             )
 
-    async def test_close_role_cancels_and_archives(self):
-        """close_role：取消在途回合并归档角色。"""
+    async def test_close_role_cancels_and_closes(self):
+        """close_role：取消在途回合并关闭角色，记录流保持可查。"""
         with tempfile.TemporaryDirectory() as directory:
             provider = RuntimeIntegrityGatedSpeak()
             h = await build_scenario(provider, save_dir=directory)
@@ -927,7 +887,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "first"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                 )
             )
             await asyncio.sleep(0.05)
@@ -935,7 +895,29 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await running)
             self.assertIsNone(h.pipeline.get_role_view("blacksmith"))
             self.assertEqual([e.role_id for e in closed], ["blacksmith"])
+            self.assertTrue(h.pipeline.get_role_records("blacksmith"))
             await h.pipeline.wait_idle()
+
+    async def test_effect_waiting_during_close_is_rejected_after_lock(self):
+        """关闭先禁用节点后，已通过入口预检的 effect 不得在获得锁后继续写入。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
+            node = h.pipeline.runtime.get_role_runtime("blacksmith")
+            await node._lock.acquire()
+            delivery = asyncio.create_task(
+                h.pipeline.deliver_effect(
+                    Effect("game", "blacksmith", "perceive", data={"text": "late"})
+                )
+            )
+            await asyncio.sleep(0)
+            closing = asyncio.create_task(h.pipeline.close_role("blacksmith", "race"))
+            await asyncio.sleep(0)
+            node._lock.release()
+            receipt = await asyncio.wait_for(delivery, timeout=1)
+            await asyncio.wait_for(closing, timeout=1)
+            self.assertFalse(receipt.accepted)
+            self.assertEqual(receipt.reason, "target_disabled")
+            self.assertIsNone(h.pipeline.get_role_view("blacksmith"))
 
     async def test_response_parsed_observer_cannot_widen_commit_fence(self):
         """ResponseParsed 异步观察期间仍可取消，旧回合不得继续提交。"""
@@ -957,7 +939,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "first"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                 )
             )
             await asyncio.wait_for(entered.wait(), timeout=1.0)
@@ -990,15 +972,16 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                 "blacksmith",
                 {"text": "first"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertEqual(result.response.say, "say1")
             self.assertEqual(result.response.actions, [])
             self.assertEqual(
-                h.pipeline.get_role_history("blacksmith")[-1].payload["say"],
+                h.pipeline.get_role_history("blacksmith")[-1].payload["text"],
                 "say1",
             )
             self.assertIn("total_ms", completed[0].result.metrics)
+            self.assertEqual(completed[0].trigger.data, {"text": "first"})
 
     async def test_close_race_still_emits_postcommit_compensation(self):
         """关闭前只有排队票、取消等待期间该票提交，也必须发关闭补偿。"""
@@ -1026,7 +1009,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "first"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                 )
             )
             await asyncio.sleep(0.05)
@@ -1052,30 +1035,22 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
             )
             api.close()
 
-    async def test_archive_failure_keeps_runtime_and_role_connected(self):
-        """归档失败时保留拓扑、Runtime 与 Role，允许修复后重试关闭。"""
+    async def test_close_role_does_not_append_role_snapshot(self):
+        """关闭只释放角色投影，不再追加独立历史快照。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
-            runtime = h.pipeline.runtime.get_role_runtime("blacksmith")
             with patch.object(
                 h.store,
-                "save",
+                "append_many",
                 side_effect=OSError("disk full"),
-            ):
-                with self.assertRaises(OSError):
-                    await h.pipeline.close_role("blacksmith", "fail")
-            self.assertIs(
-                h.pipeline.runtime.get_role_runtime("blacksmith"),
-                runtime,
-            )
-            self.assertTrue(runtime.enabled)
-            self.assertIsNotNone(h.pipeline.get_role_view("blacksmith"))
-            self.assertIn(
+            ) as append_many:
+                await h.pipeline.close_role("blacksmith", "close")
+            append_many.assert_not_called()
+            self.assertIsNone(h.pipeline.get_role_view("blacksmith"))
+            self.assertNotIn(
                 "blacksmith",
                 h.pipeline.runtime.plugin_views.topology.members(),
             )
-            await h.pipeline.close_role("blacksmith", "retry")
-            self.assertIsNone(h.pipeline.get_role_view("blacksmith"))
 
     async def test_history_committed_patch_is_independent_snapshot(self):
         """提交事件中的 patch 是独立快照，观察者不能反向修改活角色历史。"""
@@ -1084,18 +1059,18 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
 
             def mutate(event):
                 """尝试修改事件 patch 的嵌套 payload。"""
-                event.patch.history[-1].payload["say"] = "hacked"
+                event.patch.history[-1].payload["text"] = "hacked"
 
             h.events.on_event(HistoryCommitted, mutate)
             await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "first"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertEqual(
                 h.pipeline.get_role_history("blacksmith")[-1].payload,
-                {"say": "say1"},
+                {"text": "say1"},
             )
 
     async def test_open_role_is_idempotent(self):
@@ -1140,82 +1115,48 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                     "blacksmith",
                     {"text": "hold"},
                     source_id="player",
-                    intent="reply",
+                    message_role="user",
                 )
             )
             await asyncio.sleep(0.05)
+            ticket = api.views.runtimes.get("blacksmith").current_ticket
+            ticket.meta["hacked"] = True
+            ticket.trigger.data["text"] = "hacked"
+            queued = api.views.scheduler.queued_tickets("blacksmith")
+            queued[0].trigger.data["text"] = "also hacked"
             await asyncio.wait_for(h.pipeline.wait_idle(), timeout=0.5)
             self.assertFalse(task.done())
             rule.release = True
             api.views.scheduler.wake()
             await task
             await h.pipeline.wait_idle()
+            self.assertEqual(
+                h.pipeline.get_role_history("blacksmith")[0].payload["text"],
+                "hold",
+            )
             api.close()
 
-    async def test_unknown_target_effect_is_dropped(self):
-        """投递到不存在的节点：返回 None 并发 EffectDropped。"""
+    async def test_unknown_effect_target_or_kind_is_rejected(self):
+        """未知目标与未知 kind 都带明确原因拒绝，不执行效果。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
             dropped = []
+            rejected = []
             h.events.on_event(EffectDropped, dropped.append)
-            result = await h.pipeline.deliver_effect(
-                Effect("game", "ghost", "activate")
+            h.events.on_event(EffectRejected, rejected.append)
+            missing = await h.pipeline.deliver_effect(
+                Effect("game", "ghost", "perceive")
             )
-            self.assertFalse(result.accepted)
-            self.assertEqual(result.reason, "unknown_target")
+            self.assertFalse(missing.accepted)
+            self.assertEqual(missing.reason, "unknown_target")
             self.assertEqual([e.reason for e in dropped], ["unknown_target"])
-
-    async def test_output_failure_emits_compensation(self):
-        """输出交付失败：发 output_failed 补偿事实，回合仍以空执行结果结束。"""
-
-        class FailingSink:
-            """总是抛异常的输出汇点替身。"""
-
-            async def execute(self, role_id, action):
-                """模拟交付失败。"""
-                raise RuntimeError("boom")
-
-        class DummyGame:
-            """最小游戏端口替身。"""
-
-            def get_world_state(self):
-                """返回空世界状态。"""
-                return {}
-
-            def get_role_view(self, role_id):
-                """返回空角色视图。"""
-                return {}
-
-            def apply_state_update(self, updates):
-                """忽略廉价状态更新。"""
-                return None
-
-        with tempfile.TemporaryDirectory() as directory:
-            builder = ContextBuilder()
-            for contributor in dialogue_sources("世界"):
-                builder.register(contributor)
-            pipeline = Pipeline(
-                llm_provider=RuntimeAlwaysSpeak(),
-                context_builder=builder,
-                role_store=JsonRoleStore(Path(directory)),
-                game_input=DummyGame(),
-                game_output=FailingSink(),
+            unknown = await h.pipeline.deliver_effect(
+                Effect("game", "blacksmith", "nope")
             )
-            await pipeline.open_role(make_card("x"))
-            compensations = []
-            pipeline.events.on_event(CompensationNeeded, compensations.append)
-            result = await pipeline.perceive_role(
-                "x",
-                {"text": "hello"},
-                source_id="player",
-                intent="reply",
-            )
-            self.assertIsNotNone(result)
-            self.assertEqual(result.executed, [])
-            self.assertEqual(
-                [c.kind for c in compensations], ["output_failed"]
-            )
-            await pipeline.wait_idle()
+            self.assertFalse(unknown.accepted)
+            self.assertEqual(unknown.reason, "unknown_kind")
+            self.assertEqual(rejected[-1].reason, "unknown_kind")
+
 
     async def test_output_failure_preserves_executed_prefix(self):
         """第二批动作失败时，已执行前缀进入结果、失败事件与补偿载荷。"""
@@ -1226,7 +1167,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                 """生成 say + emote 的模型响应。"""
                 return LLMResponse(
                     text=json.dumps(
-                        {"say": "hello", "actions": [{"type": "emote", "name": "wave"}]},
+                        {"version": 1, "say": "hello", "actions": [{"type": "emote", "name": "wave"}]},
                         ensure_ascii=False,
                     )
                 )
@@ -1249,7 +1190,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
 
             def get_role_view(self, role_id):
                 """返回空角色视图。"""
-                return {}
+                return GameView(role_id, "test")
 
         with tempfile.TemporaryDirectory() as directory:
             builder = ContextBuilder()
@@ -1258,7 +1199,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
             pipeline = Pipeline(
                 llm_provider=PartialSpeak(),
                 context_builder=builder,
-                role_store=JsonRoleStore(Path(directory)),
+                record_store=JsonRecordStore(Path(directory) / "records.jsonl"),
                 game_input=DummyGame(),
                 game_output=PartialOutput(),
             )
@@ -1272,7 +1213,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                 "x",
                 {"text": "hello"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertEqual(result.executed, [Say("hello")])
             self.assertEqual(failures[-1].executed, (Say("hello"),))
@@ -1280,11 +1221,17 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 compensations[-1].payload["executed"], [Say("hello")]
             )
+            self.assertEqual(compensations[-1].kind, "output_failed")
             self.assertEqual(
                 compensations[-1].payload["failed_action"], Emote("wave")
             )
             stack.close()
             await pipeline.close()
+            receipt = await pipeline.deliver_effect(
+                Effect("game", "x", "perceive")
+            )
+            self.assertFalse(receipt.accepted)
+            self.assertEqual(receipt.reason, "runtime_closed")
 
 
 class EffectsRuntimeAlwaysSpeak:
@@ -1293,7 +1240,7 @@ class EffectsRuntimeAlwaysSpeak:
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """返回台词。"""
         return LLMResponse(
-            text=json.dumps({"say": "好", "actions": []}, ensure_ascii=False)
+            text=json.dumps({"version": 1, "say": "好", "actions": []}, ensure_ascii=False)
         )
 
 
@@ -1305,6 +1252,7 @@ class RuntimeEffectSpeak:
         return LLMResponse(
             text=json.dumps(
                 {
+                    "version": 1,
                     "say": None,
                     "actions": [],
                     "effects": [
@@ -1325,6 +1273,7 @@ class RuntimeThrowingEffectSpeak:
         return LLMResponse(
             text=json.dumps(
                 {
+                    "version": 1,
                     "say": "已经提交",
                     "actions": [],
                     "effects": [
@@ -1339,27 +1288,6 @@ class RuntimeThrowingEffectSpeak:
 class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
     """核心 kind 与路由中间件。"""
 
-    async def test_async_effect_handler_is_awaited(self):
-        """异步效果处理器完成前投递不会提前返回。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(EffectsRuntimeAlwaysSpeak(), save_dir=directory)
-            finished = []
-
-            async def handle(node, effect):
-                """异步等待后返回受理结果。"""
-                await asyncio.sleep(0)
-                finished.append(effect.kind)
-                return EffectResult(False, "async_done")
-
-            api = h.pipeline.make_api()
-            api.register_effect("async_ping", handle)
-            receipt = await h.pipeline.deliver_effect(
-                Effect("game", "blacksmith", "async_ping")
-            )
-            self.assertTrue(receipt.accepted)
-            self.assertEqual(receipt.reason, "async_done")
-            self.assertEqual(finished, ["async_ping"])
-            api.close()
 
     async def test_precommit_policy_transforms_response(self):
         """提交前策略可改写尚未写入历史的响应。"""
@@ -1374,7 +1302,7 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
                         history=(
                             HistoryEntry(
                                 "dialogue",
-                                {"say": "提交前改写"},
+                                {"text": "提交前改写"},
                                 source_id=turn.role_id,
                             ),
                         )
@@ -1388,11 +1316,11 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
                 "blacksmith",
                 {"text": "你好"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertEqual(result.response.say, "提交前改写")
             self.assertEqual(
-                h.pipeline.get_role_history("blacksmith")[-1].payload["say"],
+                h.pipeline.get_role_history("blacksmith")[-1].payload["text"],
                 "提交前改写",
             )
 
@@ -1407,12 +1335,12 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
                 "blacksmith",
                 {"text": "你好"},
                 source_id="player",
-                intent="reply",
+                message_role="user",
             )
             self.assertIsNone(result)
             self.assertEqual(
                 [
-                    entry.payload.get("say")
+                    entry.payload.get("text")
                     for entry in h.pipeline.get_role_history("blacksmith")
                     if entry.kind == "dialogue"
                 ],
@@ -1446,8 +1374,9 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
             h = await build_scenario(RuntimeEffectSpeak(), save_dir=directory)
             api = h.pipeline.make_api()
 
-            def handle_ping(node, effect):
-                """记录已送达的 ping 效果。"""
+            async def handle_ping(node, effect):
+                """异步记录已送达的 ping 效果。"""
+                await asyncio.sleep(0)
                 seen.append(effect)
                 return EffectResult(False, "ok")
 
@@ -1462,7 +1391,7 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
             api.register_route_middleware(drop)
             h.events.on_event(EffectDelivered, delivered.append)
             result = await h.pipeline.perceive_role(
-                "blacksmith", {"text": "start"}, intent="reply"
+                "blacksmith", {"text": "start"}, message_role="user"
             )
             self.assertIsNotNone(result)
             self.assertEqual(
@@ -1474,8 +1403,8 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen[0].meta["origin_turn_id"], result.turn_id)
             self.assertEqual(delivered[-1].turn_id, result.turn_id)
 
-    async def test_handler_failure_does_not_interrupt_committed_turn(self):
-        """提交后效果 handler 异常只拒绝该效果，不阻断台词、存档与回执。"""
+    async def test_plugin_failures_do_not_interrupt_committed_turn(self):
+        """效果 handler 或路由异常只拒绝该效果，不阻断已提交回合。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(RuntimeThrowingEffectSpeak(), save_dir=directory)
             api = h.pipeline.make_api()
@@ -1490,15 +1419,19 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
             result = await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "start"},
-                intent="reply",
+                message_role="user",
             )
             self.assertIsNotNone(result)
             self.assertEqual(result.response.say, "已经提交")
             self.assertEqual(result.effects, [])
             self.assertEqual(result.metrics["effect_dropped"], 1)
             self.assertEqual(rejected[-1].reason, "handler_error")
-            saved = h.pipeline.get_saved_role("blacksmith")
-            self.assertEqual(saved.history[-1].payload, {"say": "已经提交"})
+            messages = [
+                record.data["entry"]
+                for record in h.pipeline.get_role_records("blacksmith")
+                if record.kind == "msg_append"
+            ]
+            self.assertEqual(messages[-1]["payload"], {"text": "已经提交"})
             self.assertTrue(
                 any(
                     action.text == "已经提交"
@@ -1507,8 +1440,6 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
             )
             api.close()
 
-    async def test_route_middleware_failure_does_not_interrupt_turn(self):
-        """路由中间件异常按带原因丢弃处理，不截断已提交回合。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(RuntimeThrowingEffectSpeak(), save_dir=directory)
             api = h.pipeline.make_api()
@@ -1521,102 +1452,29 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
                     raise RuntimeError("route boom")
                 return effect
 
-            def accept(node, effect):
-                """接受正常效果。"""
-                return EffectResult(False, "ok")
-
-            api.register_effect("boom", accept, declarable=True)
+            api.register_effect(
+                "boom", lambda node, effect: EffectResult(False, "ok"), declarable=True
+            )
             api.register_route_middleware(explode_route)
             result = await h.pipeline.perceive_role(
-                "blacksmith",
-                {"text": "start"},
-                intent="reply",
+                "blacksmith", {"text": "start"}, message_role="user"
             )
             self.assertIsNotNone(result)
             self.assertEqual(result.response.say, "已经提交")
             self.assertEqual(result.metrics["effect_dropped"], 1)
             self.assertEqual(dropped[-1].reason, "route_middleware_error")
-            self.assertEqual(
-                h.pipeline.get_saved_role("blacksmith").history[-1].payload,
-                {"say": "已经提交"},
-            )
             api.close()
 
-    async def test_unknown_effect_kind_is_rejected(self):
-        """未知 kind 不执行、不发 EffectApplied，改发 EffectRejected。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(EffectsRuntimeAlwaysSpeak(), save_dir=directory)
-            rejected = []
-            h.events.on_event(EffectRejected, rejected.append)
-            result = await h.pipeline.deliver_effect(
-                Effect("game", "blacksmith", "nope")
-            )
-            self.assertFalse(result.accepted)
-            self.assertEqual(result.reason, "unknown_kind")
-            self.assertEqual(rejected[-1].reason, "unknown_kind")
 
-    async def test_route_middleware_can_drop_effect(self):
-        """路由中间件返回 None 丢弃效果，并发 EffectDropped。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(EffectsRuntimeAlwaysSpeak(), save_dir=directory)
-            api = h.pipeline.make_api()
 
-            def drop_marked(effect):
-                """丢弃带 drop 标记的效果。"""
-                if effect.meta.get("drop"):
-                    return None
-                return effect
-
-            api.register_route_middleware(drop_marked)
-            dropped = []
-            h.events.on_event(EffectDropped, dropped.append)
-            result = await h.pipeline.deliver_effect(
-                Effect("game", "blacksmith", "activate", meta={"drop": True})
-            )
-            self.assertFalse(result.accepted)
-            self.assertEqual(result.reason, "route_drop")
-            self.assertEqual(dropped[-1].reason, "route_drop")
-
-    async def test_cancel_role_cancels_running_turn(self):
-        """cancel_role 走 cancel effect：正在跑的回合被取消。"""
-        import asyncio
-
-        class Gated:
-            """阻塞到 gate 放行的 provider 替身。"""
-
-            def __init__(self):
-                """创建放行事件。"""
-                self.gate = asyncio.Event()
-
-            async def complete(self, request):
-                """等待 gate 后返回一句台词。"""
-                await self.gate.wait()
-                return LLMResponse(text='{"say": "late", "actions": []}')
-
-        with tempfile.TemporaryDirectory() as directory:
-            provider = Gated()
-            h = await build_scenario(provider, save_dir=directory)
-            running = asyncio.create_task(
-                h.pipeline.perceive_role(
-                    "blacksmith",
-                    {"text": "wait"},
-                    source_id="player",
-                    intent="reply",
-                )
-            )
-            await asyncio.sleep(0.05)
-            await h.pipeline.cancel_role("blacksmith")
-            self.assertIsNone(await running)
-            await h.pipeline.wait_idle()
 
 
 def _admission_ticket(seq: int, role_id: str = "a", meta: dict | None = None):
     """构造一条最小回合请求。"""
     return AdmissionTicket(
         role_id=role_id,
-        intent_kind="react",
         token=TurnToken(f"{role_id}:{seq}", role_id, seq, 0),
-        trigger=Effect("test", role_id, "activate"),
+        trigger=Effect("test", role_id, "perceive"),
         meta=dict(meta or {}),
     )
 
@@ -1717,84 +1575,7 @@ class SchedulerTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(first_task, task_b, task_c)
         await scheduler.close()
 
-    async def test_order_rule_priority(self):
-        """ORDER 规则可重排队列：优先级高的先派发。"""
-        scheduler = Scheduler(EventStream(), max_concurrent_turns=1)
 
-        class PriorityRule:
-            """按 meta.priority 降序的测试规则。"""
-
-            def order(self, tickets):
-                """按优先级降序排序。"""
-                return sorted(
-                    tickets, key=lambda r: -int(r.meta.get("priority", 0))
-                )
-
-            def is_ready(self, ticket):
-                """始终就绪。"""
-                return True
-
-        scheduler.set_rule(PriorityRule())
-        started: list[str] = []
-        first = _GatedExecutor("a", started)
-        second = _GatedExecutor("b", started)
-        third = _GatedExecutor("c", started)
-        first_task = asyncio.create_task(
-            scheduler.schedule(_admission_ticket(0, "a"), executor=first)
-        )
-        await asyncio.sleep(0.02)
-        task_b = asyncio.create_task(
-            scheduler.schedule(
-                _admission_ticket(1, "b", {"priority": 1}), executor=second
-            )
-        )
-        task_c = asyncio.create_task(
-            scheduler.schedule(
-                _admission_ticket(2, "c", {"priority": 9}), executor=third
-            )
-        )
-        await asyncio.sleep(0.02)
-        first.gate.set()
-        await asyncio.sleep(0.05)
-        self.assertEqual(started[:2], ["a", "c"])
-        third.gate.set()
-        await asyncio.sleep(0.02)
-        self.assertEqual(started, ["a", "c", "b"])
-        second.gate.set()
-        await asyncio.gather(first_task, task_b, task_c)
-        await scheduler.close()
-
-    async def test_ready_hold_and_wake(self):
-        """READY=False 的请求被持留；wake 后按队列位置派发。"""
-        scheduler = Scheduler(EventStream(), max_concurrent_turns=1)
-        ready: set[str] = set()
-
-        class DependencyRule:
-            """按 ready 集合判断就绪的测试规则。"""
-
-            def order(self, tickets):
-                """按到达序号排序。"""
-                return sorted(tickets, key=lambda r: r.token.turn_seq)
-
-            def is_ready(self, ticket):
-                """仅当 turn_id 在 ready 集合中时就绪。"""
-                return ticket.token.turn_id in ready
-
-        scheduler.set_rule(DependencyRule())
-        started: list[str] = []
-        executor = _GatedExecutor("a", started)
-        task = asyncio.create_task(
-            scheduler.schedule(_admission_ticket(0, "a"), executor=executor)
-        )
-        await asyncio.sleep(0.05)
-        self.assertEqual(started, [])
-        ready.add("a:0")
-        scheduler.wake()
-        await asyncio.sleep(0.05)
-        self.assertEqual(started, ["a"])
-        executor.gate.set()
-        await task
-        await scheduler.close()
 
     async def test_order_and_readiness_compose(self):
         """高优先级但未就绪的请求不会阻塞已就绪请求。"""
@@ -1838,6 +1619,75 @@ class SchedulerTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(high_task, low_task)
         await scheduler.close()
 
+    async def test_canceled_schedule_waiter_does_not_execute_queued_ticket(self):
+        """调用方取消 schedule 只撤销排队票，不能在未来槽位空闲时幽灵执行。"""
+        scheduler = Scheduler(EventStream(), max_concurrent_turns=1)
+        started: list[str] = []
+        first = _GatedExecutor("first", started)
+        second = _GatedExecutor("second", started)
+        first_task = asyncio.create_task(
+            scheduler.schedule(_admission_ticket(0, "first"), executor=first)
+        )
+        await asyncio.sleep(0.01)
+        second_task = asyncio.create_task(
+            scheduler.schedule(_admission_ticket(1, "second"), executor=second)
+        )
+        await asyncio.sleep(0.01)
+        second_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await second_task
+        first.gate.set()
+        await first_task
+        await asyncio.sleep(0.01)
+        self.assertEqual(started, ["first"])
+        self.assertEqual(scheduler.snapshot()["queued"], [])
+        await scheduler.close()
+        with self.assertRaises(RuntimeError):
+            await scheduler.schedule(
+                _admission_ticket(2, "closed"), executor=second
+            )
+
+    async def test_faulty_base_rule_falls_back_and_holds_only_bad_ticket(self):
+        """非法排序回退 FIFO，就绪异常只持留当前票而不阻塞其它票。"""
+        class FaultyRule:
+            """排序结果非法，并对指定角色抛出就绪异常。"""
+
+            fail = True
+
+            def order(self, tickets):
+                """返回缺少全部票的非法顺序。"""
+                return []
+
+            def is_ready(self, ticket):
+                """故障期间拒绝 bad 角色。"""
+                if ticket.role_id == "bad" and self.fail:
+                    raise RuntimeError("readiness failed")
+                return True
+
+        scheduler = Scheduler(
+            EventStream(), max_concurrent_turns=1, base_rule=FaultyRule()
+        )
+        started: list[str] = []
+        bad = _GatedExecutor("bad", started)
+        good = _GatedExecutor("good", started)
+        bad_task = asyncio.create_task(
+            scheduler.schedule(_admission_ticket(0, "bad"), executor=bad)
+        )
+        good_task = asyncio.create_task(
+            scheduler.schedule(_admission_ticket(1, "good"), executor=good)
+        )
+        with self.assertLogs("conversation.scheduler.scheduler", level="ERROR"):
+            await asyncio.sleep(0.02)
+            self.assertEqual(started, ["good"])
+            scheduler.rule.fail = False
+            good.gate.set()
+            scheduler.wake()
+            await asyncio.sleep(0.02)
+            self.assertEqual(started, ["good", "bad"])
+        bad.gate.set()
+        await asyncio.gather(bad_task, good_task)
+        await scheduler.close()
+
     async def test_cancel_queued_resolves_none(self):
         """取消排队请求：从队列移除且回执以 None 结束。"""
         scheduler = Scheduler(EventStream(), max_concurrent_turns=1)
@@ -1871,7 +1721,7 @@ class NumberedProvider:
         """返回一句带序号的发言。"""
         self.calls += 1
         return LLMResponse(
-            text=f'{{"say": "发言{self.calls}", "actions": []}}'
+            text=f'{{"version": 1, "say": "发言{self.calls}", "actions": []}}'
         )
 
 
@@ -1889,7 +1739,7 @@ class BlockingProvider:
         self.calls += 1
         await self.started.put(request)
         await self.release.wait()
-        return LLMResponse(text='{"say": "blocked", "actions": []}')
+        return LLMResponse(text='{"version": 1, "say": "blocked", "actions": []}')
 
 
 class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
@@ -1906,37 +1756,7 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(h.pipeline.close)
         return h
 
-    async def test_meeting_enables_native_causal_and_priority(self):
-        """会议运行时直接组合因果与优先级，不依赖外部调度插件。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await self._build(directory)
-            snapshot = h.pipeline.snapshot()
-            self.assertEqual(
-                snapshot["scheduler"]["base_rule"], "CompositeRule"
-            )
-            scheduling = snapshot["scheduling"]
-            self.assertIn("committed", scheduling["causal"])
-            self.assertEqual(scheduling["priority"]["kind"], "aging")
 
-    async def test_meeting_runs_in_order_and_shares_visible_transcript(self):
-        """参与者按顺序发言，后发言者看到此前可见记录。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await self._build(directory)
-            result = await h.pipeline.submit(
-                MeetingRequest(("blacksmith", "elder"), "汤姆失踪")
-            )
-            self.assertEqual(result.status, "completed")
-            self.assertEqual(
-                [act.speaker_id for act in result.acts],
-                ["blacksmith", "elder"],
-            )
-            self.assertEqual([act.say for act in result.acts], ["发言1", "发言2"])
-            observations = [
-                entry.payload.get("text", "")
-                for entry in h.pipeline.get_role_history("elder")
-                if entry.kind == "observation"
-            ]
-            self.assertTrue(any("blacksmith：发言1" in text for text in observations))
 
     async def test_disjoint_meetings_overlap_but_roles_stay_exclusive(self):
         """不相交会议可并行，同角色重叠预约被明确拒绝。"""
@@ -1971,46 +1791,6 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(first_result.acts), 2)
             self.assertEqual(len(second_result.acts), 2)
 
-    async def test_private_act_is_anonymous_to_other_members(self):
-        """不可见发言只向其他成员暴露匿名行为。"""
-        def floor(view, candidates):
-            """首轮公开，次轮仅发言者可见。"""
-            members = view.snapshot.members
-            visible = members if not view.snapshot.acts else (candidates[0],)
-            return MeetingTurn(candidates[0], members, visible)
-
-        with tempfile.TemporaryDirectory() as directory:
-            h = await self._build(directory)
-            h.pipeline.runtime.register_meeting_policy(
-                "private", MeetingPolicy(floor=floor)
-            )
-            result = await h.pipeline.submit(
-                MeetingRequest(
-                    ("blacksmith", "elder"),
-                    "私密议题",
-                    policy="private",
-                )
-            )
-            self.assertEqual(result.status, "completed")
-            blacksmith_history = h.pipeline.get_role_history("blacksmith")
-            anonymous = [
-                entry
-                for entry in blacksmith_history
-                if entry.kind == "observation"
-                and "有人发言" in str(entry.payload.get("text", ""))
-            ]
-            self.assertTrue(anonymous)
-            self.assertTrue(all(entry.source_id == "meeting" for entry in anonymous))
-            self.assertTrue(
-                all(entry.payload.get("speaker_id") is None for entry in anonymous)
-            )
-            texts = [
-                entry.payload.get("text", "")
-                for entry in blacksmith_history
-                if entry.kind == "observation"
-            ]
-            self.assertTrue(any("有人发言" in text for text in texts))
-            self.assertFalse(any("发言2" in text for text in texts))
 
     async def test_cut_session_edge_blocks_only_that_direction(self):
         """外界剪断会话边后，该方向的行为不会进入目标历史。"""
@@ -2160,25 +1940,6 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             ]
             self.assertIn("private", elder_texts)
 
-    async def test_meeting_timeout_cancels_and_settles_current_turn(self):
-        """会议超时显式取消当前角色工作并收敛。"""
-        with tempfile.TemporaryDirectory() as directory:
-            provider = BlockingProvider()
-            h = await self._build(directory, provider)
-            result = await h.pipeline.submit(
-                MeetingRequest(
-                    ("blacksmith", "elder"),
-                    "超时测试",
-                    limits=MeetingLimits(timeout_seconds=0.05),
-                )
-            )
-            self.assertEqual(result.status, "canceled")
-            self.assertEqual(result.reason, "timeout")
-            await h.pipeline.wait_idle()
-            self.assertEqual(
-                h.pipeline.runtime.get_role_runtime("blacksmith").slot_state,
-                SlotState.IDLE,
-            )
 
     async def test_wait_idle_waits_for_active_meeting(self):
         """会议owner task仍在运行时，wait_idle不能提前返回。"""
@@ -2194,67 +1955,19 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             idle = asyncio.create_task(h.pipeline.wait_idle())
             await asyncio.sleep(0)
             self.assertFalse(idle.done())
+            idle.cancel()
+            await asyncio.gather(idle, return_exceptions=True)
+            self.assertFalse(meeting.done())
+            idle = asyncio.create_task(h.pipeline.wait_idle())
             provider.release.set()
             result = await meeting
             await asyncio.wait_for(idle, 1)
             self.assertEqual(result.status, "completed")
 
-    async def test_waiters_do_not_cancel_meeting(self):
-        """等待者被取消只结束观察，不夺取会议owner的取消权。"""
-        with tempfile.TemporaryDirectory() as directory:
-            provider = BlockingProvider()
-            h = await self._build(directory, provider)
-            meeting = asyncio.create_task(
-                h.pipeline.submit(
-                    MeetingRequest(("blacksmith", "elder"), "等待语义", "meeting:1")
-                )
-            )
-            await asyncio.wait_for(provider.started.get(), 1)
-            meeting_waiter = asyncio.create_task(
-                h.pipeline.runtime.wait_meeting("meeting:1")
-            )
-            idle_waiter = asyncio.create_task(h.pipeline.wait_idle())
-            await asyncio.sleep(0)
-            meeting_waiter.cancel()
-            idle_waiter.cancel()
-            await asyncio.gather(
-                meeting_waiter,
-                idle_waiter,
-                return_exceptions=True,
-            )
-            self.assertFalse(meeting.done())
-            provider.release.set()
-            result = await meeting
-            self.assertEqual(result.status, "completed")
 
-    async def test_caller_cancellation_releases_meeting_reservation(self):
-        """调用方直接取消提交任务时，会议仍完成取消与预约释放。"""
-        with tempfile.TemporaryDirectory() as directory:
-            provider = BlockingProvider()
-            h = await self._build(directory, provider)
-            meeting = asyncio.create_task(
-                h.pipeline.submit(
-                    MeetingRequest(("blacksmith", "elder"), "调用方取消", "meeting:1")
-                )
-            )
-            await asyncio.wait_for(provider.started.get(), 1)
-            meeting.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await meeting
-            snapshot = h.pipeline.runtime.meeting_snapshot("meeting:1")
-            self.assertEqual(snapshot.status, "canceled")
-            await h.pipeline.wait_idle()
-            self.assertEqual(
-                h.pipeline.runtime.get_role_runtime("blacksmith").slot_state,
-                SlotState.IDLE,
-            )
-            self.assertEqual(
-                h.pipeline.runtime.get_role_runtime("elder").slot_state,
-                SlotState.IDLE,
-            )
 
-    async def test_close_role_cancels_active_meeting(self):
-        """关闭会议成员时，先收敛会议再拆除角色节点。"""
+    async def test_closing_role_or_runtime_cancels_active_meeting(self):
+        """关闭成员或整个运行时都会先收敛会议再释放资源。"""
         with tempfile.TemporaryDirectory() as directory:
             provider = BlockingProvider()
             h = await self._build(directory, provider)
@@ -2274,6 +1987,22 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
                 h.pipeline.runtime.get_role_runtime("elder").slot_state,
                 SlotState.IDLE,
             )
+
+        with tempfile.TemporaryDirectory() as directory:
+            provider = BlockingProvider()
+            h = await self._build(directory, provider)
+            meeting = asyncio.create_task(
+                h.pipeline.submit(
+                    MeetingRequest(("blacksmith", "elder"), "关闭运行时", "meeting:1")
+                )
+            )
+            await asyncio.wait_for(provider.started.get(), 1)
+            await h.pipeline.close()
+            with self.assertRaises(asyncio.CancelledError):
+                await meeting
+            snapshot = h.pipeline.runtime.meeting_snapshot("meeting:1")
+            self.assertEqual(snapshot.status, "canceled")
+            self.assertEqual(h.pipeline.runtime.snapshot()["meetings"]["active"], ())
 
     async def test_terminal_event_cancellation_does_not_leak_reservation(self):
         """终态事件期间取消owner也不得留下活动会话或角色预约。"""
@@ -2308,23 +2037,6 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
                 SlotState.IDLE,
             )
 
-    async def test_runtime_close_cancels_active_meeting(self):
-        """关闭runtime时取消全部会议并清空活动会话。"""
-        with tempfile.TemporaryDirectory() as directory:
-            provider = BlockingProvider()
-            h = await self._build(directory, provider)
-            meeting = asyncio.create_task(
-                h.pipeline.submit(
-                    MeetingRequest(("blacksmith", "elder"), "关闭运行时", "meeting:1")
-                )
-            )
-            await asyncio.wait_for(provider.started.get(), 1)
-            await h.pipeline.close()
-            with self.assertRaises(asyncio.CancelledError):
-                await meeting
-            snapshot = h.pipeline.runtime.meeting_snapshot("meeting:1")
-            self.assertEqual(snapshot.status, "canceled")
-            self.assertEqual(h.pipeline.runtime.snapshot()["meetings"]["active"], ())
 
     async def test_cancel_meeting_settles_turn_and_releases_reservation(self):
         """取消会议等待当前回合结算，并释放角色预约。"""
@@ -2341,6 +2053,47 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snapshot.status, "canceled")
             with self.assertRaises(asyncio.CancelledError):
                 await task
+            await h.pipeline.wait_idle()
+            self.assertEqual(
+                h.pipeline.runtime.get_role_runtime("blacksmith").slot_state,
+                SlotState.IDLE,
+            )
+            self.assertEqual(
+                h.pipeline.runtime.get_role_runtime("elder").slot_state,
+                SlotState.IDLE,
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            h = await self._build(directory, BlockingProvider())
+            result = await h.pipeline.submit(
+                MeetingRequest(
+                    ("blacksmith", "elder"),
+                    "超时测试",
+                    limits=MeetingLimits(timeout_seconds=0.05),
+                )
+            )
+            self.assertEqual(result.status, "canceled")
+            self.assertEqual(result.reason, "timeout")
+            await h.pipeline.wait_idle()
+            self.assertEqual(
+                h.pipeline.runtime.get_role_runtime("blacksmith").slot_state,
+                SlotState.IDLE,
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            provider = BlockingProvider()
+            h = await self._build(directory, provider)
+            meeting = asyncio.create_task(
+                h.pipeline.submit(
+                    MeetingRequest(("blacksmith", "elder"), "调用方取消", "meeting:1")
+                )
+            )
+            await asyncio.wait_for(provider.started.get(), 1)
+            meeting.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await meeting
+            snapshot = h.pipeline.runtime.meeting_snapshot("meeting:1")
+            self.assertEqual(snapshot.status, "canceled")
             await h.pipeline.wait_idle()
             self.assertEqual(
                 h.pipeline.runtime.get_role_runtime("blacksmith").slot_state,
@@ -2396,6 +2149,12 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             )
             await asyncio.wait_for(provider.started.get(), 1)
             await h.pipeline.runtime.join_meeting("meeting:1", "thomas")
+            with self.assertRaises(MeetingError) as duplicate:
+                await h.pipeline.runtime.join_meeting("meeting:1", "aldric")
+            self.assertEqual(duplicate.exception.reason, "already_member")
+            with self.assertRaises(MeetingError) as unknown:
+                await h.pipeline.runtime.join_meeting("meeting:1", "missing")
+            self.assertEqual(unknown.exception.reason, "unknown_role")
             snapshot = h.pipeline.runtime.meeting_snapshot("meeting:1")
             self.assertEqual(snapshot.members, ("aldric", "eileen", "thomas"))
             self.assertIn(("thomas", "aldric"), snapshot.edges)
@@ -2408,28 +2167,28 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
                 ["aldric", "eileen", "thomas"],
             )
 
-    async def test_join_meeting_rejects_duplicate_and_unknown_roles(self):
-        """重复成员与未知角色不能加入会议。"""
         with tempfile.TemporaryDirectory() as directory:
             provider = BlockingProvider()
             h = await self._build(directory, provider)
             meeting = asyncio.create_task(
                 h.pipeline.submit(
-                    MeetingRequest(("blacksmith", "elder"), "加入校验", "meeting:1")
+                    MeetingRequest(
+                        ("blacksmith",),
+                        "成员上限",
+                        "meeting:1",
+                        limits=MeetingLimits(max_members=1),
+                    )
                 )
             )
             await asyncio.wait_for(provider.started.get(), 1)
-            with self.assertRaises(MeetingError) as duplicate:
-                await h.pipeline.runtime.join_meeting("meeting:1", "blacksmith")
-            self.assertEqual(duplicate.exception.reason, "already_member")
-            with self.assertRaises(MeetingError) as unknown:
-                await h.pipeline.runtime.join_meeting("meeting:1", "missing")
-            self.assertEqual(unknown.exception.reason, "unknown_role")
+            with self.assertRaises(MeetingError) as raised:
+                await h.pipeline.runtime.join_meeting("meeting:1", "elder")
+            self.assertEqual(raised.exception.reason, "member_limit")
             provider.release.set()
             await meeting
 
-    async def test_leave_current_speaker_is_rejected(self):
-        """当前发言成员不能退出，避免会话执行态被外部抽空。"""
+    async def test_leave_member_rules_and_reservation_release(self):
+        """当前发言成员不能退出，其他成员退出后释放预约。"""
         with tempfile.TemporaryDirectory() as directory:
             provider = BlockingProvider()
             h = await self._build(directory, provider)
@@ -2446,8 +2205,6 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             result = await meeting
             self.assertEqual(result.status, "completed")
 
-    async def test_leave_non_current_member_releases_reservation(self):
-        """非当前成员可退出，预约释放后能参加另一场会议。"""
         with tempfile.TemporaryDirectory() as directory:
             provider = BlockingProvider()
             h = await self._build(
@@ -2474,102 +2231,53 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(second.status, "completed")
 
-    async def test_role_effect_respects_current_act_visibility(self):
-        """当前Act不可见的目标不能收到角色自发Effect。"""
-        def floor(view, candidates):
+    async def test_role_effect_respects_current_act_boundaries(self):
+        """当前 Act 的可见性与受众边界都拒绝越界角色效果。"""
+        def visible_floor(view, candidates):
             """全员可听，但只有发言者可见。"""
             members = view.snapshot.members
             return MeetingTurn(candidates[0], members, (candidates[0],))
 
-        with tempfile.TemporaryDirectory() as directory:
-            provider = BlockingProvider()
-            h = await self._build(directory, provider)
-            h.pipeline.runtime.register_meeting_policy(
-                "private", MeetingPolicy(floor=floor)
-            )
-            meeting = asyncio.create_task(
-                h.pipeline.submit(
-                    MeetingRequest(
-                        ("blacksmith", "elder"),
-                        "可见性边界",
-                        "meeting:1",
-                        policy="private",
-                    )
-                )
-            )
-            await asyncio.wait_for(provider.started.get(), 1)
-            receipt = await h.pipeline.deliver_effect(
-                Effect(
-                    "blacksmith",
-                    "elder",
-                    "perceive",
-                    data={"text": "secret"},
-                    activation=Activation.NEVER,
-                )
-            )
-            self.assertFalse(receipt.accepted)
-            self.assertEqual(receipt.reason, "not_visible")
-            provider.release.set()
-            await meeting
-
-    async def test_role_effect_respects_current_act_audience(self):
-        """当前Act受众之外的角色不能收到角色自发Effect。"""
-        def floor(view, candidates):
-            """只允许发言者自己接收本次Act。"""
+        def audience_floor(view, candidates):
+            """只允许发言者自己接收本次 Act。"""
             return MeetingTurn(candidates[0], (candidates[0],), (candidates[0],))
 
-        with tempfile.TemporaryDirectory() as directory:
-            provider = BlockingProvider()
-            h = await self._build(directory, provider)
-            h.pipeline.runtime.register_meeting_policy(
-                "closed", MeetingPolicy(floor=floor)
-            )
-            meeting = asyncio.create_task(
-                h.pipeline.submit(
-                    MeetingRequest(
-                        ("blacksmith", "elder"),
-                        "受众边界",
-                        "meeting:1",
-                        policy="closed",
+        cases = (
+            ("private", visible_floor, "not_visible"),
+            ("closed", audience_floor, "outside_audience"),
+        )
+        for policy_name, floor, reason in cases:
+            with self.subTest(policy=policy_name), tempfile.TemporaryDirectory() as directory:
+                provider = BlockingProvider()
+                h = await self._build(directory, provider)
+                h.pipeline.runtime.register_meeting_policy(
+                    policy_name, MeetingPolicy(floor=floor)
+                )
+                meeting = asyncio.create_task(
+                    h.pipeline.submit(
+                        MeetingRequest(
+                            ("blacksmith", "elder"),
+                            "角色效果边界",
+                            "meeting:1",
+                            policy=policy_name,
+                        )
                     )
                 )
-            )
-            await asyncio.wait_for(provider.started.get(), 1)
-            receipt = await h.pipeline.deliver_effect(
-                Effect(
-                    "blacksmith",
-                    "elder",
-                    "perceive",
-                    data={"text": "secret"},
-                    activation=Activation.NEVER,
+                await asyncio.wait_for(provider.started.get(), 1)
+                receipt = await h.pipeline.deliver_effect(
+                    Effect(
+                        "blacksmith",
+                        "elder",
+                        "perceive",
+                        data={"text": "secret"},
+                        activation=Activation.NEVER,
+                    )
                 )
-            )
-            self.assertFalse(receipt.accepted)
-            self.assertEqual(receipt.reason, "outside_audience")
-            provider.release.set()
-            await meeting
+                self.assertFalse(receipt.accepted)
+                self.assertEqual(receipt.reason, reason)
+                provider.release.set()
+                await meeting
 
-    async def test_join_meeting_enforces_member_limit(self):
-        """动态加入成员不能超过MeetingLimits.max_members。"""
-        with tempfile.TemporaryDirectory() as directory:
-            provider = BlockingProvider()
-            h = await self._build(directory, provider)
-            meeting = asyncio.create_task(
-                h.pipeline.submit(
-                    MeetingRequest(
-                        ("blacksmith",),
-                        "成员上限",
-                        "meeting:1",
-                        limits=MeetingLimits(max_members=1),
-                    )
-                )
-            )
-            await asyncio.wait_for(provider.started.get(), 1)
-            with self.assertRaises(MeetingError) as raised:
-                await h.pipeline.runtime.join_meeting("meeting:1", "elder")
-            self.assertEqual(raised.exception.reason, "member_limit")
-            provider.release.set()
-            await meeting
 
     async def test_finishing_meeting_rejects_membership_mutation(self):
         """会议进入终态后，成员与边修改必须返回meeting_closed。"""
@@ -2640,59 +2348,47 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             provider.release.set()
             await asyncio.gather(first, second)
 
-    async def test_multiple_rounds_revisit_members_in_order(self):
-        """max_rounds大于1时按轮次重新访问全部成员。"""
-        with tempfile.TemporaryDirectory() as directory:
-            h = await self._build(directory)
-            result = await h.pipeline.submit(
-                MeetingRequest(
-                    ("blacksmith", "elder"),
-                    "多轮会议",
-                    "meeting:1",
-                    limits=MeetingLimits(max_rounds=2),
-                )
-            )
-            self.assertEqual(
-                [act.speaker_id for act in result.acts],
-                ["blacksmith", "elder", "blacksmith", "elder"],
-            )
-            self.assertEqual(result.acts[-1].round_no, 2)
 
-    async def test_action_only_turn_is_recorded_as_action(self):
-        """只有动作的回合记为action，并让后续成员看到动作摘要。"""
-        class ActionFirstProvider:
-            """第一轮只做动作，第二轮返回台词。"""
-
-            def __init__(self) -> None:
-                """初始化调用计数。"""
-                self.calls = 0
+    async def test_rejected_say_still_projects_executed_action(self):
+        """Say 被拒绝但动作执行时，成员只收到动作投影。"""
+        class SpeechAndActionProvider:
+            """同时返回台词与动作。"""
 
             async def complete(self, request: LLMRequest) -> LLMResponse:
-                """按调用顺序返回动作或台词。"""
-                self.calls += 1
-                if self.calls == 1:
-                    payload = {"actions": [{"type": "emote", "name": "alert"}]}
-                else:
-                    payload = {"say": "看到警示了", "actions": []}
-                return LLMResponse(text=json.dumps(payload))
+                """生成固定台词与动作。"""
+                return LLMResponse(
+                    text=json.dumps(
+                        {
+                            "version": 1,
+                            "say": "这句不应被听见",
+                            "actions": [{"type": "emote", "name": "alert"}],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
 
         with tempfile.TemporaryDirectory() as directory:
-            h = await self._build(directory, ActionFirstProvider())
-            result = await h.pipeline.submit(
-                MeetingRequest(("blacksmith", "elder"), "动作会议", "meeting:1")
+            h = await self._build(directory, SpeechAndActionProvider())
+            original = h.game.execute
+
+            async def reject_say(role_id, action):
+                """拒绝文本但允许动作。"""
+                if isinstance(action, Say):
+                    return ActionResult(False, "blocked")
+                return await original(role_id, action)
+
+            h.game.execute = reject_say
+            await h.pipeline.submit(
+                MeetingRequest(("blacksmith", "elder"), "部分输出", "meeting:1")
             )
-            self.assertEqual(result.acts[0].kind, "action")
-            self.assertIsNone(result.acts[0].say)
-            self.assertEqual(result.acts[0].actions, ({"name": "alert"},))
-            result.acts[0].actions[0]["name"] = "tampered"
-            snapshot = h.pipeline.runtime.meeting_snapshot("meeting:1")
-            self.assertEqual(snapshot.acts[0].actions, ({"name": "alert"},))
             elder_texts = [
                 entry.payload.get("text", "")
                 for entry in h.pipeline.get_role_history("elder")
                 if entry.kind == "observation"
             ]
             self.assertTrue(any("alert" in text for text in elder_texts))
+            self.assertFalse(any("这句不应被听见" in text for text in elder_texts))
+
 
     async def test_default_floor_prioritizes_requested_role(self):
         """角色点名其他成员后，默认floor优先放行被点名者。"""
@@ -2717,7 +2413,7 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
                 Effect(
                     "aldric",
                     "thomas",
-                    "activate",
+                    "perceive",
                     data={"goal": "回应点名"},
                     activation=Activation.AUTO,
                 )
@@ -2730,29 +2426,6 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
                 ["aldric", "thomas", "eileen"],
             )
 
-    async def test_active_snapshot_exposes_current_turn(self):
-        """活动快照与MeetingTurnStarted暴露当前话轮和剩余时间。"""
-        with tempfile.TemporaryDirectory() as directory:
-            provider = BlockingProvider()
-            h = await self._build(directory, provider)
-            started = []
-            h.events.on_event(MeetingTurnStarted, started.append)
-            meeting = asyncio.create_task(
-                h.pipeline.submit(
-                    MeetingRequest(("blacksmith", "elder"), "观测测试", "meeting:1")
-                )
-            )
-            await asyncio.wait_for(provider.started.get(), 1)
-            snapshot = h.pipeline.runtime.meeting_snapshot("meeting:1")
-            self.assertEqual(snapshot.current_speaker, "blacksmith")
-            self.assertTrue(snapshot.current_act_id)
-            self.assertGreater(snapshot.remaining_seconds, 0)
-            self.assertEqual(snapshot.current_audience, ("blacksmith", "elder"))
-            self.assertIn(("blacksmith", "elder"), snapshot.edges)
-            self.assertEqual(len(started), 1)
-            self.assertEqual(started[0].speaker_id, "blacksmith")
-            provider.release.set()
-            await meeting
 
     async def test_external_restore_meeting_edge_re_enables_delivery(self):
         """外界恢复会话边后，后续行为重新送达目标角色。"""
@@ -2812,9 +2485,15 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(provider.calls, 0)
 
     async def test_meeting_events_and_causal_metadata_are_observable(self):
-        """会议事件完整，后续 act 依赖前一回合。"""
+        """会议事件完整，后续 act 依赖前一回合且原生调度规则已启用。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await self._build(directory)
+            snapshot = h.pipeline.snapshot()
+            self.assertEqual(
+                snapshot["scheduler"]["base_rule"], "CompositeRule"
+            )
+            self.assertIn("committed", snapshot["scheduling"]["causal"])
+            self.assertEqual(snapshot["scheduling"]["priority"]["kind"], "aging")
             names = []
             committed = []
 

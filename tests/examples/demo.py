@@ -41,16 +41,15 @@ from conversation.role.context.compaction import compact_characters
 from conversation.role.context.sources import dialogue_sources
 from conversation.role.protocols import LLMProvider
 from conversation.role.provider.mock import MockProvider
-from conversation.role.store.json_store import JsonRoleStore
+from conversation.role.store.record_store import JsonRecordStore
 from inbound import BroadcastAdapter, EngineEvent, group_resolver
 from pipeline import GameSession, build_game_session
 from pipeline.channels import ChannelPlan
 from pipeline.loader import PluginLoader
 from tests.support.assets import load_role_cards, load_world
-from tests.support.event_log import JsonlEventLog
 from tests.support.game_adapters import TextGameAdapter
 from tests.support.text_game import TextGame
-from conversation.role.types import REPLY, ToolCompleted, ToolResult
+from conversation.role.types import ToolCompleted, ToolResult
 from conversation.types import Activation
 from conversation.turn_events import (
     EventDropped,
@@ -113,7 +112,7 @@ async def repl(
                     source_id="player",
                     audience="village",
                     payload={"text": "*玩家向大家挥手*"},
-                    intent=REPLY,
+                    message_role="user",
                     activation=Activation.FORCE,
                 )
             )
@@ -171,7 +170,7 @@ async def repl(
                 source_id="player",
                 audience=current_role_id,
                 payload={"text": line},
-                intent=REPLY,
+                message_role="user",
                 activation=Activation.FORCE,
             )
         )
@@ -244,7 +243,7 @@ async def main() -> None:
     # 角色内容与行为策略都在 JSON 里；这里只把内容装配成运行时档案
     channels = ChannelPlan.from_cards(cards)
 
-    role_store = JsonRoleStore(Path(args.saves))
+    record_store = JsonRecordStore(Path(args.saves) / "records.jsonl")
     # 静态拓扑只保留角色成员与纯通道边；权限/激活/内部效果由插件解释
     graph = channels.topology
     # 工具网关用可注册表：内置只读工具 + 插件注册的工具都进这里
@@ -256,7 +255,7 @@ async def main() -> None:
             call.call_id,
             True,
             {
-                "view": game.get_role_view(role_id),
+                "view": game.get_role_view(role_id).data,
                 "note": "这是游戏提供的观察结果，不是世界全量状态",
             },
         )
@@ -280,10 +279,9 @@ async def main() -> None:
         ),
         llm_provider=llm_provider,
         context_builder=context_builder,
-        role_store=role_store,
+        record_store=record_store,
         topology=graph,
         tool_registry=tool_registry,
-        tool_gateway=tool_registry,
         edge_permissions=True,
         channel_permissions=channels.permissions,
     )
@@ -291,10 +289,6 @@ async def main() -> None:
     events.on_event(TurnAdmitted, on_admitted)
     events.on_event(EventDropped, on_dropped)
     events.on_event(ToolCompleted, on_tool)
-
-    # 从第一天记录：上下文块 hash/字数、usage、阶段耗时、动作与降级
-    event_log_path = Path(args.saves) / "events.jsonl"
-    JsonlEventLog(event_log_path).attach(events)
 
     # 默认栈由 build_game_session 安装；游戏侧只提供适配器与内容装配。
 
@@ -306,10 +300,15 @@ async def main() -> None:
         role_api_factory=session.make_role_hooks_api,
         interface_api_factory=session.interface_api,
     )
-    if args.plugin and not plugin_loader.load_file(args.plugin):
+    plugin_config = {"groups": {"village": role_names}}
+    if args.plugin and not plugin_loader.load_file(
+        args.plugin, config=plugin_config
+    ):
         raise SystemExit(f"插件加载失败: {args.plugin}")
     if args.plugins_dir:
-        count = plugin_loader.load_directory(args.plugins_dir)
+        count = plugin_loader.load_directory(
+            args.plugins_dir, config=plugin_config
+        )
         print(f"插件目录已加载 {count} 个: {args.plugins_dir}")
     if plugin_loader.loaded_count:
         print(f"已加载插件: {plugin_loader.loaded_count} 个")
@@ -317,7 +316,7 @@ async def main() -> None:
     start_role_id = args.role if args.role in role_names else cards[0].id
     print("=== 石炉村 demo（MockProvider 为离线替身，输出不代表真实 LLM）===")
     print("试试 /notice 0.9 广场上有人大喊：有贼！ 看哪些 NPC 会主动反应。")
-    print(f"事件日志: {event_log_path}")
+    print(f"记录文件: {Path(args.saves) / 'records.jsonl'}")
     await session.start()
     try:
         await repl(session, game, cards, graph, start_role_id)

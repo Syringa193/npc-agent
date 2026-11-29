@@ -16,6 +16,9 @@ class GreyhavenChainTest(unittest.IsolatedAsyncioTestCase):
     async def _through_trial(self, h, *, save_lea: bool = True):
         """推进到第三天审判，供多个分支用例复用。"""
         await h.director.beacon_out()
+        self.assertEqual(
+            h.game.get_world_state()["role_locations"]["eileen"], "tower"
+        )
         await h.director.player_talk("eileen", "你看见谁上塔了吗？")
         await h.director.mill_fire(save_lea=save_lea)
         await h.director.next_day()
@@ -28,30 +31,7 @@ class GreyhavenChainTest(unittest.IsolatedAsyncioTestCase):
         await h.director.act2_night_transfer()
         return await h.director.act3_trial("expose")
 
-    async def test_offscreen_fire_drives_garen_action(self):
-        """离屏火灾驱动格伦移动，且不污染艾琳记忆。"""
-        with tempfile.TemporaryDirectory() as save_dir:
-            h = await build_greyhaven(GreyhavenPolicyProvider(), save_dir)
-            await h.director.mill_fire(save_lea=True)
-            state = h.game.get_world_state()
 
-        self.assertEqual(state["role_locations"]["garen"], "mill")
-        self.assertTrue(state["flags"]["lea_alive"])
-        self.assertTrue(
-            any("磨坊起火" in event["text"] for event in state["events"]["garen"])
-        )
-        self.assertFalse(
-            any("莉亚被困" in event["text"] for event in state["events"]["eileen"])
-        )
-
-    async def test_beacon_out_moves_eileen_to_tower(self):
-        """守夜灯事件驱动艾琳前往塔楼。"""
-        with tempfile.TemporaryDirectory() as save_dir:
-            h = await build_greyhaven(GreyhavenPolicyProvider(), save_dir)
-            await h.director.beacon_out()
-            state = h.game.get_world_state()
-
-        self.assertEqual(state["role_locations"]["eileen"], "tower")
 
     async def test_next_day_garen_recalls_and_player_moves(self):
         """次日格伦能回忆火灾，玩家移动到对话地点。"""
@@ -67,6 +47,14 @@ class GreyhavenChainTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result.response.say, "我记得磨坊那晚。")
         self.assertEqual(state["player_location"], "mill")
+        self.assertEqual(state["role_locations"]["garen"], "mill")
+        self.assertTrue(state["flags"]["lea_alive"])
+        self.assertTrue(
+            any("磨坊起火" in event["text"] for event in state["events"]["garen"])
+        )
+        self.assertFalse(
+            any("莉亚被困" in event["text"] for event in state["events"]["eileen"])
+        )
 
     async def test_engine_adapter_resolves_location_and_all(self):
         """引擎适配器能展开地点与全镇受众。"""

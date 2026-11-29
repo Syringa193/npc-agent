@@ -15,7 +15,7 @@ from pipeline.presets import PresetStack
 from conversation.event_stream import EventStreamView
 from conversation.plugins.api import PluginAPI
 from conversation.role.hooks import RoleHookAPI
-from conversation.role.types import REACT, HistoryEntry, RoleCard, RoleRecord, RoleView
+from conversation.role.types import HistoryEntry, Record, RecordStore, RoleCard, RoleView
 from conversation.types import (
     Activation,
     Effect,
@@ -139,7 +139,7 @@ class GameSession:
         payload: dict | None = None,
         *,
         source_id: str | None = None,
-        intent: str = REACT,
+        message_role: str = "system",
         activation: Activation = Activation.AUTO,
         meta: dict | None = None,
     ) -> TurnResult | None:
@@ -148,7 +148,7 @@ class GameSession:
             role_id,
             payload,
             source_id=source_id,
-            intent=intent,
+            message_role=message_role,
             activation=activation,
             meta=meta,
         )
@@ -164,12 +164,6 @@ class GameSession:
     async def cancel_role(self, role_id: str, reason: str = "canceled") -> None:
         """取消角色当前工作。"""
         await self._pipeline.cancel_role(role_id, reason)
-
-    async def initiate_role(
-        self, role_id: str, goal: str, *, meta: dict | None = None
-    ) -> TurnResult | None:
-        """让角色尝试主动发起一次回合。"""
-        return await self._pipeline.initiate_role(role_id, goal, meta=meta)
 
     async def deliver_effect(self, effect: Effect) -> EffectReceipt:
         """通过唯一效果入口改变节点状态。"""
@@ -189,6 +183,10 @@ class GameSession:
         """等待当前会话的对话工作结束。"""
         await self._pipeline.wait_idle()
 
+    def update_role_card(self, role_id: str, updates: dict) -> tuple[str, ...] | None:
+        """通过角色域统一提交卡更新。"""
+        return self._pipeline.update_role_card(role_id, updates)
+
     def get_role_view(self, role_id: str) -> RoleView | None:
         """返回角色只读视图。"""
         return self._pipeline.get_role_view(role_id)
@@ -203,9 +201,14 @@ class GameSession:
         """返回当前打开的角色 id。"""
         return self._pipeline.list_role_ids()
 
-    def get_saved_role(self, role_id: str) -> RoleRecord:
-        """读取角色存档。"""
-        return self._pipeline.get_saved_role(role_id)
+    @property
+    def records(self) -> RecordStore:
+        """返回会话记录存储，供宿主与插件读取。"""
+        return self._pipeline.records
+
+    def get_role_records(self, role_id: str) -> list[Record]:
+        """读取角色权威记录流。"""
+        return self._pipeline.get_role_records(role_id)
 
     def snapshot(self) -> dict:
         """返回会话观测快照。"""

@@ -1,6 +1,6 @@
 """系统组合根：组合 inbound、outbound 与对话层，不干涉对话层内部。
 
-外部只通过门面方法给 runtime 传话（perceive_role/submit/initiate_role 等）并
+外部只通过门面方法给 runtime 传话（perceive_role/submit/deliver_effect 等）并
 接收结果。角色服务的配方、共享注册表与工厂都在这里装配：runtime 只接收
 现成的 RoleManager 与注册表，不再知道 RoleServices 的内部形状。
 """
@@ -21,17 +21,16 @@ from conversation.role.manager import RoleManager
 from conversation.role.protocols import (
     ContextPipeline,
     LLMProvider,
-    MemoryStrategy,
-    RoleHooksStack,
-    RoleStore,
+    ResponseParse,
+    ResultRouter,
     ToolGateway,
 )
 from conversation.role.services import RoleServices
 from conversation.role.types import (
     HistoryEntry,
-    REACT,
+    Record,
+    RecordStore,
     RoleCard,
-    RoleRecord,
     RoleView,
     default_role_update_registry,
 )
@@ -61,7 +60,7 @@ class Pipeline:
         self,
         llm_provider: LLMProvider,
         context_builder: ContextPipeline,
-        role_store: RoleStore,
+        record_store: RecordStore,
         game_input: GameInputPort | None,
         game_output: GameOutputPort,
         *,
@@ -71,41 +70,40 @@ class Pipeline:
         topology: GraphTopology | None = None,
         tool_gateway: ToolGateway | None = None,
         runtime_cls: type[SingleRuntime] = SingleRuntime,
-        memory_strategy: MemoryStrategy | None = None,
-        hooks_factory: Callable[[RoleHooksStack | None], RoleHooksStack] | None = None,
+        response_parse: ResponseParse | None = None,
+        result_router: ResultRouter | None = None,
     ) -> None:
         """创建共享注册表、角色管理器、边界钩子与对话层 runtime。
 
         action/effect/tool/role-update 注册表由全角色共享；每个角色通过工厂创建
-        独立 RoleServices 和 hooks。自定义 tool gateway 不自动获得 ToolRegistry
-        的 schema，只有默认 gateway 才同时作为 schema provider。
+        独立 RoleServices 和 hooks。response_parse/result_router 由装配期注入，
+        自定义 tool gateway 不自动获得 ToolRegistry 的 schema，只有默认 gateway
+        才同时作为 schema provider。
         """
         self.events = EventStream()
+        self.records = record_store
         self.boundary = BoundaryHooks()
         self.dispatcher = ActionDispatcher(
             game_output=game_output,
             boundary=self.boundary,
             events=self.events,
+            records=record_store,
         )
         self.tools = tool_registry if tool_registry is not None else ToolRegistry()
         self.effects = EffectRegistry()
         self.role_updates = default_role_update_registry()
         self.actions: ActionRegistry = default_action_registry()
         self.context_builder = context_builder
-        self.memory_strategy = memory_strategy
         self._llm_provider = llm_provider
         self._provider_closed = False
-        self.roles = RoleManager(
-            role_store,
-            hooks_factory=hooks_factory,
-        )
+        self.roles = RoleManager(record_store)
 
         gateway = tool_gateway if tool_gateway is not None else self.tools
         self.roles.set_services_factory(
             lambda role_id: RoleServices(
                 context=context_builder,
                 provider=llm_provider,
-                store=role_store,
+                records=record_store,
                 hooks=self.roles.new_hooks(),
                 events=self.events,
                 effects=self.effects,
@@ -121,12 +119,15 @@ class Pipeline:
                     self.tools if gateway is self.tools else None
                 ),
                 llm_timeout_seconds=llm_timeout_seconds,
+                response_parse=response_parse,
+                result_router=result_router,
             )
         )
 
         self.runtime = runtime_cls(
             output_sink=self.dispatcher,
             events=self.events,
+            records=record_store,
             roles=self.roles,
             effects=self.effects,
             action_registry=self.actions,
@@ -186,7 +187,7 @@ class Pipeline:
         payload: dict | None = None,
         *,
         source_id: str | None = None,
-        intent: str = REACT,
+        message_role: str = "system",
         activation: Activation = Activation.AUTO,
         meta: dict | None = None,
     ) -> TurnResult | None:
@@ -195,7 +196,7 @@ class Pipeline:
             role_id,
             payload,
             source_id=source_id,
-            intent=intent,
+            message_role=message_role,
             activation=activation,
             meta=meta,
         )
@@ -232,13 +233,11 @@ class Pipeline:
         """
         return await self.runtime.deliver_effect(effect)
 
-    async def initiate_role(
-        self, role_id: str, goal: str, *, meta: dict | None = None
-    ) -> TurnResult | None:
-        """让角色尝试主动发起一次回合。"""
-        return await self.runtime.initiate_role(role_id, goal, meta=meta)
-
     # -- 只读查询 --------------------------------------------------------
+    def update_role_card(self, role_id: str, updates: dict) -> tuple[str, ...] | None:
+        """通过角色域统一提交卡更新。"""
+        return self.runtime.update_role_card(role_id, updates)
+
     def get_role_view(self, role_id: str) -> RoleView | None:
         """返回角色只读视图。"""
         return self.runtime.get_role_view(role_id)
@@ -253,9 +252,9 @@ class Pipeline:
         """返回已打开角色 id。"""
         return self.runtime.list_role_ids()
 
-    def get_saved_role(self, role_id: str) -> RoleRecord:
-        """从存档读取角色记录。"""
-        return self.runtime.get_saved_role(role_id)
+    def get_role_records(self, role_id: str) -> list[Record]:
+        """返回一个角色的权威记录流。"""
+        return self.runtime.get_role_records(role_id)
 
     def snapshot(self) -> dict:
         """返回 runtime 与插件能力的观测快照。"""

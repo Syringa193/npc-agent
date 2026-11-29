@@ -9,7 +9,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from conversation.role.types import REACT, REPLY
 from conversation.types import Activation, PerceivedEvent
 
 
@@ -18,13 +17,14 @@ class EngineEvent:
     """游戏侧原始事件的中性信封，默认 NEVER，只记录不激活。
 
     audience 是组/区域/角色提示，由游戏 resolver 解释；需要角色回应时必须显式
-    选择 AUTO/FORCE，环境广播不能借默认值意外消耗模型 token。
+    选择 AUTO/FORCE，环境广播不能借默认值意外消耗模型 token。message_role 由
+    游戏声明输入呈现方式，不参与激活裁决。
     """
 
     source_id: str = "game"
     payload: dict[str, Any] = field(default_factory=dict)
     audience: str | None = None
-    intent: str = REACT
+    message_role: str = "system"
     activation: Activation = Activation.NEVER
     meta: dict[str, Any] = field(default_factory=dict)
 
@@ -54,7 +54,7 @@ def direct_event(
     payload: dict[str, Any],
     *,
     source_id: str = "game",
-    intent: str = REPLY,
+    message_role: str = "user",
     activation: Activation = Activation.FORCE,
     meta: dict[str, Any] | None = None,
 ) -> PerceivedEvent:
@@ -67,7 +67,7 @@ def direct_event(
         role_id=role_id,
         payload=dict(payload),
         source_id=source_id,
-        intent=intent,
+        message_role=message_role,
         activation=activation,
         meta=dict(meta or {}),
     )
@@ -102,7 +102,7 @@ class BroadcastAdapter:
                     payload=dict(event.payload),
                     source_id=event.source_id,
                     activation=event.activation,
-                    intent=event.intent,
+                    message_role=event.message_role,
                     meta=dict(event.meta),
                 )
             )

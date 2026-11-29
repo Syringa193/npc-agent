@@ -29,12 +29,16 @@ class DefaultResultRouter:
             history = (
                 HistoryEntry(
                     "dialogue",
-                    {"say": response.say},
+                    {"text": response.say},
                     source_id=context.role_id,
+                    turn_id=context.token.turn_id,
                 ),
             )
         return TurnProduct(
-            role_patch=RolePatch(history=history),
+            role_patch=RolePatch(
+                history=history,
+                updates=tuple(response.role_updates),
+            ),
             runtime=RuntimeCommands(
                 say=response.say,
                 actions=tuple(response.actions),

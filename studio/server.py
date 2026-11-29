@@ -51,7 +51,7 @@ class StudioService:
         return await self._runtime.submit(
             str(data.get("audience", "all")),
             text.strip(),
-            intent=str(data.get("intent", "reply")),
+            message_role=str(data.get("message_role", "user")),
             source_id=str(data.get("source_id", "player")),
             activation=data.get("activation", "auto"),
             reveals=tuple(reveals),

@@ -13,9 +13,9 @@ from conversation.graph import (
     EdgeSet,
     GraphTopology,
 )
-from conversation.role.protocols import LLMProvider
+from conversation.role.protocols import LLMProvider, ResponseParse, ResultRouter
 from conversation.role.provider.mock import MockProvider
-from conversation.role.store.json_store import JsonRoleStore
+from conversation.role.store.record_store import JsonRecordStore
 from conversation.runtime import SingleRuntime
 from pipeline import Pipeline, PresetStack, install_preset
 from pipeline.channels import ChannelPlan
@@ -38,7 +38,9 @@ class GameToolGateway:
         """执行只读场景工具。"""
         if call.name == "look":
             return ToolResult(
-                call.call_id, True, {"view": self._game.get_role_view(role_id)}
+                call.call_id,
+                True,
+                {"view": self._game.get_role_view(role_id).data},
             )
         if call.name == "get_time":
             state = self._game.get_world_state()
@@ -55,7 +57,7 @@ class Harness:
     """场景装配结果：管线、游戏、默认栈与共享组件。"""
 
     pipeline: Pipeline
-    store: JsonRoleStore
+    store: JsonRecordStore
     provider: LLMProvider
     stack: PresetStack
     game: TextGame
@@ -77,6 +79,8 @@ async def build(
     decision_provider=None,
     memory_store=None,
     runtime_cls: type | None = None,
+    response_parse: ResponseParse | None = None,
+    result_router: ResultRouter | None = None,
 ) -> Harness:
     """按内容目录装配一个可直接运行的离线场景。"""
     root = (
@@ -114,24 +118,30 @@ async def build(
         {card.id: card.name for card in cards}, world.get("initial_state")
     )
     provider = provider or MockProvider()
-    store = JsonRoleStore(Path(save_dir))
+    store = JsonRecordStore(Path(save_dir) / "records.jsonl")
     pipeline = Pipeline(
         llm_provider=provider,
         context_builder=builder,
-        role_store=store,
+        record_store=store,
         game_input=game,
         game_output=game,
         topology=graph,
         tool_gateway=GameToolGateway(game),
         max_concurrent_turns=max_concurrent_turns,
         runtime_cls=runtime_cls or SingleRuntime,
+        response_parse=response_parse,
+        result_router=result_router,
     )
-    stack = install_preset(pipeline, memory_store=memory_store)
+    stack = install_preset(
+        pipeline,
+        memory_store=memory_store,
+        memory_view_provider=game.get_memory_view,
+    )
     policy_api = stack.api
     if decision_provider is not None:
-        from conversation.runtime.activation import install_decision_gates
+        from conversation.runtime.activation import install_decision_gate
 
-        install_decision_gates(policy_api, decision_provider)
+        install_decision_gate(policy_api, decision_provider)
 
     routing = stack.routing
     if routing is None:

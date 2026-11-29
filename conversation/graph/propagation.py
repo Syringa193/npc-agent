@@ -1,4 +1,4 @@
-"""信息传递：提交后沿出边把台词作为 speech effect 投递给邻居。
+"""信息传递：真实交付后沿出边把台词作为 speech effect 投递给邻居。
 
 只负责“谁把哪句话传给谁”，不解释通道权限、定向受众或可见性；这些由
 routing.py 的路由层修改或过滤。传播深度只用于收口环路。
@@ -10,13 +10,14 @@ import asyncio
 from collections.abc import Callable
 from typing import Any
 
-from conversation.role.types import HistoryEntry
-from conversation.turn_events import HistoryCommitted
+from conversation.actions import Say
+from conversation.turn_events import TurnAborted, TurnCompleted, TurnSettled
 from conversation.types import Activation, Effect, EffectResult, EffectTarget
+from conversation.role.types import HistoryEntry
 
 
 class SpeechPropagation:
-    """提交后沿拓扑出边传播 speech 的默认实现。"""
+    """回合真实交付后沿拓扑出边传播 speech 的默认实现。"""
 
     def __init__(
         self,
@@ -29,18 +30,19 @@ class SpeechPropagation:
         self._on_turn_delivered = on_turn_delivered
         self._api: Any = None
         self._topology: Any = None
+        self._propagating: set[str] = set()
 
-    # -- 安装 ------------------------------------------------------------
     def install(self, api: Any) -> None:
-        """注册 speech 处理器与提交后扇出。"""
+        """注册 speech 处理器与交付后扇出。"""
         if self._api is not None:
             raise RuntimeError("SpeechPropagation 已经安装")
         self._api = api
         self._topology = api.views.topology
         api.register_effect("speech", self._receive_speech, "节点间话语")
-        api.on_event(HistoryCommitted, self._on_commit)
+        api.on_event(TurnCompleted, self._on_completed)
+        api.on_event(TurnAborted, self._on_aborted)
+        api.on_event(TurnSettled, self._on_settled)
 
-    # -- 传输 ------------------------------------------------------------
     @staticmethod
     def _receive_speech(node: EffectTarget, effect: Effect) -> EffectResult:
         """目标节点收到话语：记录观察，并按 effect.activation 决定开工。"""
@@ -57,27 +59,36 @@ class SpeechPropagation:
                 "observation",
                 {"kind": "heard_speech", "text": description},
                 source_id=source if visible else None,
+                message_role="user",
+                turn_id=str(
+                    effect.meta.get("turn_id", effect.meta.get("origin_turn_id", ""))
+                ),
             )
         )
         return EffectResult(
-            activate=effect.activation is not Activation.NEVER, reason="speech"
+            request_work=effect.activation is not Activation.NEVER,
+            reason="speech",
         )
 
-    def _on_commit(self, event: HistoryCommitted) -> None:
-        """非会议回合提交后沿出边扇出已提交台词。"""
+    def _on_completed(self, event: TurnCompleted) -> None:
+        """从真实执行结果提取台词并沿出边扇出。"""
         if event.trigger.meta.get("meeting_id"):
             self._finish(event.turn_id)
             return
         lines = [
-            str(entry.payload["say"])
-            for entry in event.patch.history
-            if entry.kind == "dialogue" and entry.payload.get("say")
+            action.text
+            for action in event.result.executed
+            if isinstance(action, Say) and action.text
         ]
         if not lines:
             self._finish(event.turn_id)
             return
-        depth = int(event.trigger.meta.get("depth", 0))
-        if depth >= self._max_depth:
+        try:
+            depth = int(event.trigger.meta.get("depth", 0))
+        except (TypeError, ValueError, OverflowError):
+            self._finish(event.turn_id)
+            return
+        if depth < 0 or depth >= self._max_depth:
             self._finish(event.turn_id)
             return
         text = "\n".join(lines)
@@ -88,6 +99,7 @@ class SpeechPropagation:
                     target_id=target_id,
                     kind="speech",
                     data={"text": text},
+                    message_role="user",
                     activation=Activation.AUTO,
                     meta={
                         "turn_id": event.turn_id,
@@ -98,16 +110,28 @@ class SpeechPropagation:
             for target_id in self._targets_of(event.role_id)
         ]
         if deliveries and self._on_turn_delivered is not None:
-            self._api.spawn(
-                self._after_delivery(event.turn_id, deliveries)
-            )
+            self._propagating.add(event.turn_id)
+            self._api.spawn(self._after_delivery(event.turn_id, deliveries))
         elif not deliveries:
             self._finish(event.turn_id)
 
+    def _on_aborted(self, event: TurnAborted) -> None:
+        """中止回合释放可选清理回调；待传播任务仍由投递任务收尾。"""
+        if event.turn_id not in self._propagating:
+            self._finish(event.turn_id)
+
+    def _on_settled(self, event: TurnSettled) -> None:
+        """无待传播任务时清理；有任务时由 _after_delivery 收尾。"""
+        if event.turn_id not in self._propagating:
+            self._finish(event.turn_id)
+
     async def _after_delivery(self, turn_id: str, deliveries: list) -> None:
-        """等待本回合传播落地后通知清理。"""
-        await asyncio.gather(*deliveries, return_exceptions=True)
-        self._finish(turn_id)
+        """等待本回合传播落地后通知清理；取消时也要释放受众标记。"""
+        try:
+            await asyncio.gather(*deliveries, return_exceptions=True)
+        finally:
+            self._propagating.discard(turn_id)
+            self._finish(turn_id)
 
     def _finish(self, turn_id: str) -> None:
         """调用可选的回合清理回调。"""

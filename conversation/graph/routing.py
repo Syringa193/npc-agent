@@ -12,6 +12,7 @@ from typing import Any
 
 from conversation.turn_events import EdgeChanged
 from conversation.types import (
+    Activation,
     ActivationContext,
     Effect,
     EffectDrop,
@@ -19,17 +20,42 @@ from conversation.types import (
 
 
 def parse_permission(data: dict | None) -> dict:
-    """解析一条通道权限；模型写权限缺省拒绝，效果配额缺省为 2。"""
-    data = data or {}
+    """解析通道权限；缺省拒绝激活，非法可见性与写权限按关闭处理。"""
+    data = data if isinstance(data, dict) else {}
+    visible = data.get("visible", True)
+    if not isinstance(visible, bool):
+        visible = False
+    can_activate = data.get("can_activate", False)
+    if not isinstance(can_activate, bool):
+        can_activate = False
     writes = data.get("writes", ())
     if isinstance(writes, str):
         writes = (writes,)
+    elif not isinstance(writes, (list, tuple, set, frozenset)):
+        writes = ()
+    max_effects = _non_negative_int(data.get("max_effects", 2))
     return {
-        "visible": bool(data.get("visible", True)),
-        "can_activate": bool(data.get("can_activate", False)),
-        "writes": frozenset(str(kind) for kind in writes),
-        "max_effects": max(0, int(data.get("max_effects", 2))),
+        "visible": visible,
+        "can_activate": can_activate,
+        "writes": frozenset(kind for kind in writes if isinstance(kind, str) and kind),
+        "max_effects": max_effects,
     }
+
+
+def _non_negative_int(value: Any) -> int:
+    """解析非负整数配置；布尔、浮点小数与非法值一律按 0。"""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        return max(0, int(value)) if value.is_integer() else 0
+    if isinstance(value, str):
+        try:
+            return max(0, int(value))
+        except ValueError:
+            return 0
+    return 0
 
 
 class ChannelRouting:
@@ -112,7 +138,7 @@ class ChannelRouting:
         """按通道权限与定向受众过滤 speech，必要时隐藏来源。"""
         if effect.kind != "speech":
             return effect
-        turn_id = str(effect.meta.get("turn_id", ""))
+        turn_id = str(effect.meta.get("turn_id", effect.meta.get("origin_turn_id", "")))
         allowed = self._directed.get(turn_id)
         visible = True
         if allowed is not None:
@@ -129,15 +155,19 @@ class ChannelRouting:
             return replace(effect, meta={**effect.meta, "visible": False})
         return effect
 
-    async def _activation_policy(self, context: ActivationContext) -> bool:
+    async def _activation_policy(
+        self, context: ActivationContext
+    ) -> Activation:
         """角色来源的触发必须拥有 can_activate；外部来源默认放行。"""
         source_id = context.trigger.source_id or ""
         if not source_id or source_id == context.role_id:
-            return True
+            return Activation.AUTO
         if self._roles.get(source_id) is None:
-            return True
+            return Activation.AUTO
         permission = self._permission(source_id, context.role_id)
-        return bool(permission and permission["can_activate"])
+        if permission and permission["can_activate"]:
+            return Activation.AUTO
+        return Activation.NEVER
 
     def _permission(self, source: str, target: str) -> dict | None:
         """取精确权限条目；不存在时回退到该源的通配权限。"""
@@ -172,10 +202,11 @@ class ChannelRouting:
                 continue
             await self._api.deliver_effect(
                 Effect(
-                    source_id="routing",
+                    source_id="",
                     target_id=target_id,
                     kind="cancel",
                     reason=f"edge_changed:{event.reason or source}",
+                    meta={"runtime_internal": True},
                 )
             )
 

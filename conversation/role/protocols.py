@@ -1,33 +1,35 @@
-"""角色层共享接口：只描述能力表面，不依赖具体实现。
+"""角色层共享接口：公开能力合同与内部协作端口集中定义。
 
 跨 context、agent、hooks、provider、store 的 Protocol 集中放在这里，避免循环
-import 与把执行文件变成合同目录。无行为数据放 role/types.py；子域专有的
-DTO 与执行机器仍由所属文件持有。TYPE_CHECKING 只用于避免合同之间的运行期环。
+import 与把执行文件变成合同目录。__all__ 只列出面向用户的能力合同和 hook 载荷；
+ContextRolePort/EventSink/AgentTurnHost 等内部端口仍可显式 import，但不属于公开面。
+无行为数据放 role/types.py；TYPE_CHECKING 只用于避免合同之间的运行期环。
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING, Any, Protocol
 
 from conversation.role.types import (
     ContextBuild,
     ContextPolicy,
+    GameView,
     HistoryEntry,
     LLMRequest,
+    LLMRequestOptions,
     LLMResponse,
     Message,
     ModelResponse,
     ResultRouteContext,
     RoleCard,
     RoleHookContext,
-    RoleRecord,
+    RoleView,
     StabilityTier,
     ToolCall,
     ToolCallContext,
     ToolExchange,
     ToolLoopState,
-    ToolPolicy,
     ToolResult,
     TurnPhase,
     TurnProduct,
@@ -45,11 +47,8 @@ AfterContextBuild = Callable[
     ContextBuild | None | Awaitable[ContextBuild | None],
 ]
 BeforeLLMRequest = Callable[
-    [RoleHookContext, LLMRequest],
-    LLMRequest | None | Awaitable[LLMRequest | None],
-]
-BeforeParse = Callable[
-    [RoleHookContext, str], str | None | Awaitable[str | None]
+    [RoleHookContext, LLMRequestOptions],
+    LLMRequestOptions | None | Awaitable[LLMRequestOptions | None],
 ]
 AfterParse = Callable[
     [RoleHookContext, ModelResponse],
@@ -77,9 +76,9 @@ class ContextPipeline(Protocol):
     def build(
         self,
         role: ContextRolePort,
-        intent_kind: str,
         trigger: dict,
-        game_view: dict | None,
+        game_view: GameView | None,
+        message_role: str = "system",
     ) -> ContextBuild:
         """构建当前回合的上下文；必须保留 trigger。"""
         ...
@@ -143,8 +142,8 @@ class ContextRolePort(Protocol):
         ...
 
     @property
-    def tool_policy(self) -> ToolPolicy:
-        """按当前角色卡派生的工具策略。"""
+    def state(self) -> dict[str, Any]:
+        """角色私有可变状态的只读副本。"""
         ...
 
     def history_snapshot(self, limit: int | None = None) -> tuple[HistoryEntry, ...]:
@@ -165,26 +164,17 @@ class ContextContributor(Protocol):
     def render(
         self,
         role: ContextRolePort,
-        intent_kind: str,
         trigger: dict,
-        game_view: dict | None,
+        game_view: GameView | None,
     ) -> list[Message]:
         """返回本来源生成的消息；无内容时返回空列表。"""
-        ...
-
-
-class MemoryStrategy(Protocol):
-    """可替换记忆能力：向上下文提供一个 role-aware contributor。"""
-
-    def contributor(self) -> ContextContributor:
-        """返回记忆能力的上下文来源。"""
         ...
 
 
 class GameViewProvider(Protocol):
     """按角色读取游戏侧视图；没有视图时返回 None。"""
 
-    def __call__(self, role_id: str) -> dict[str, Any] | None:
+    def __call__(self, role_id: str) -> GameView | None:
         """返回该角色已知的游戏视图。"""
         ...
 
@@ -205,6 +195,7 @@ class ResponseParse(Protocol):
         self,
         actions: dict[str, dict],
         effects: dict[str, dict],
+        role_updates: dict[str, dict],
         tools: list[dict],
     ) -> dict:
         """返回与 parse 一致的模型输出 JSON schema。"""
@@ -227,6 +218,31 @@ class ResultRouter(Protocol):
         ...
 
 
+class RoleUpdateTarget(Protocol):
+    """角色更新 handler 可见的窄门面；不暴露提交入口或活 Role。"""
+
+    @property
+    def id(self) -> str:
+        """角色唯一标识。"""
+        ...
+
+    def view(self) -> RoleView:
+        """返回角色只读快照。"""
+        ...
+
+    def history_snapshot(self, limit: int | None = None) -> tuple[HistoryEntry, ...]:
+        """返回独立历史快照。"""
+        ...
+
+    def update_card(self, updates: dict) -> tuple[str, ...]:
+        """按角色域白名单更新卡字段。"""
+        ...
+
+    def replace_state(self, state: dict) -> None:
+        """替换角色私有可变状态。"""
+        ...
+
+
 class RoleHooksRegistry(Protocol):
     """角色钩子的注册表面；默认实现由 RoleHooks 提供。"""
 
@@ -242,24 +258,8 @@ class RoleHooksRegistry(Protocol):
         """注册模型请求前的变换钩子。"""
         ...
 
-    def on_before_parse(self, fn: BeforeParse) -> Callable[[], None]:
-        """注册解析前的文本清洗钩子。"""
-        ...
-
     def on_after_parse(self, fn: AfterParse) -> Callable[[], None]:
         """注册解析后的响应变换钩子。"""
-        ...
-
-    def register_response_parse(
-        self, parser: ResponseParse
-    ) -> Callable[[], None]:
-        """注册模型格式解析器覆盖。"""
-        ...
-
-    def register_result_router(
-        self, router: ResultRouter
-    ) -> Callable[[], None]:
-        """注册结果路由器覆盖。"""
         ...
 
     def on_before_tool_call(
@@ -291,27 +291,15 @@ class RoleHooksPort(Protocol):
         ...
 
     async def before_llm_request(
-        self, context: RoleHookContext, request: LLMRequest
-    ) -> LLMRequest:
-        """模型请求发出前的转换钩子。"""
-        ...
-
-    async def before_parse(self, context: RoleHookContext, raw: str) -> str:
-        """原始输出解析前的清洗钩子。"""
+        self, context: RoleHookContext, options: LLMRequestOptions
+    ) -> LLMRequestOptions:
+        """模型请求发出前的参数变换钩子。"""
         ...
 
     async def after_parse(
         self, context: RoleHookContext, response: ModelResponse
     ) -> ModelResponse:
         """模型响应解析完成后的转换钩子。"""
-        ...
-
-    def response_parse(self, default: ResponseParse) -> ResponseParse:
-        """返回本角色覆盖的模型格式解析器，否则使用注入默认实现。"""
-        ...
-
-    def result_router(self, default: ResultRouter) -> ResultRouter:
-        """返回本角色覆盖的结果路由器，否则使用注入默认实现。"""
         ...
 
     async def before_tool_call(
@@ -387,55 +375,19 @@ class LLMProvider(Protocol):
         ...
 
 
-class RoleStore(Protocol):
-    """角色历史存档协议；角色卡与运行状态不属于 store。
-
-    load/save 只交换带版本与 seq 的历史记录；save 必须原子覆盖并在失败时保留
-    旧快照，不得修改调用方输入。游戏侧负责卡字段的持久化。
-    """
-
-    def load(self, role_id: str) -> RoleRecord:
-        """读取角色历史；不存在时返回空记录。"""
-        ...
-
-    def save(self, role_id: str, history: Sequence[HistoryEntry]) -> None:
-        """原子覆盖历史快照；失败时保持旧快照，且不得修改或保留输入。"""
-        ...
-
-    def delete(self, role_id: str) -> bool:
-        """删除存档；返回是否存在并已删除。"""
-        ...
-
-    def list_ids(self) -> tuple[str, ...]:
-        """列出所有可读取的角色 id。"""
-        ...
-
-
 __all__ = [
     "AfterContextBuild",
     "AfterParse",
     "AfterToolCall",
-    "AgentRolePort",
-    "AgentTurnHost",
     "BeforeLLMRequest",
-    "BeforeParse",
     "BeforeToolCall",
     "Compactor",
     "ContextContributor",
     "ContextPipeline",
-    "ContextRolePort",
-    "EventSink",
-    "GameViewProvider",
     "LLMProvider",
-    "MemoryStrategy",
     "ResponseParse",
     "ResultRouter",
-    "RoleHooksPort",
-    "RoleHooksRegistry",
-    "RoleHooksStack",
-    "RoleStore",
-    "SchemaSource",
+    "RoleUpdateTarget",
     "ToolGateway",
     "ToolLoopContinue",
-    "ToolSchemaProvider",
 ]

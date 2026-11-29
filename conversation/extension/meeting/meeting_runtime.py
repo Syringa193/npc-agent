@@ -17,6 +17,7 @@ from collections import OrderedDict
 from dataclasses import replace
 from typing import Any
 
+from conversation.actions import Say
 from conversation.extension.meeting.types import (
     MeetingActCommitted,
     MeetingDecision,
@@ -39,7 +40,6 @@ from conversation.extension.meeting.policy import eligible_candidates, validate_
 from conversation.extension.meeting.scope import MeetingScope
 from conversation.extension.meeting.sessions import MeetingSessions
 from conversation.runtime import SingleRuntime
-from conversation.role.types import REACT
 from conversation.scheduler.causal import CausalPolicy
 from conversation.scheduler.priority import AgingRule, PriorityRule
 from conversation.scheduler.rules import CompositeRule
@@ -340,7 +340,7 @@ class MeetingRuntime(SingleRuntime):
             if result is None:
                 return await self._finish_scope(scope, "failed", "turn_failed")
             scope.end_act()
-            await self._deliver_acts(scope, first_new_act)
+            await self._deliver_acts(scope, first_new_act, result)
 
     async def _run_meeting_turn(
         self, scope: MeetingScope, turn: MeetingTurn, act_id: str
@@ -369,7 +369,6 @@ class MeetingRuntime(SingleRuntime):
                 turn.speaker_id,
                 payload,
                 source_id="meeting",
-                intent=REACT,
                 activation=Activation.FORCE,
                 meta={
                     "meeting_id": scope.meeting_id,
@@ -403,14 +402,39 @@ class MeetingRuntime(SingleRuntime):
             wait=False,
         )
 
-    async def _deliver_acts(self, scope: MeetingScope, start: int) -> None:
-        """把新提交行为按受众与可见性投影给其他成员。"""
+    async def _deliver_acts(
+        self, scope: MeetingScope, start: int, result: TurnResult
+    ) -> None:
+        """把真实交付的行为按受众与可见性投影给其他成员。"""
+        executed_actions = tuple(
+            action_data(action)
+            for action in result.executed
+            if not isinstance(action, Say)
+        )
         for act in scope.acts[start:]:
+            if act.turn_id != result.turn_id:
+                continue
+            delivered_say = result.response.say if result.spoke else None
+            if not delivered_say and not executed_actions and act.kind != "silence":
+                continue
+            delivered_kind = (
+                "speech"
+                if delivered_say
+                else "action"
+                if executed_actions
+                else "silence"
+            )
+            delivered = replace(
+                act,
+                kind=delivered_kind,
+                say=delivered_say,
+                actions=executed_actions,
+            )
             for role_id in act.audience:
                 if role_id == act.speaker_id:
                     continue
                 visible = role_id in act.visible_to
-                payload = act_payload(act, visible)
+                payload = act_payload(delivered, visible)
                 await self.deliver_effect(
                     Effect(
                         source_id=act.speaker_id if visible else "meeting",
