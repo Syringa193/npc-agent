@@ -1,28 +1,21 @@
 """可替换预设：把正交默认组件组装成 minimal/standard/causal/full。
 
-预设只安装组件，不建图、不从活角色推断权限。拓扑与通道权限由游戏通过
-ChannelPlan 显式提供；传播、路由（受众/通道权限）与调度策略分别安装，
-因果与优先级可独立组合并同时启用。权限组件必须显式接收 channel_permissions。
-默认实现位于 runtime/graph/scheduler/actions/effects，不在 plugins/defaults。
+预设只通过 runtime 安装组件，不直接持有 graph/activation/scheduler 实现，也不
+隐式建图。拓扑与权限由游戏通过 ChannelPlan + update_edge 显式提供；传播、路由
+（受众/通道权限）与调度策略分别安装，因果与优先级可独立组合并同时启用。
+权限组件必须显式接收 channel_permissions。默认实现位于
+runtime/graph/scheduler/actions/effects，不在 plugins/defaults。
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from conversation.actions import install_actions
 from conversation.effects import EffectGuardPlugin, install_card_updates
-from conversation.graph.propagation import SpeechPropagation
-from conversation.graph.routing import ChannelRouting
 from conversation.plugins.api import PluginAPI
-from conversation.runtime.activation import install_activation
-from conversation.scheduler.causal import install_causal
-from conversation.scheduler.priority import install_priority
 from conversation.role.hooks.api import RoleHookAPI
-from conversation.role.protocols import ContextContributor
-from conversation.role.store.memory import install as install_memory
 
 if TYPE_CHECKING:
     from pipeline.core import Pipeline
@@ -30,18 +23,13 @@ if TYPE_CHECKING:
 
 @dataclass
 class PresetStack:
-    """预设装配句柄，拥有表层 API、角色钩子 API 与可选默认组件。
+    """预设装配句柄，拥有表层 API 与角色钩子 API。
 
-    close 先关闭角色钩子再关闭表层 API，不按安装逆序；memory 只对默认
-    MemoryService 暴露 store，自定义 contributor 不要求具有该属性。
+    close 先关闭角色钩子再关闭表层 API，不按安装逆序。
     """
 
     api: PluginAPI
     role_api: RoleHookAPI
-    memory: Any | None
-    routing: ChannelRouting | None = None
-    propagation: SpeechPropagation | None = None
-    effect_guard: EffectGuardPlugin | None = None
     components: tuple[str, ...] = ()
 
     def close(self) -> None:
@@ -59,7 +47,6 @@ _ALL_COMPONENTS = (
     "activation",
     "propagation",
     "audience",
-    "memory",
     "causal",
     "priority",
     "edge_permissions",
@@ -72,7 +59,6 @@ _STANDARD = {
     "activation",
     "propagation",
     "audience",
-    "memory",
 }
 _PRESET_COMPONENTS: dict[str, set[str]] = {
     "minimal": set(),
@@ -87,6 +73,26 @@ def validate_preset_overrides(overrides: dict[str, bool | None]) -> None:
     unknown = set(overrides) - set(_ALL_COMPONENTS)
     if unknown:
         raise ValueError(f"未知预设组件: {sorted(unknown)[0]}")
+
+
+def validate_preset(
+    preset: str | None,
+    overrides: dict[str, bool | None],
+    channel_permissions: dict | None,
+) -> None:
+    """在装配任何资源前校验预设名、组件覆盖与权限前置条件。
+
+    preset=None 只校验覆盖键拼写；否则解析组件开关，并要求权限组件显式
+    提供 channel_permissions。便捷装配必须在创建 Pipeline 前调用，避免
+    配置错误在 install_preset 阶段才失败、留下无人关闭的半装配资源。
+    """
+    if preset is None:
+        validate_preset_overrides(overrides)
+        return
+    config = _resolve(preset, **overrides)
+    needs_permissions = config["edge_permissions"] or config["effect_guard"]
+    if needs_permissions and channel_permissions is None:
+        raise ValueError("启用权限组件时必须显式提供 channel_permissions")
 
 
 def _resolve(preset: str, **overrides: bool | None) -> dict[str, bool]:
@@ -107,15 +113,11 @@ def install_preset(
     pipeline: "Pipeline",
     *,
     preset: str = "standard",
-    memory_store: Any | None = None,
-    memory_contributor: ContextContributor | None = None,
-    memory_view_provider: Callable[[str], dict[str, Any]] | None = None,
     actions: bool | None = None,
     card_updates: bool | None = None,
     activation: bool | None = None,
     propagation: bool | None = None,
     audience: bool | None = None,
-    memory: bool | None = None,
     causal: bool | None = None,
     priority: bool | None = None,
     edge_permissions: bool | None = None,
@@ -124,8 +126,9 @@ def install_preset(
 ) -> PresetStack:
     """安装正交默认组合，权限组件必须使用显式通道表。
 
-    standard/causal/full 只表达组件包含关系，priority 默认关闭且可与 causal 叠加；
-    自定义 memory strategy 直接注册 contributor，默认路径才创建并暴露 MemoryStore。
+    standard/causal/full 只表达组件包含关系，priority 默认关闭且可与 causal 叠加。
+    记忆等业务能力由开发者通过 `register_context_source` 或 role hooks 注入，
+    不进入默认预设。
     """
     config = _resolve(
         preset,
@@ -134,7 +137,6 @@ def install_preset(
         activation=activation,
         propagation=propagation,
         audience=audience,
-        memory=memory,
         causal=causal,
         priority=priority,
         edge_permissions=edge_permissions,
@@ -154,68 +156,39 @@ def install_preset(
         install_card_updates(api)
         components.append("card_updates")
     if config["activation"]:
-        install_activation(api)
+        pipeline.runtime.install_activation(api)
         components.append("activation")
 
-    routing_plugin = None
-    if config["audience"] or config["edge_permissions"]:
-        routing_plugin = ChannelRouting(
+    if config["audience"] or config["edge_permissions"] or config["propagation"]:
+        pipeline.runtime.install_graph(
+            api,
             permissions=(
                 channel_permissions if config["edge_permissions"] else None
             ),
             audience=config["audience"],
             enforce_permissions=config["edge_permissions"],
+            propagation=config["propagation"],
         )
-        routing_plugin.install(api)
-
-    propagation_plugin = None
     if config["propagation"]:
-        propagation_plugin = SpeechPropagation(
-            on_turn_delivered=(
-                routing_plugin.clear if routing_plugin is not None else None
-            )
-        )
-        propagation_plugin.install(api)
         components.append("propagation")
     if config["causal"]:
-        install_causal(api)
+        pipeline.runtime.install_causal(api)
         components.append("causal")
     if config["priority"]:
-        install_priority(api)
+        pipeline.runtime.install_priority(api)
         components.append("priority")
     if config["audience"]:
         components.append("audience")
     if config["edge_permissions"]:
         components.append("edge_permissions")
 
-    guard_plugin = None
     if config["effect_guard"]:
-        guard_plugin = EffectGuardPlugin(permissions=channel_permissions)
-        guard_plugin.install(api)
+        EffectGuardPlugin(permissions=channel_permissions).install(api)
         components.append("effect_guard")
 
     role_api = pipeline.make_role_hooks_api()
-    if config["memory"]:
-        if memory_contributor is None:
-            service = install_memory(
-                role_api,
-                memory_store,
-                view_provider=memory_view_provider,
-            )
-            store = service.store if service is not None else None
-        else:
-            role_api.register_contributor(memory_contributor)
-            store = None
-        components.append("memory")
-    else:
-        store = memory_store
-
     return PresetStack(
         api=api,
         role_api=role_api,
-        memory=store,
-        routing=routing_plugin,
-        propagation=propagation_plugin,
-        effect_guard=guard_plugin,
         components=tuple(components),
     )

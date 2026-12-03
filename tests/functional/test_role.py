@@ -1,106 +1,146 @@
-"""Role 域测试：视图、历史、原子写回、上下文、记忆与存档。"""
+"""Role 域测试：视图、历史、原子写回、上下文与测试记忆示例。"""
 
 
-from pathlib import Path
-from unittest.mock import Mock, patch
 import json
 import tempfile
 import unittest
 from collections.abc import Sequence
+from pathlib import Path
+from unittest.mock import Mock, patch
 
-from conversation.actions import default_action_registry
+from conversation.response_parse import DefaultResponseParser, DefaultResultRouter
 from conversation.role import (
     RoleCard,
     RoleManager,
     RolePatch,
-    RoleUpdateRegistry,
+    RoleUpdate,
+    RoleUpdateError,
     RoleView,
+    RoleViewOptions,
 )
-from conversation.role.role import Role
-from conversation.role.services import RoleServices
 from conversation.role.context.builder import ContextBuilder
 from conversation.role.context.compaction import (
-    CompactionReport,
     CompactionRequest,
-    CompactionResult,
     ContextCompactionError,
     compact_characters,
     compact_turns,
     validate_compaction_result,
 )
-from conversation.role.context.sources import DialogueHistory
-from conversation.role.context.state import RoleStateContributor
-from conversation.role.hooks import RoleHooks
+from conversation.role.context.sources import DialogueHistory, RoleStateContributor
+from conversation.role.hooks import RoleHookAPI, RoleHooks
 from conversation.role.hooks.hook_bus import HookBus
-from conversation.role.store.memory import (
+from conversation.role.protocols import StoreProtocol
+from conversation.role.role import Role
+from conversation.role.store.record_store import JsonRecordStore, MemoryRecordStore
+from conversation.role.store.role_store import RoleStore
+from conversation.role.types import (
+    AssembledContext,
+    ContextBlock,
+    ContextPolicy,
+    HistoryEntry,
+    LLMRequest,
+    LLMRequestOptions,
+    LLMResponse,
+    Message,
+    ModelResponse,
+    Record,
+    RoleHookContext,
+    RolePatch,
+    RoleUpdate,
+    StabilityTier,
+    ToolCall,
+    ToolCallContext,
+    ToolExchange,
+    ToolLoopState,
+    ToolResult,
+    TurnPhase,
+    TurnToken,
+)
+from conversation.turn_events import HistoryCommitted, TurnAborted, TurnCompleted
+from conversation.types import EventStream, GameView
+from outbound.output_port import ActionResult
+from pipeline import Pipeline
+from tests.support.memory import (
     MemoryContributor,
     MemoryRecord,
     MemoryService,
     MemoryStore,
 )
-from conversation.role.store.memory.retrieval import summarize_records
-from conversation.role.store.memory.sync import history_record, sync_store
-from conversation.role.provider.mock import MockProvider
-from conversation.role.store.record_store import (
-    JsonRecordStore,
-    MemoryRecordStore,
-)
-from conversation.turn_events import HistoryCommitted, TurnAborted, TurnCompleted
-from conversation.role.types import (
-    ContextBlock,
-    ContextBuild,
-    ContextPolicy,
-    HistoryEntry,
-    LLMRequest,
-    LLMResponse,
-    GameView,
-    Message,
-    Record,
-    RecordStore,
-    RoleHookContext,
-    RolePatch,
-    RoleUpdate,
-    StabilityTier,
-    default_role_update_registry,
-    ToolCall,
-    ToolCallContext,
-    TurnPhase,
-    TurnToken,
-)
-from conversation.effects import default_effect_registry
-from conversation.event_stream import EventStream
-from outbound.output_port import ActionResult
-from pipeline import Pipeline
+from tests.support.memory.retrieval import summarize_records
+from tests.support.memory.sync import history_record, sync_store
+from tests.support.mock_provider import MockProvider
 
 
-def _role_services(records: RecordStore | None = None, **overrides) -> RoleServices:
-    """创建最小角色服务，默认使用内存记录流。"""
+def _role_dependencies(
+    records: StoreProtocol | None = None, **overrides
+) -> dict:
+    """创建 Role 所需的最小依赖，默认使用内存记录流。"""
+    backing = records if records is not None else MemoryRecordStore()
     options = {
         "context": ContextBuilder(),
         "provider": MockProvider(),
-        "records": records if records is not None else MemoryRecordStore(),
+        "records": backing,
+        "role_store": RoleStore(backing),
         "hooks": RoleHooks(),
         "events": EventStream(),
-        "game_view_provider": lambda role_id: None,
-        "effects": default_effect_registry(),
-        "actions": default_action_registry(),
+        "response_parser": DefaultResponseParser(),
+        "result_router": DefaultResultRouter(),
     }
     options.update(overrides)
-    return RoleServices(**options)
+    return options
 
 
-def _attached_role(card: RoleCard, **overrides) -> Role:
-    """创建已装配记录服务的角色。"""
-    role = Role(card)
-    role.attach_services(_role_services(**overrides))
-    return role
+def _make_role(
+    card: RoleCard,
+    history: list[HistoryEntry] | None = None,
+    **overrides,
+) -> Role:
+    """创建一个直接持有依赖的角色。"""
+    return Role(card, history, **_role_dependencies(**overrides))
+
+
+def _apply(role: Role, update: RoleUpdate) -> RolePatch:
+    """用单字段补丁走 Role 的唯一提交事务。"""
+    return role.apply_patch(RolePatch(updates=(update,)))
+
+
+def _committed_history(patch: RolePatch) -> tuple[HistoryEntry, ...]:
+    """展开补丁中的已提交历史更新。"""
+    entries: list[HistoryEntry] = []
+    for update in patch.updates:
+        if update.field == "history":
+            value = update.value
+            entries.extend(value if isinstance(value, (list, tuple)) else (value,))
+    return tuple(entries)
+
+
+def _history(roles: RoleManager, role_id: str):
+    """经 Manager 的统一读取入口取得历史快照。"""
+    view = roles.view(role_id, RoleViewOptions(include_history=True))
+    return view.history if view is not None else None
+
+
+def _role_factory(records: StoreProtocol, **overrides):
+    """创建绑定指定记录流的角色构造器。"""
+    def factory(state, hooks):
+        return _make_role(
+            state.card,
+            list(state.history),
+            configs=state.configs,
+            records=records,
+            role_store=RoleStore(records),
+            hooks=hooks,
+            last_seq=state.last_seq,
+            **overrides,
+        )
+    return factory
 
 
 class RoleViewContractTest(unittest.TestCase):
     """角色跨层只读合同。"""
 
     def setUp(self) -> None:
-        """准备一个带配置与秘密的角色。"""
+        """准备一个带策略、配置与秘密的角色。"""
         card = RoleCard(
             "x",
             "测试",
@@ -108,32 +148,30 @@ class RoleViewContractTest(unittest.TestCase):
             goals=["旧目标"],
             secrets=["秘密"],
             fallback_lines=["……"],
-            plugin_config={"mode": "old", "nested": {"value": 0}},
         )
-        self.role = _attached_role(card)
+        self.role = _make_role(
+            card,
+            configs={"plugin": {"mode": "old", "nested": {"value": 0}}},
+        )
 
     def test_public_reads_are_independent_snapshots(self):
-        """角色、状态与历史快照都不暴露活角色的可变数据。"""
+        """角色、策略与历史快照都不暴露活角色的可变数据。"""
         view = self.role.view()
-        view.card.plugin_config["mode"] = "mutated-in-view"
-        view.card.plugin_config["nested"]["value"] = 2
-        card = self.role.card
-        card.plugin_config["mode"] = "mutated-in-card"
-        self.role.replace_state({"nested": {"value": 1}})
-        state = self.role.state
-        state["nested"]["value"] = 3
-        self.assertEqual(self.role.card.plugin_config["mode"], "old")
-        self.assertEqual(self.role.card.plugin_config["nested"]["value"], 0)
-        self.assertEqual(self.role.state, {"nested": {"value": 1}})
+        view.configs["plugin"]["mode"] = "mutated-in-view"
+        view.configs["plugin"]["nested"]["value"] = 2
+        config = self.role.configs["plugin"]
+        config["mode"] = "mutated-in-card"
+        self.assertEqual(self.role.configs["plugin"]["mode"], "old")
+        self.assertEqual(self.role.configs["plugin"]["nested"]["value"], 0)
 
-        self.role.apply(
-            RolePatch(
-                history=(
-                    HistoryEntry("dialogue", {"text": "回答"}, source_id="x"),
-                )
+        _apply(self.role,
+            RoleUpdate("history",
+                HistoryEntry("dialogue", {"text": "回答"}, source_id="x")
             )
         )
-        self.role.update_card({"goals": ["新目标"]})
+        _apply(self.role,
+            RoleUpdate("card", {"goals": ["新目标"]})
+        )
         self.assertEqual(self.role.turn_count, 1)
         self.assertEqual(view.card.goals, ("旧目标",))
 
@@ -145,93 +183,78 @@ class RoleViewContractTest(unittest.TestCase):
         self.assertEqual(card.data["nested"]["value"], 1)
 
     def test_game_view_validates_identity_and_data(self):
-        """GameView 只接受非空身份、版本与字典数据。"""
+        """GameView 只接受非空身份与字典数据。"""
         with self.assertRaises(ValueError):
-            GameView("", "1", {})
-        with self.assertRaises(ValueError):
-            GameView("x", "", {})
+            GameView("", {})
         with self.assertRaises(TypeError):
-            GameView("x", "1", [])
+            GameView("x", [])
         data = {"nested": {"value": 1}}
-        view = GameView("x", "1", data)
+        view = GameView("x", data)
         data["nested"]["value"] = 2
         self.assertEqual(view.data["nested"]["value"], 1)
 
-    def test_update_card_updates_data_and_derived_policies(self):
-        """卡补丁合并开放数据并刷新派生策略，未知顶层字段仍忽略。"""
-        applied = self.role.update_card(
-            {
-                "data": {"custom": {"value": 2}, "new_field": True},
-                "context_config": {"history_window": 3},
-                "tool_config": {"allowed": ["look"], "max_calls_per_round": 2},
-                "unknown": "ignored",
-            }
+    def test_role_updates_card_and_configs(self):
+        """卡与配置通过直属字段更新，派生 policy 立即刷新。"""
+        self.role.apply_patch(
+            RolePatch(
+                updates=(
+                    RoleUpdate(
+                        "card",
+                        {
+                            "goals": ["新目标"],
+                            "data": {"custom": {"value": 2}},
+                        },
+                    ),
+                    RoleUpdate(
+                        "configs",
+                        {"context": {"history_window": 3}},
+                    ),
+                    RoleUpdate(
+                        "configs",
+                        {
+                            "tool": {
+                                "allowed": ["look"],
+                                "max_calls_per_round": 2,
+                            }
+                        },
+                    ),
+                )
+            )
         )
-        self.assertEqual(
-            applied, ("context_config", "data", "tool_config")
-        )
+        self.assertEqual(self.role.card.goals, ("新目标",))
         self.assertEqual(self.role.card.data["custom"], {"value": 2})
-        self.assertTrue(self.role.card.data["new_field"])
-        self.assertNotIn("unknown", self.role.card.data)
-        self.assertEqual(self.role.context_policy.options["history_window"], 3)
+        self.assertEqual(
+            self.role.context_policy.options["history_window"], 3
+        )
         self.assertTrue(self.role.tool_policy.allows("look"))
         self.assertEqual(self.role.tool_policy.max_calls_per_round, 2)
 
-    def test_update_card_rejects_invalid_config_without_replacing_card(self):
-        """配置形状非法时不替换角色卡。"""
-        before = self.role.card
-        with self.assertRaises(ValueError):
-            self.role.update_card({"context_config": "bad"})
-        self.assertEqual(self.role.card, before)
-        with self.assertRaises(ValueError):
-            self.role.update_card({"tool_config": {"max_rounds": "bad"}})
-        self.assertEqual(self.role.card, before)
+    def test_role_updates_reject_invalid_payload_without_mutation(self):
+        """非法配置或未知卡字段不会替换活状态。"""
+        before_card = self.role.card
+        before_configs = self.role.configs
+        with self.assertRaises(RoleUpdateError):
+            _apply(self.role,
+                RoleUpdate("configs", {"context": "bad"})
+            )
+        self.assertEqual(self.role.card, before_card)
+        self.assertEqual(self.role.configs, before_configs)
+        with self.assertRaises(RoleUpdateError):
+            _apply(self.role,
+                RoleUpdate("configs", {"tool": {"max_rounds": "bad"}})
+            )
+        self.assertEqual(self.role.configs, before_configs)
+        with self.assertRaises(RoleUpdateError):
+            _apply(self.role,
+                RoleUpdate("card", {"unknown": "x"})
+            )
+        self.assertEqual(self.role.card, before_card)
 
-
-class RoleUpdateRegistryTest(unittest.TestCase):
-    """角色更新注册表的同步约束。"""
-
-    def test_reentrant_apply_is_rejected(self):
-        """更新 handler 不能借活 Role 重入提交入口破坏原子性。"""
-        registry = RoleUpdateRegistry()
-
-        def reenter(target, update):
-            """尝试在提交临界区内再次应用补丁。"""
-            target.apply(RolePatch(history=(HistoryEntry("observation", {"text": "x"}),)))
-
-        registry.register("reenter", reenter)
-        role = _attached_role(RoleCard("x"), role_updates=registry)
-        with self.assertRaises(RuntimeError):
-            role.apply(RolePatch(updates=(RoleUpdate("reenter", {}),)))
-        self.assertEqual(role.history_snapshot(), ())
-
-    def test_async_updates_are_rejected_and_coroutines_closed(self):
-        """异步或隐藏协程更新都不能绕过同步原子提交。"""
-        role = Role(RoleCard("x"))
-        registry = RoleUpdateRegistry()
-        created = []
-
-        async def update(target, patch):
-            """不应被等待的协程更新。"""
-            return None
-
-        def async_handler(target, patch):
-            """直接返回协程。"""
-            return update(target, patch)
-
-        def hidden_async(target, patch):
-            """记录隐藏协程，供测试确认已关闭。"""
-            coroutine = update(target, patch)
-            created.append(coroutine)
-            return coroutine
-
-        registry.register("async", async_handler)
-        registry.register("hidden_async", hidden_async)
-        for kind in ("async", "hidden_async"):
-            with self.subTest(kind=kind):
-                with self.assertRaises(TypeError):
-                    registry.apply_all(role, (RoleUpdate(kind, {}),))
-        self.assertIsNone(created[0].cr_frame)
+    def test_role_update_field_is_checked_at_apply(self):
+        """未知字段在提交时被拒绝，而不是在构造 RoleUpdate 时。"""
+        update = RoleUpdate("mood", {})
+        with self.assertRaises(RoleUpdateError):
+            _apply(self.role,update)
 
 
 class RoleManagerContractTest(unittest.TestCase):
@@ -240,12 +263,13 @@ class RoleManagerContractTest(unittest.TestCase):
     def test_manager_owns_role_access_and_writes(self):
         """打开、读取、观察、卡更新与提交都经管理器完成。"""
         backing = MemoryRecordStore()
-        store = Mock(spec=RecordStore)
+        store = Mock(spec=StoreProtocol)
         store.read.side_effect = backing.read
+        store.append.side_effect = backing.append
         store.append_many.side_effect = backing.append_many
         roles = RoleManager(
-            store,
-            services_factory=lambda role_id: _role_services(store),
+            RoleStore(store),
+            role_factory=_role_factory(store),
         )
 
         view = roles.open(RoleCard("x", "测试", "设定"))
@@ -258,65 +282,94 @@ class RoleManagerContractTest(unittest.TestCase):
         self.assertEqual(roles.records("archived"), [])
         store.read.assert_called_with()
 
-        roles.record_observation(
-            "x", HistoryEntry("observation", {"text": "看见"})
+        roles.apply(
+            "x",
+            RolePatch(
+                updates=(
+                    RoleUpdate("history",
+                        HistoryEntry("observation", {"text": "看见"})
+                    ),
+                )
+            ),
         )
-        self.assertEqual(roles.last_seq("x"), 1)
-        self.assertEqual(roles.history("x")[0].payload["text"], "看见")
-        entry = roles.history("x")[0]
+        self.assertEqual(roles.view("x").last_seq, 2)
+        self.assertEqual(_history(roles, "x")[0].payload["text"], "看见")
+        entry = _history(roles, "x")[0]
         record = next(r for r in roles.records("x") if r.kind == "msg_append")
         self.assertEqual(entry.recorded_at, record.data["entry"]["recorded_at"])
-        self.assertEqual(entry.record_id, str(record.seq))
-        self.assertEqual(roles.update_card("x", {"persona": "新设定"}), ("persona",))
+        self.assertEqual(entry.seq, record.seq)
+        roles.apply(
+            "x",
+            RolePatch(updates=(RoleUpdate("card", {"persona": "新设定"}),)),
+        )
         self.assertEqual(roles.view("x").card.persona, "新设定")
 
         patch = roles.apply(
-            "x", RolePatch(history=(HistoryEntry("dialogue", {"text": "回答"}),))
+            "x",
+            RolePatch(
+                updates=(
+                    RoleUpdate("history",
+                        HistoryEntry("dialogue", {"text": "回答"})
+                    ),
+                )
+            ),
         )
-        self.assertEqual(patch.history[0].seq, 2)
+        self.assertEqual(_committed_history(patch)[0].seq, 5)
         self.assertEqual(store.append_many.call_count, 3)
         self.assertEqual(
             [record.kind for record in roles.records("x")],
-            ["msg_append", "rolecard_update", "role_snapshot", "msg_append"],
+            [
+                "role_opened",
+                "msg_append",
+                "role_update",
+                "role_snapshot",
+                "msg_append",
+            ],
         )
-        self.assertIsNone(roles.update_card("missing", {"persona": "无"}))
+        with self.assertRaises(RoleUpdateError):
+            roles.apply(
+                "missing",
+                RolePatch(updates=(RoleUpdate("card", {"persona": "无"}),)),
+            )
 
         self.assertTrue(roles.close("x"))
         reopened = roles.open(RoleCard("x", "测试", "设定"))
         self.assertEqual(reopened.card.persona, "新设定")
         self.assertEqual(
-            [entry.payload for entry in roles.history("x")],
+            [entry.payload for entry in _history(roles, "x")],
             [{"text": "看见"}, {"text": "回答"}],
         )
 
-    def test_replay_uses_snapshots_without_rerunning_update_handlers(self):
-        """自定义更新在打开时只恢复快照，不重复执行 handler。"""
+    def test_replay_restores_card_and_config_snapshot(self):
+        """打开角色只恢复 card/config 快照，不重放任意命令函数。"""
         backing = MemoryRecordStore()
-        registry = default_role_update_registry()
-        calls = []
-
-        def mood(target, update):
-            """记录 handler 调用并写入角色状态。"""
-            calls.append(update.data)
-            target.replace_state({"mood": update.data["mood"]})
-
-        registry.register("mood", mood)
         roles = RoleManager(
-            backing,
-            services_factory=lambda role_id: _role_services(
-                backing, role_updates=registry
-            ),
+            RoleStore(backing),
+            role_factory=_role_factory(backing),
         )
         roles.open(RoleCard("x"))
         roles.apply(
             "x",
-            RolePatch(updates=(RoleUpdate("mood", {"mood": "calm"}),)),
+            RolePatch(
+                updates=(
+                    RoleUpdate("card", {"data": {"mood": "calm"}}),
+                    RoleUpdate(
+                        "configs",
+                        {
+                            "tool": {"allowed": ["look"]},
+                            "vendor_api": {"endpoint": "local"},
+                        },
+                    ),
+                )
+            ),
         )
-        self.assertEqual(calls, [{"mood": "calm"}])
         roles.close("x")
         reopened = roles.open(RoleCard("x"))
-        self.assertEqual(calls, [{"mood": "calm"}])
-        self.assertEqual(reopened.state, {"mood": "calm"})
+        self.assertEqual(reopened.card.data["mood"], "calm")
+        self.assertTrue(reopened.configs["tool"]["allowed"] == ["look"])
+        self.assertEqual(
+            reopened.configs["vendor_api"], {"endpoint": "local"}
+        )
         self.assertIn("role_snapshot", [r.kind for r in roles.records("x")])
 
 
@@ -343,13 +396,68 @@ class RoleHooksContractTest(unittest.IsolatedAsyncioTestCase):
         context = RoleHookContext(TurnToken("npc:1", "npc", 1, 0))
         hooks.on_after_context_build(lambda context, build: "bad")
         with self.assertRaises(TypeError):
-            await hooks.after_context_build(context, ContextBuild([]))
+            await hooks.after_context_build(context, AssembledContext([]))
 
         hooks.on_before_tool_call(lambda context, call: "yes")
         allowed = await hooks.before_tool_call(
             context, ToolCallContext("npc", ToolCall("1", "look", {}))
         )
         self.assertFalse(allowed)
+
+    async def test_api_close_unregisters_all_phases(self):
+        """关闭注册 API 后，六个相位都不再执行其回调。"""
+        hooks = RoleHooks()
+        api = RoleHookAPI(hooks)
+        context = RoleHookContext(TurnToken("npc:1", "npc", 1, 0))
+        build = AssembledContext([])
+        options = LLMRequestOptions()
+        response = ModelResponse(say="ok")
+        call = ToolCall("1", "look", {})
+        exchange = ToolExchange("npc", call, ToolResult("1", True))
+        state = ToolLoopState(response, (exchange,))
+        calls: list[str] = []
+
+        def make(name: str, result):
+            """记录相位名并返回固定结果。"""
+
+            def hook(*_args):
+                """记录并返回测试结果。"""
+                calls.append(name)
+                return result
+
+            return hook
+
+        api.on_after_context_build(make("context", build))
+        api.on_before_llm_request(make("request", options))
+        api.on_after_parse(make("parse", response))
+        api.on_before_tool_call(make("before_tool", True))
+        api.on_after_tool_call(make("after_tool", exchange))
+        api.on_tool_loop_continue(make("loop", True))
+
+        async def run_phases() -> None:
+            """依次执行六个相位。"""
+            await hooks.after_context_build(context, build)
+            await hooks.before_llm_request(context, options)
+            await hooks.after_parse(context, response)
+            self.assertTrue(
+                await hooks.before_tool_call(
+                    context, ToolCallContext("npc", call)
+                )
+            )
+            await hooks.after_tool_call(context, exchange)
+            self.assertTrue(
+                await hooks.tool_loop_continue(context, state)
+            )
+
+        await run_phases()
+        self.assertEqual(
+            calls,
+            ["context", "request", "parse", "before_tool", "after_tool", "loop"],
+        )
+        api.close()
+        calls.clear()
+        await run_phases()
+        self.assertEqual(calls, [])
 
 
 class _RoleToolProvider:
@@ -368,7 +476,7 @@ class _RoleToolProvider:
                 text="",
                 tool_calls=[ToolCall("call:1", self.tool_name, {})],
             )
-        return LLMResponse(text='{"version": 1, "say": "done", "actions": []}')
+        return LLMResponse(text='{"say": "done", "actions": []}')
 
 
 class _RoleTurnHost:
@@ -461,7 +569,7 @@ class HistoryRenderingTest(unittest.TestCase):
                     HistoryEntry("custom", {"text": "插件私有"}),
                 )
 
-        messages = DialogueHistory().render(RoleViewStub(), {}, None)
+        messages = DialogueHistory().render(RoleViewStub(), {})
         self.assertEqual([message.role for message in messages], ["system", "user"])
         self.assertEqual(
             [message.content for message in messages],
@@ -469,29 +577,103 @@ class HistoryRenderingTest(unittest.TestCase):
         )
 
 
+class ContextOrderTest(unittest.TestCase):
+    """五层内部顺序显式可控，触发观察可在投影层排除。"""
+
+    class _Role:
+        """上下文测试需要的最小角色表面。"""
+
+        id = "x"
+        card = RoleCard("x")
+        context_policy = ContextPolicy()
+
+        def __init__(self, history=()) -> None:
+            """保存历史快照。"""
+            self._history = tuple(history)
+
+        def history_snapshot(self, limit=None):
+            """返回固定历史快照。"""
+            if limit is None:
+                return self._history
+            return self._history[-limit:] if limit > 0 else ()
+
+        def response_schema(self):
+            """返回空输出 schema。"""
+            return {}
+
+    class _Contributor:
+        """按给定顺序渲染一条固定消息。"""
+
+        def __init__(self, source, tier, order, text) -> None:
+            """保存来源元数据与文本。"""
+            self.source = source
+            self.tier = tier
+            self.order = order
+            self.text = text
+
+        def render(self, role, trigger):
+            """返回固定系统消息。"""
+            return [Message("system", self.text)]
+
+    def test_same_tier_orders_and_default_contributors_go_last(self):
+        """同层按显式 order 排序，未声明 order 的来源排最后。"""
+        builder = ContextBuilder()
+        builder.register(self._Contributor("ten", StabilityTier.STATIC, 10, "十"))
+        builder.register(self._Contributor("default", StabilityTier.STATIC, None, "默认"))
+        builder.register(self._Contributor("five", StabilityTier.STATIC, 5, "五"))
+        builder.register(self._Contributor("history", StabilityTier.APPEND_ONLY, 0, "历史"))
+        builder.register(self._Contributor("state", StabilityTier.VOLATILE, 0, "状态"))
+        build = builder.build(self._Role(), {"text": "当前"})
+        self.assertEqual(
+            [block.source for block in build.blocks],
+            ["five", "ten", "default", "history", "state"],
+        )
+
+    def test_history_exclude_seq_hides_only_trigger_observation(self):
+        """排除当前触发后，历史投影少一条，尾部 trigger 仍保留。"""
+        history = (
+            HistoryEntry("observation", {"text": "一"}, seq=1),
+            HistoryEntry("observation", {"text": "二"}, seq=2),
+            HistoryEntry("observation", {"text": "三"}, seq=3),
+        )
+        builder = ContextBuilder()
+        builder.register(DialogueHistory())
+        build = builder.build(
+            self._Role(history),
+            {"text": "三"},
+            "user",
+            history_exclude_seq=3,
+        )
+        self.assertEqual(
+            [message.content for block in build.blocks for message in block.messages],
+            ["一", "二"],
+        )
+        self.assertEqual(build.trigger, (Message("user", "三"),))
+
+
 class RoleHistoryTest(unittest.IsolatedAsyncioTestCase):
     """历史条目类型与持久化。"""
 
     def _role(self) -> Role:
         """构造一个最小角色。"""
-        return _attached_role(RoleCard("x", "测试", "设定"))
+        return _make_role(RoleCard("x", "测试", "设定"))
 
     def test_observation_then_commit(self):
         """观察保存开放载荷；提交只追加台词；回合数只数发言。"""
         role = self._role()
-        role.record_observation(
-            HistoryEntry(
-                "observation",
-                {"text": "你好", "salience": 0.9, "custom": {"x": 1}},
-                source_id="player",
+        _apply(role,
+            RoleUpdate("history",
+                HistoryEntry(
+                    "observation",
+                    {"text": "你好", "salience": 0.9, "custom": {"x": 1}},
+                    source_id="player",
+                )
             )
         )
-        role.apply(
-            RolePatch(
-                history=(
-                    HistoryEntry(
-                        "dialogue", {"text": "回答"}, source_id=role.id
-                    ),
+        _apply(role,
+            RoleUpdate("history",
+                HistoryEntry(
+                    "dialogue", {"text": "回答"}, source_id=role.id
                 )
             )
         )
@@ -509,37 +691,29 @@ class RoleHistoryTest(unittest.IsolatedAsyncioTestCase):
             ["回答"],
         )
 
-    def test_apply_assigns_fresh_seq_ignoring_caller_value(self):
-        """历史序号由 Role 分配，调用方传入的 seq 不生效。"""
-        role = self._role()
-        patch = role.apply(
-            RolePatch(
-                history=(HistoryEntry("observation", {"text": "x"}, seq=99),)
+    def test_apply_uses_store_seq_ignoring_caller_value(self):
+        """历史 seq 来自 msg_append 记录，调用方传入的值不生效。"""
+        store = MemoryRecordStore()
+        role = _make_role(RoleCard("x", "测试", "设定"), records=store)
+        patch = _apply(role,
+            RoleUpdate("history",
+                HistoryEntry("observation", {"text": "x"}, seq=99)
             )
         )
-        self.assertEqual(patch.history[0].seq, 1)
-        self.assertEqual(role.last_seq, 1)
-        self.assertEqual(role.history_snapshot()[0].seq, 1)
+        record = store.read(kind="msg_append")[0]
+        self.assertEqual(_committed_history(patch)[0].seq, record.seq)
+        self.assertEqual(role.last_seq, record.seq)
+        self.assertEqual(role.history_snapshot()[0].seq, record.seq)
 
-    def test_apply_rolls_back_card_mutation(self):
-        """自定义更新修改活卡后失败，也会恢复到提交前。"""
-        role = self._role()
-
-        class _Services:
-            """模拟改卡后抛错的更新处理器。"""
-
-            def apply_updates(self, target, updates):
-                """通过角色域写方法修改活卡后失败。"""
-                target.update_card({"data": {"hacked": True}})
-                raise RuntimeError("boom")
-
-            def append_records(self, items):
-                """不持久化。"""
-                return []
-
-        role.attach_services(_Services())
-        with self.assertRaises(RuntimeError):
-            role.apply(RolePatch(updates=(RoleUpdate("custom", {}),)))
+    def test_apply_rolls_back_card_mutation_on_store_failure(self):
+        """记录追加失败时撤销已修改的卡。"""
+        store = MemoryRecordStore()
+        role = _make_role(RoleCard("x"), records=store)
+        with patch.object(store, "append_many", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                _apply(role,
+                    RoleUpdate("card", {"data": {"hacked": True}})
+                )
         self.assertNotIn("hacked", role.card.data)
         self.assertEqual(role.history_snapshot(), ())
 
@@ -569,21 +743,63 @@ class RoleHistoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pipeline.get_role_history("x")), 1)
         self.assertEqual(len(store.read(kind="msg_append")), 1)
 
+    def test_history_changes_are_recorded_and_rebuilt(self):
+        """历史只追加；记录可重建为同一投影。"""
+        backing = MemoryRecordStore()
+        roles = RoleManager(
+            RoleStore(backing),
+            role_factory=_role_factory(backing),
+        )
+        roles.open(RoleCard("x"))
+        roles.apply(
+            "x",
+            RolePatch(
+                updates=(
+                    RoleUpdate("history",
+                        HistoryEntry("observation", {"text": "a"})
+                    ),
+                )
+            ),
+        )
+        roles.apply(
+            "x",
+            RolePatch(
+                updates=(
+                    RoleUpdate("history",
+                        HistoryEntry("observation", {"text": "b"})
+                    ),
+                )
+            ),
+        )
+        high = roles.view("x").last_seq
+        self.assertEqual(
+            [entry.payload["text"] for entry in _history(roles, "x")],
+            ["a", "b"],
+        )
+        self.assertEqual(len(backing.read(kind="msg_append")), 2)
+
+        rebuilt = roles.rebuild_history("x")
+        self.assertEqual(
+            [entry.payload["text"] for entry in rebuilt],
+            ["a", "b"],
+        )
+        self.assertGreaterEqual(roles.view("x").last_seq, high)
+
     def test_snapshot_is_immutable_copy(self):
         """history_snapshot 不暴露可变容器。"""
         role = self._role()
-        role.apply(
-            RolePatch(
-                history=(
-                    HistoryEntry(
-                        "observation", {"text": "一", "nested": {"value": 1}}
-                    ),
+        _apply(role,
+            RoleUpdate("history",
+                HistoryEntry(
+                    "observation", {"text": "一", "nested": {"value": 1}}
                 )
             )
         )
         snapshot = role.history_snapshot()
-        role.apply(
-            RolePatch(history=(HistoryEntry("observation", {"text": "二"}),))
+        _apply(role,
+            RoleUpdate("history",
+                HistoryEntry("observation", {"text": "二"})
+            )
         )
         snapshot[0].payload["nested"]["value"] = 99
         self.assertEqual(len(snapshot), 1)
@@ -650,7 +866,7 @@ class MemoryContributionTest(unittest.TestCase):
         for contributor in (MemoryContributor(store), service.contributor()):
             with self.subTest(contributor=type(contributor).__name__):
                 messages = contributor.render(
-                    _FakeRole("x", []), {"text": "磨坊怎么了？"}, None
+                    _FakeRole("x", []), {"text": "磨坊怎么了？"}
                 )
                 text = "\n".join(message.content for message in messages)
                 self.assertIn("[你记得]", text)
@@ -671,9 +887,9 @@ class MemoryContributionTest(unittest.TestCase):
         """存档记录不能借外层角色键越界，游标形状必须合法。"""
         record = MemoryRecord("x:1", "other", "perception", "越界").to_dict()
         for data in (
-            {"version": 1, "records": {"x": [record]}},
-            {"version": 1, "records": {}, "history_seen": {"x": "5"}},
-            {"version": 1, "records": {}, "events_seen": {"x": "event"}},
+            {"records": {"x": [record]}},
+            {"records": {}, "history_seen": {"x": "5"}},
+            {"records": {}, "history_seen": {"x": True}},
         ):
             with self.subTest(data=data):
                 with self.assertRaises(ValueError):
@@ -715,11 +931,8 @@ class MemoryContributionTest(unittest.TestCase):
         role = _FakeRole("x", [])
         messages = contributor.render(
             role,
-            {},
-            GameView(
-                "x",
-                "test",
-                {
+            {
+                "game_view": {
                     "time": "夜晚",
                     "location": "磨坊",
                     "relationships": {
@@ -727,8 +940,8 @@ class MemoryContributionTest(unittest.TestCase):
                         "player": {"trust": 0.8},
                     },
                     "mood": {"emotion": "紧张"},
-                },
-            ),
+                }
+            },
         )
         text = "\n".join(m.content for m in messages)
         self.assertIn("地点：磨坊", text)
@@ -775,129 +988,188 @@ class MemoryContributionTest(unittest.TestCase):
 
 
 class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
-    """builder 只调用显式策略并校验结果。"""
+    """压缩只处理 APPEND_ONLY 历史，其它层由 builder 固定保护。"""
 
     async def test_compaction_is_off_by_default(self):
         """未注入策略时即使声明预算也不裁剪。"""
-        trigger = (Message("user", "当前问题"),)
-        build = ContextBuild(
-            [ContextBlock("instructions", StabilityTier.STATIC, (Message("system", "系统" * 20),))],
-            trigger=trigger,
+        build = AssembledContext(
+            [
+                ContextBlock(
+                    "history",
+                    StabilityTier.APPEND_ONLY,
+                    (Message("user", "历史"),),
+                )
+            ],
+            trigger=(Message("user", "当前问题"),),
         )
         result = await ContextBuilder().compact(
             build,
-            role_id="npc",
-            turn_id="t",
-            history_count=0,
-            max_prompt_chars=5,
+            max_prompt_chars=2,
             options={},
         )
         self.assertIs(result, build)
 
-    async def test_compactor_cannot_retain_mutable_result_aliases(self):
-        """策略保留结果引用时，不能在返回后改写已校验上下文。"""
-        retained = []
+    async def test_compactor_only_sees_history_and_cannot_change_other_layers(self):
+        """策略只拿到历史；静态、易变与 trigger 原样保留。"""
+        seen = []
 
         def compact(request):
-            """保存策略结果引用，返回带工具参数的上下文。"""
-            call = ToolCall("1", "look", {"target": "original"})
-            build = ContextBuild(
-                [ContextBlock(
+            """记录请求并替换历史。"""
+            seen.append(request)
+            return (Message("user", "压缩后"),)
+
+        build = AssembledContext(
+            [
+                ContextBlock(
+                    "instructions",
+                    StabilityTier.STATIC,
+                    (Message("system", "系统"),),
+                ),
+                ContextBlock(
                     "history",
                     StabilityTier.APPEND_ONLY,
-                    (Message("assistant", "调用", tool_calls=(call,)),),
-                )],
-                data={"nested": {"value": 1}},
-            )
-            total = sum(len(message.content) for message in build.messages)
-            before = sum(len(message.content) for message in request.build.messages)
-            result = CompactionResult(
-                build, CompactionReport(True, "retain", before, total)
-            )
-            retained.append(result)
-            return result
-
+                    (Message("user", "历史"),),
+                ),
+                ContextBlock(
+                    "state",
+                    StabilityTier.VOLATILE,
+                    (Message("system", "状态"),),
+                ),
+            ],
+            trigger=(Message("user", "当前"),),
+        )
         result = await ContextBuilder(compactor=compact).compact(
-            ContextBuild([], data={"nested": {"value": 1}}),
-            role_id="npc",
-            turn_id="t",
-            history_count=0,
+            build,
             max_prompt_chars=None,
             options={},
         )
-        retained[0].build.blocks[0].messages[0].tool_calls[0].arguments["target"] = "changed"
-        retained[0].build.data["nested"]["value"] = 2
         self.assertEqual(
-            result.blocks[0].messages[0].tool_calls[0].arguments["target"],
-            "original",
+            [block.source for block in result.blocks],
+            ["instructions", "history", "state"],
         )
-        self.assertEqual(result.data["nested"]["value"], 1)
+        self.assertEqual(
+            result.blocks[1].messages, (Message("user", "压缩后"),)
+        )
+        self.assertEqual(result.trigger, build.trigger)
+        self.assertEqual(seen[0].history, (Message("user", "历史"),))
 
-    def test_compaction_rejects_changed_data_and_inconsistent_report(self):
-        """开放数据不能借压缩改写，未触发报告也不能伪装修改。"""
-        build = ContextBuild([], data={"value": 1})
-        request = CompactionRequest("npc", "t", build, 0, None, {})
-        invalid = [
-            CompactionResult(
-                ContextBuild([], data={"value": 2}),
-                CompactionReport(True, "test", 0, 0),
-            ),
-            CompactionResult(
-                build,
-                CompactionReport(False, "test", 99, 0),
-            ),
-            CompactionResult(
-                ContextBuild([ContextBlock(
-                    "history", StabilityTier.APPEND_ONLY, (Message("user", "新"),)
-                )], data={"value": 1}),
-                CompactionReport(False, "test", 0, 1),
-            ),
-        ]
-        for result in invalid:
-            with self.subTest(result=result):
-                with self.assertRaises(ContextCompactionError):
-                    validate_compaction_result(request, result)
-
-
-    def test_character_strategy_drops_whole_blocks_and_keeps_trigger(self):
-        """字符策略从尾部整块移除并保留当前 trigger。"""
-        trigger = (Message("user", "现在"),)
-        blocks = [
-            ContextBlock("instructions", StabilityTier.STATIC, (Message("system", "系统"),)),
-            ContextBlock("history", StabilityTier.APPEND_ONLY, (Message("user", "历史"),)),
-            ContextBlock("game_view", StabilityTier.VOLATILE, (Message("system", "状态"),)),
-        ]
+    def test_compaction_adapts_and_validates_history(self):
+        """列表输出被适配为元组，非法元素和超预算输出被拒绝。"""
         request = CompactionRequest(
-            role_id="npc",
-            turn_id="t",
-            build=ContextBuild(blocks, trigger=trigger),
-            history_count=1,
-            max_prompt_chars=4,
+            history=(Message("user", "历史"),),
+            max_chars=10,
             options={},
         )
-        result = compact_characters(request)
-        self.assertEqual([block.source for block in result.build.blocks], ["instructions"])
-        self.assertEqual(result.build.messages[-1], trigger[0])
-        self.assertTrue(result.report.applied)
-        self.assertEqual(result.report.dropped_blocks, 2)
+        self.assertEqual(
+            validate_compaction_result(request, [Message("user", "新")]),
+            (Message("user", "新"),),
+        )
+        with self.assertRaises(ContextCompactionError):
+            validate_compaction_result(request, ("bad",))
+        with self.assertRaises(ContextCompactionError):
+            validate_compaction_result(request, "bad")
 
-    async def test_trigger_over_budget_is_rejected(self):
-        """不可移除的 trigger 自身超限时明确失败。"""
-        trigger = (Message("user", "超过预算"),)
-        build = ContextBuild([], trigger=trigger)
+        over_budget = CompactionRequest(
+            history=(Message("user", "历史"),),
+            max_chars=1,
+            options={},
+        )
+        with self.assertRaises(ContextCompactionError):
+            validate_compaction_result(
+                over_budget, (Message("user", "历史"),)
+            )
+
+    def test_character_strategy_drops_oldest_rounds(self):
+        """字符策略只从最旧轮次开始移除历史。"""
+        history = (
+            Message("user", "第一轮第一轮"),
+            Message("assistant", "回答回答"),
+            Message("user", "第二轮"),
+            Message("assistant", "回答"),
+        )
+        request = CompactionRequest(history=history, max_chars=6)
+        result = compact_characters(request)
+        self.assertEqual(
+            [message.content for message in result],
+            ["第二轮", "回答"],
+        )
+
+    async def test_non_history_over_budget_is_rejected_before_compaction(self):
+        """非历史上下文超预算时直接失败，不把其它层交给压缩策略。"""
+        called = []
+
+        def compact(request):
+            """记录不应发生的调用。"""
+            called.append(request)
+            return request.history
+
+        build = AssembledContext(
+            [
+                ContextBlock(
+                    "instructions",
+                    StabilityTier.STATIC,
+                    (Message("system", "系统"),),
+                ),
+                ContextBlock(
+                    "history",
+                    StabilityTier.APPEND_ONLY,
+                    (Message("user", "历史"),),
+                ),
+            ],
+            trigger=(Message("user", "当前"),),
+        )
+        with self.assertRaises(ContextCompactionError):
+            await ContextBuilder(compactor=compact).compact(
+                build,
+                max_prompt_chars=2,
+                options={},
+            )
+        self.assertEqual(called, [])
+
+    async def test_no_history_still_checks_non_history_budget(self):
+        """没有可压缩历史时，非历史层超预算也直接失败。"""
+        build = AssembledContext(
+            [
+                ContextBlock(
+                    "instructions",
+                    StabilityTier.STATIC,
+                    (Message("system", "系统"),),
+                )
+            ],
+            trigger=(Message("user", "当前"),),
+        )
         with self.assertRaises(ContextCompactionError):
             await ContextBuilder(compactor=compact_characters).compact(
                 build,
-                role_id="npc",
-                turn_id="t",
-                history_count=0,
                 max_prompt_chars=2,
+                options={},
+            )
+
+    async def test_multiple_history_blocks_are_rejected(self):
+        """上下文中只能有一个 APPEND_ONLY 历史块。"""
+        build = AssembledContext(
+            [
+                ContextBlock(
+                    "history_a",
+                    StabilityTier.APPEND_ONLY,
+                    (Message("user", "甲"),),
+                ),
+                ContextBlock(
+                    "history_b",
+                    StabilityTier.APPEND_ONLY,
+                    (Message("user", "乙"),),
+                ),
+            ]
+        )
+        with self.assertRaises(ContextCompactionError):
+            await ContextBuilder(compactor=compact_characters).compact(
+                build,
+                max_prompt_chars=None,
                 options={},
             )
 
     def test_turn_strategy_keeps_complete_rounds(self):
         """按轮裁剪不会拆开 assistant 工具调用与 tool 结果。"""
-        trigger = (Message("user", "当前"),)
         history = (
             Message("user", "第一轮"),
             Message("assistant", "调用", tool_calls=()),
@@ -905,83 +1177,15 @@ class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
             Message("user", "第二轮"),
             Message("assistant", "回答"),
         )
-        block = ContextBlock("history", StabilityTier.APPEND_ONLY, history)
         request = CompactionRequest(
-            role_id="npc",
-            turn_id="t",
-            build=ContextBuild([block], trigger=trigger),
-            history_count=5,
-            max_prompt_chars=None,
+            history=history,
             options={"max_turns": 1},
         )
         result = compact_turns(request)
         self.assertEqual(
-            [message.content for message in result.build.blocks[0].messages],
+            [message.content for message in result],
             ["第二轮", "回答"],
         )
-        self.assertEqual(result.report.dropped_messages, 3)
-
-    def test_compaction_rejects_invalid_shape_budget_and_trigger_order(self):
-        """结果形状、预算报告与 trigger 位置都违反压缩合同时统一拒绝。"""
-        trigger = (Message("user", "当前"),)
-        request = CompactionRequest(
-            role_id="npc",
-            turn_id="t",
-            build=ContextBuild([], trigger=trigger),
-            history_count=0,
-            max_prompt_chars=None,
-            options={},
-        )
-
-        class MovedBuild(ContextBuild):
-            """把 trigger 移到消息开头的恶意结果。"""
-
-            @property
-            def messages(self):
-                """返回 trigger 在前的消息序列。"""
-                return list(self.trigger) + [
-                    message for block in self.blocks for message in block.messages
-                ]
-
-        moved = CompactionResult(
-            MovedBuild(
-                [
-                    ContextBlock(
-                        "history",
-                        StabilityTier.APPEND_ONLY,
-                        (Message("system", "后续"),),
-                    )
-                ],
-                trigger=trigger,
-            ),
-            CompactionReport(True, "test", 4, 4),
-        )
-        invalid = (
-            (object(), None),
-            (
-                CompactionResult(
-                    ContextBuild([], trigger=trigger),
-                    CompactionReport(True, "test", 2, 99),
-                ),
-                None,
-            ),
-            (moved, None),
-        )
-        for result, budget in invalid:
-            with self.subTest(result=result):
-                with self.assertRaises(ContextCompactionError):
-                    validate_compaction_result(
-                        request, result, max_prompt_chars=budget
-                    )
-
-        over_budget = CompactionResult(
-            ContextBuild([], trigger=trigger),
-            CompactionReport(True, "test", 2, 2),
-        )
-        with self.assertRaises(ContextCompactionError):
-            validate_compaction_result(
-                request, over_budget, max_prompt_chars=1
-            )
 
 
 
@@ -998,7 +1202,7 @@ class JsonRecordStoreTest(unittest.TestCase):
                 '{"seq":1,"kind":"x","data":{"value":NaN}}\n',
                 "null\n",
                 "{not-json}\n",
-                json.dumps({"version": 7, "history": []}) + "\n",
+                json.dumps({"history": []}) + "\n",
                 json.dumps({"kind": "observation", "data": {}}) + "\n",
                 json.dumps({"seq": True, "kind": "x", "data": {}}) + "\n",
                 json.dumps({"seq": "1", "kind": "x", "data": {}}) + "\n",

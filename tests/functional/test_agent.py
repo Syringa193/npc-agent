@@ -8,29 +8,30 @@ import tempfile
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-from conversation.actions import default_action_registry
-from conversation.tool_registry import ToolRegistry
+from conversation.response_parse import DefaultResponseParser, DefaultResultRouter
 from conversation.role import RoleCard
-from conversation.role.role import Role
-from conversation.role.services import RoleServices
 from conversation.role.agent.agent_loop import run_agent_loop
-from conversation.role.agent.response_parse import DefaultResponseParse
 from conversation.role.agent.role_agent import RoleAgent
-from conversation.role.agent.tool_limits import install_tool_limits, truncate_tool_text
+from conversation.role.agent.tools import (
+    ToolRegistry,
+    install_tool_limits,
+    text_tool_envelope,
+    truncate_tool_text,
+)
 from conversation.role.context.builder import ContextBuilder
-from conversation.role.context.compaction import CompactionReport, CompactionResult
+from conversation.role.context.sources import DialogueHistory
 from conversation.role.hooks import RoleHookAPI, RoleHooks
-from conversation.role.provider.mock import MockProvider
-from conversation.role.provider.openai_compat import OpenAICompatProvider
-from conversation.role.provider.retry import RetryingProvider, is_retryable
 from conversation.role.provider.model_routing import RoutingProvider
+from conversation.role.provider.openai import OpenAICompatProvider
+from conversation.role.provider.retry import RetryingProvider, is_retryable
+from conversation.role.role import Role
 from conversation.role.store.record_store import MemoryRecordStore
+from conversation.role.store.role_store import RoleStore
 from conversation.role.types import (
-    GameView,
+    AssembledContext,
     ContextBlock,
-    ContextBuild,
     ContextBuilt,
     HistoryEntry,
     LLMRequest,
@@ -43,6 +44,7 @@ from conversation.role.types import (
     RoleHookContext,
     RolePatch,
     RoleUpdate,
+    RoleViewOptions,
     RuntimeCommands,
     StabilityTier,
     ToolCall,
@@ -52,14 +54,47 @@ from conversation.role.types import (
     ToolRejected,
     ToolResult,
     TurnPhase,
-    TurnToken,
     TurnProduct,
+    TurnToken,
 )
 from conversation.turn_events import HistoryCommitted, TurnAborted
-from conversation.effects import default_effect_registry
-from conversation.event_stream import EventStream
-from conversation.types import EffectResult
+from conversation.types import EffectResult, EventStream
 from tests.support.harness import build as build_scenario
+from tests.support.mock_provider import MockProvider
+
+
+def _make_role(
+    card: RoleCard,
+    *,
+    context=None,
+    provider=None,
+    records=None,
+    hooks=None,
+    events=None,
+    response_parser=None,
+    result_router=None,
+    **overrides,
+) -> Role:
+    """创建直接持有所需依赖的角色。"""
+    backing = records if records is not None else MemoryRecordStore()
+    return Role(
+        card,
+        context=context if context is not None else ContextBuilder(),
+        provider=provider if provider is not None else MockProvider(),
+        records=backing,
+        role_store=RoleStore(backing),
+        hooks=hooks if hooks is not None else RoleHooks(),
+        events=events if events is not None else EventStream(),
+        response_parser=(
+            response_parser
+            if response_parser is not None
+            else DefaultResponseParser()
+        ),
+        result_router=(
+            result_router if result_router is not None else DefaultResultRouter()
+        ),
+        **overrides,
+    )
 
 
 class ToolArgumentValidationTest(unittest.IsolatedAsyncioTestCase):
@@ -100,11 +135,65 @@ class ToolArgumentValidationTest(unittest.IsolatedAsyncioTestCase):
         for value in ([], "", 0, False):
             with self.subTest(value=value):
                 with self.assertRaises(ResponseParseError):
-                    DefaultResponseParse().parse(
+                    DefaultResponseParser().parse(
                         json.dumps(
-                            {"version": 1, "tools": [{"name": "look", "arguments": value}]}
+                            {"tools": [{"name": "look", "arguments": value}]}
                         )
                     )
+
+
+class ToolSchemaIsolationTest(unittest.TestCase):
+    """工具 schema 不与注册方或调用方共享可变结构。"""
+
+    def test_registration_and_reads_use_independent_schema_copies(self):
+        """修改输入 schema 或返回的 schema 都不会污染注册表。"""
+        schema = {
+            "type": "object",
+            "properties": {"target": {"type": "string"}},
+        }
+        registry = ToolRegistry()
+        registry.register("look", lambda call, role_id: None, schema=schema)
+        schema["properties"]["target"]["type"] = "number"
+        returned = registry.schemas()
+        self.assertEqual(
+            returned[0]["function"]["parameters"]["properties"]["target"]["type"],
+            "string",
+        )
+        returned[0]["function"]["parameters"]["properties"]["target"][
+            "type"
+        ] = "boolean"
+        self.assertEqual(
+            registry.schemas()[0]["function"]["parameters"]["properties"]["target"][
+                "type"
+            ],
+            "string",
+        )
+
+
+class StreamProjectionTest(unittest.TestCase):
+    """默认解析器的增量 say 投影。"""
+
+    def test_json_say_is_extracted_across_arbitrary_chunks(self):
+        """顶层 say 逐字符到达也能解码转义并忽略嵌套同名字段。"""
+        payload = '{"actions": [{"say": "nested"}], "say": "a\\nb\\u4f60"}'
+        projector = DefaultResponseParser().stream_projection()
+        self.assertIsNotNone(projector)
+        pieces = [projector.feed(char) for char in payload]
+        self.assertEqual("".join(pieces), "a\nb你")
+
+    def test_plain_text_is_emitted_incrementally(self):
+        """纯文本模式直接输出增量，不受 JSON 扫描器影响。"""
+        projector = DefaultResponseParser().stream_projection()
+        self.assertIsNotNone(projector)
+        self.assertEqual(projector.feed("你"), "你")
+        self.assertEqual(projector.feed("好"), "好")
+
+    def test_code_fence_is_skipped_before_json(self):
+        """代码围栏内的 JSON 仍只投影 say 内容。"""
+        projector = DefaultResponseParser().stream_projection()
+        self.assertIsNotNone(projector)
+        pieces = [projector.feed(char) for char in '```json\n{"say": "hi"}```']
+        self.assertEqual("".join(pieces), "hi")
 
 
 class ToolOutputLimitTest(unittest.IsolatedAsyncioTestCase):
@@ -127,7 +216,7 @@ class ToolOutputLimitTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("截断", head)
 
         hooks = RoleHooks()
-        api = RoleHookAPI(hooks, builder=ContextBuilder())
+        api = RoleHookAPI(hooks)
         install_tool_limits(api, max_bytes=100, max_lines=1, retain="tail")
         context = RoleHookContext(TurnToken("t", "npc", 1, 0))
         call = ToolCall("1", "logs", {})
@@ -161,7 +250,7 @@ class _ToolThenSpeechProvider:
                 text="",
                 tool_calls=[ToolCall("call:1", "look", {})],
             )
-        return LLMResponse(text='{"version": 1, "say": "done", "actions": []}')
+        return LLMResponse(text='{"say": "done", "actions": []}')
 
 
 class _TurnHost:
@@ -189,14 +278,13 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
 
     def test_duplicate_call_ids_are_rejected(self):
         """文本与原生工具协议都拒绝重复 id。"""
-        parser = DefaultResponseParse()
+        parser = DefaultResponseParser()
         for call_id in ("same", "tool:0"):
             with self.subTest(call_id=call_id):
                 with self.assertRaises(ResponseParseError):
                     parser.parse(
                         json.dumps(
                             {
-                                "version": 1,
                                 "tools": [
                                     {"name": "look", "call_id": call_id},
                                     {"name": "look", "call_id": call_id},
@@ -208,6 +296,58 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
             parser.parse(
                 "", (ToolCall("same", "look"), ToolCall("same", "look"))
             )
+
+    async def test_before_tool_call_receives_an_isolated_snapshot(self):
+        """闸门改写调用不会影响实际执行参数。"""
+        executed = []
+        seen = []
+
+        async def look(call):
+            """记录实际执行参数。"""
+            executed.append(copy.deepcopy(call.arguments))
+            return ToolResult(call.call_id, True, {})
+
+        def gate(context, call_context):
+            """记录并尝试改写闸门快照。"""
+            seen.append(copy.deepcopy(call_context.call.arguments))
+            call_context.call.arguments["target"] = "mutated"
+            return True
+
+        hooks = RoleHooks()
+        hooks.on_before_tool_call(gate)
+        token = TurnToken("npc:1", "npc", 1, 0)
+        await run_agent_loop(
+            LLMRequest(messages=[Message("user", "查看")]),
+            _ToolThenSpeechProvider(),
+            hooks,
+            EventStream(),
+            RoleCard("npc"),
+            _TurnHost(token),
+            hook_context=RoleHookContext(token),
+            response_parser=DefaultResponseParser(),
+            tool_executor=look,
+            max_tool_rounds=1,
+        )
+        self.assertEqual(seen, [{}])
+        self.assertEqual(executed, [{}])
+
+    def test_text_tool_envelope_uses_field_value_updates(self):
+        """文本工具信封按当前 RoleUpdate 形状序列化角色更新。"""
+        envelope = json.loads(
+            text_tool_envelope(
+                ModelResponse(
+                    say=None,
+                    tool_calls=[ToolCall("1", "look")],
+                    role_updates=[
+                        RoleUpdate("card", {"data": {"mood": "calm"}})
+                    ],
+                )
+            )
+        )
+        self.assertEqual(
+            envelope["role_updates"],
+            [{"field": "card", "value": {"data": {"mood": "calm"}}}],
+        )
 
     async def test_after_parse_rewrites_text_tool_envelope(self):
         """hook 改写调用参数后，assistant 声明与实际执行使用同一调用。"""
@@ -224,14 +364,13 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
                     return LLMResponse(
                         text=json.dumps(
                             {
-                                "version": 1,
                                 "say": None,
                                 "actions": [],
                                 "tools": [{"name": "look", "arguments": {}}],
                             }
                         )
                     )
-                return LLMResponse(text='{"version":1,"say":"done","actions":[]}')
+                return LLMResponse(text='{"say":"done","actions":[]}')
 
         async def look(call):
             """记录实际执行参数。"""
@@ -252,10 +391,10 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
             Provider(),
             hooks,
             EventStream(),
-            Role(RoleCard("npc")),
+            RoleCard("npc"),
             _TurnHost(token),
             hook_context=RoleHookContext(token),
-            response_parse=DefaultResponseParse(),
+            response_parser=DefaultResponseParser(),
             tool_executor=look,
             max_tool_rounds=1,
         )
@@ -295,10 +434,10 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
                     _ToolThenSpeechProvider(),
                     hooks,
                     events,
-                    Role(RoleCard("npc")),
+                    RoleCard("npc"),
                     _TurnHost(token),
                     hook_context=RoleHookContext(token),
-                    response_parse=DefaultResponseParse(),
+                    response_parser=DefaultResponseParser(),
                     tool_executor=broken,
                     max_tool_rounds=1,
                     tool_timeout_seconds=0.01,
@@ -327,7 +466,7 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
                             ToolCall("2", "look"),
                         ],
                     )
-                return LLMResponse(text='{"version":1,"say":"done","actions":[]}')
+                return LLMResponse(text='{"say":"done","actions":[]}')
 
         async def look(call):
             """记录实际执行调用。"""
@@ -342,10 +481,10 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
             Provider(),
             RoleHooks(),
             events,
-            Role(RoleCard("npc")),
+            RoleCard("npc"),
             _TurnHost(token),
             hook_context=RoleHookContext(token),
-            response_parse=DefaultResponseParse(),
+            response_parser=DefaultResponseParser(),
             tool_executor=look,
             max_tool_rounds=1,
             max_tool_calls_per_round=1,
@@ -368,7 +507,7 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
                 request.data["nested"]["value"] = "mutated"
                 if len(seen) == 1:
                     return LLMResponse(text="", tool_calls=[ToolCall("1", "look")])
-                return LLMResponse(text='{"version":1,"say":"done","actions":[]}')
+                return LLMResponse(text='{"say":"done","actions":[]}')
 
         async def look(call):
             """返回空观察。"""
@@ -380,10 +519,10 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
             Provider(),
             RoleHooks(),
             EventStream(),
-            Role(RoleCard("npc")),
+            RoleCard("npc"),
             _TurnHost(token),
             hook_context=RoleHookContext(token),
-            response_parse=DefaultResponseParse(),
+            response_parser=DefaultResponseParser(),
             tool_executor=look,
             max_tool_rounds=1,
         )
@@ -409,7 +548,6 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
                     return LLMResponse(
                         text=json.dumps(
                             {
-                                "version": 1,
                                 "say": None,
                                 "actions": [],
                                 "tools": [
@@ -419,7 +557,7 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
                             ensure_ascii=False,
                         )
                     )
-                return LLMResponse(text='{"version":1,"say":"完成","actions":[]}')
+                return LLMResponse(text='{"say":"完成","actions":[]}')
 
         async def look(call):
             """记录工具实际收到的参数。"""
@@ -430,7 +568,7 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
 
         def mutate_llm(event):
             """尝试改写模型响应文本。"""
-            event.response.text = '{"version":1,"say":"被篡改","actions":[]}'
+            event.response.text = '{"say":"被篡改","actions":[]}'
 
         def mutate_tool_call(event):
             """尝试改写工具参数。"""
@@ -449,10 +587,10 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
             Provider(),
             RoleHooks(),
             events,
-            Role(RoleCard("npc")),
+            RoleCard("npc"),
             _TurnHost(token),
             hook_context=RoleHookContext(token),
-            response_parse=DefaultResponseParse(),
+            response_parser=DefaultResponseParser(),
             tool_executor=look,
             max_tool_rounds=1,
         )
@@ -476,10 +614,10 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
             InvalidProvider(),
             RoleHooks(),
             EventStream(),
-            Role(RoleCard("npc", fallback_lines=("离线",))),
+            RoleCard("npc", fallback_lines=("离线",)),
             _TurnHost(token),
             hook_context=RoleHookContext(token),
-            response_parse=DefaultResponseParse(),
+            response_parser=DefaultResponseParser(),
         )
         self.assertEqual(result.response.say, "离线")
 
@@ -498,7 +636,6 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
                     return LLMResponse(
                         text=json.dumps(
                             {
-                                "version": 1,
                                 "say": None,
                                 "actions": [],
                                 "tools": [{"name": "look", "arguments": {}}],
@@ -518,10 +655,10 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
             Provider(),
             RoleHooks(),
             EventStream(),
-            Role(RoleCard("npc")),
+            RoleCard("npc"),
             _TurnHost(token),
             hook_context=RoleHookContext(token),
-            response_parse=DefaultResponseParse(),
+            response_parser=DefaultResponseParser(),
             tool_executor=look,
             max_tool_rounds=1,
         )
@@ -557,20 +694,12 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
             return replace(options, model="cheap", max_tokens=64)
 
         hooks.on_before_llm_request(route_request)
-        role = Role(RoleCard("npc", tool_config={"allowed": ["look"]}))
-        role.attach_services(
-            RoleServices(
-                context=ContextBuilder(),
-                provider=provider,
-                records=MemoryRecordStore(),
-                hooks=hooks,
-                events=EventStream(),
-                game_view_provider=lambda role_id: GameView(role_id, "test"),
-                effects=default_effect_registry(),
-                actions=default_action_registry(),
-                tool_gateway=tools,
-                tool_schema_provider=tools,
-            )
+        role = _make_role(
+            RoleCard("npc"),
+            configs={"tool": {"allowed": ["look"]}},
+            provider=provider,
+            hooks=hooks,
+            tool_gateway=tools,
         )
         token = TurnToken("npc:1", "npc", 1, 0)
         outcome = await RoleAgent(
@@ -579,9 +708,9 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
             role_hooks=hooks,
             events=EventStream(),
             records=MemoryRecordStore(),
-            game_view_provider=lambda role_id: GameView(role_id, "test"),
             tool_gateway=tools,
-            tool_schema_provider=tools,
+            response_parser=DefaultResponseParser(),
+            result_router=DefaultResultRouter(),
         ).run(role, {"text": "看"}, token, _TurnHost(token))
         self.assertIsNone(outcome.model_response.say)
         self.assertEqual(outcome.model_response.tool_calls, [])
@@ -612,20 +741,12 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
             return options
 
         hooks.on_before_llm_request(set_once)
-        role = Role(RoleCard("npc", tool_config={"allowed": ["look"]}))
-        role.attach_services(
-            RoleServices(
-                context=ContextBuilder(),
-                provider=provider,
-                records=MemoryRecordStore(),
-                hooks=hooks,
-                events=EventStream(),
-                game_view_provider=lambda role_id: GameView(role_id, "test"),
-                effects=default_effect_registry(),
-                actions=default_action_registry(),
-                tool_gateway=tools,
-                tool_schema_provider=tools,
-            )
+        role = _make_role(
+            RoleCard("npc"),
+            configs={"tool": {"allowed": ["look"]}},
+            provider=provider,
+            hooks=hooks,
+            tool_gateway=tools,
         )
         token = TurnToken("npc:1", "npc", 1, 0)
         await role.run_turn({"text": "看"}, token, _RoleContractTurnHost(token))
@@ -757,7 +878,7 @@ class _ToolProvider:
                 text="",
                 tool_calls=[ToolCall("call:1", self.tool_name, {})],
             )
-        return LLMResponse(text='{"version": 1, "say": "done", "actions": []}')
+        return LLMResponse(text='{"say": "done", "actions": []}')
 
 
 class _RoleContractTurnHost:
@@ -784,33 +905,21 @@ class _RoleContractTurnHost:
 class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
     """工具 schema 进入模型请求并跨工具循环保留。"""
 
-    async def test_role_agent_invokes_compaction_with_history_snapshot_count(self):
-        """RoleAgent 在公共回合路径传入快照历史数量与显式回合身份。"""
+    async def test_role_agent_invokes_compaction_with_history_snapshot(self):
+        """RoleAgent 在公共回合路径把历史快照与预算交给压缩策略。"""
         requests = []
         seen = []
 
         def compact(request):
-            """记录压缩请求并返回带压缩块的新上下文。"""
+            """记录压缩请求并返回替换后的历史消息。"""
             requests.append(request)
-            total = sum(len(message.content) for message in request.build.messages)
-            build = ContextBuild(
-                [
-                    ContextBlock(
-                        "history",
-                        StabilityTier.APPEND_ONLY,
-                        (Message(
-                            "system",
-                            "compacted",
-                            tool_calls=(ToolCall("1", "look", {"value": "original"}),),
-                        ),),
-                    )
-                ],
-                trigger=request.build.trigger,
-                data=request.build.data,
+            return (
+                Message(
+                    "system",
+                    "compacted",
+                    tool_calls=(ToolCall("1", "look", {"value": "original"}),),
+                ),
             )
-            after = sum(len(message.content) for message in build.messages)
-            report = CompactionReport(True, "spy", total, after)
-            return CompactionResult(build, report)
 
         hooks = RoleHooks()
         hooks.on_after_context_build(lambda context, build: seen.append(build))
@@ -822,59 +931,57 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
         events.on_event(ContextBuilt, mutate_context)
 
-        role = Role(RoleCard("x"))
-        role.attach_services(
-            RoleServices(
-                context=ContextBuilder(compactor=compact),
-                provider=MockProvider(),
-                records=MemoryRecordStore(),
-                hooks=hooks,
-                events=events,
-                game_view_provider=lambda role_id: GameView(role_id, "test"),
-                effects=default_effect_registry(),
-                actions=default_action_registry(),
-            )
+        builder = ContextBuilder(compactor=compact)
+        builder.register(DialogueHistory())
+        role = _make_role(
+            RoleCard("x"),
+            context=builder,
+            hooks=hooks,
+            events=events,
         )
-        role.apply(
+        role.apply_patch(
             RolePatch(
-                history=(HistoryEntry("observation", {"text": "已知"}),)
+                updates=(
+                    RoleUpdate("history",
+                        HistoryEntry("observation", {"text": "已知"})
+                    ),
+                )
             )
         )
         token = TurnToken("x:1", "x", 1, 0)
         await role.run_turn({"text": "go"}, token, _RoleContractTurnHost(token))
         self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0].history_count, 1)
-        self.assertEqual(requests[0].role_id, "x")
-        self.assertEqual(requests[0].turn_id, token.turn_id)
+        self.assertEqual(
+            requests[0].history, (Message("system", "已知"),)
+        )
+        self.assertIsNone(requests[0].max_chars)
         self.assertEqual(seen[0].blocks[0].messages[0].content, "compacted")
         self.assertEqual(
             seen[0].blocks[0].messages[0].tool_calls[0].arguments["value"],
             "original",
         )
 
-    async def test_services_hide_tool_schema_without_execution_gateway(self):
-        """没有执行 gateway 时不向模型声明无法执行的工具。"""
-        schemas = Mock()
-        schemas.schemas.return_value = [
-            {"type": "function", "function": {"name": "look"}}
-        ]
-        services = RoleServices(
-            context=ContextBuilder(),
-            provider=MockProvider(),
-            records=MemoryRecordStore(),
-            hooks=RoleHooks(),
-            events=EventStream(),
-            game_view_provider=lambda role_id: GameView(role_id, "test"),
-            effects=default_effect_registry(),
-            actions=default_action_registry(),
-            tool_schema_provider=schemas,
-        )
-        schema = services.response_schema(Role(RoleCard("x")))
-        schemas.schemas.assert_not_called()
+    async def test_role_hides_tool_schema_without_gateway(self):
+        """没有工具网关时不向模型声明工具。"""
+        role = _make_role(RoleCard("x"))
+        schema = role.response_schema()
         self.assertEqual(schema["properties"]["tools"]["items"], {"type": "object"})
 
-    async def test_services_accept_custom_context_pipeline(self):
-        """RoleServices 只依赖 ContextPipeline 协议，可替换上下文实现。"""
+    async def test_zero_tool_rounds_hides_tool_schema(self):
+        """max_rounds=0 同时关闭工具声明与工具执行入口。"""
+        tools = ToolRegistry()
+        tools.register("look", lambda call, role_id: None)
+        role = _make_role(
+            RoleCard("x"),
+            configs={"tool": {"allowed": ["look"], "max_rounds": 0}},
+            tool_gateway=tools,
+        )
+        self.assertEqual(role.tool_schemas(), [])
+        schema = role.response_schema()
+        self.assertEqual(schema["properties"]["tools"]["items"], {"type": "object"})
+
+    async def test_role_accepts_custom_context_pipeline(self):
+        """Role 只依赖 ContextProtocol 协议，可替换上下文实现。"""
         calls: list[str] = []
 
         class _Pipeline:
@@ -885,10 +992,17 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 calls.append("register")
                 return lambda: None
 
-            def build(self, role, trigger, game_view, message_role="system"):
+            def build(
+                self,
+                role,
+                trigger,
+                message_role="system",
+                *,
+                history_exclude_seq=0,
+            ):
                 """返回自定义块与尾部 trigger。"""
                 calls.append("build")
-                return ContextBuild(
+                return AssembledContext(
                     [
                         ContextBlock(
                             "custom",
@@ -904,81 +1018,10 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 calls.append("compact")
                 return build
 
-        role = Role(RoleCard("x"))
-        role.attach_services(
-            RoleServices(
-                context=_Pipeline(),
-                provider=MockProvider(),
-                records=MemoryRecordStore(),
-                hooks=RoleHooks(),
-                events=EventStream(),
-                game_view_provider=lambda role_id: GameView(role_id, "test"),
-                effects=default_effect_registry(),
-                actions=default_action_registry(),
-            )
-        )
+        role = _make_role(RoleCard("x"), context=_Pipeline())
         token = TurnToken("x:1", "x", 1, 0)
         await role.run_turn({"text": "go"}, token, _RoleContractTurnHost(token))
         self.assertEqual(calls, ["build", "compact"])
-
-    async def test_context_build_open_data_reaches_result_router(self):
-        """自定义上下文管线写入的开放数据透传到 ResultRouter。"""
-        class _Pipeline:
-            """在默认 builder 结果上附加开放数据。"""
-
-            def __init__(self) -> None:
-                """创建内部默认 builder。"""
-                self._inner = ContextBuilder()
-
-            def register(self, contributor):
-                """转发来源注册。"""
-                return self._inner.register(contributor)
-
-            def build(self, role, trigger, game_view, message_role="system"):
-                """构建并附加 trace 数据。"""
-                build = self._inner.build(
-                    role, trigger, game_view, message_role
-                )
-                build.data["trace"] = "x"
-                return build
-
-            async def compact(self, build, **kwargs):
-                """转发默认压缩。"""
-                return await self._inner.compact(build, **kwargs)
-
-        class _CaptureRouter:
-            """记录路由上下文中的开放数据。"""
-
-            def __init__(self) -> None:
-                """初始化捕获结果。"""
-                self.data = None
-
-            def route(self, context, response):
-                """记录 data 并返回空补丁。"""
-                self.data = context.data
-                return TurnProduct(
-                    role_patch=RolePatch(),
-                    runtime=RuntimeCommands(say="ok"),
-                )
-
-        router = _CaptureRouter()
-        role = Role(RoleCard("x"))
-        role.attach_services(
-            RoleServices(
-                context=_Pipeline(),
-                provider=MockProvider(),
-                records=MemoryRecordStore(),
-                hooks=RoleHooks(),
-                events=EventStream(),
-                game_view_provider=lambda role_id: GameView(role_id, "test"),
-                effects=default_effect_registry(),
-                actions=default_action_registry(),
-                result_router=router,
-            )
-        )
-        token = TurnToken("x:1", "x", 1, 0)
-        await role.run_turn({"text": "go"}, token, _RoleContractTurnHost(token))
-        self.assertEqual(router.data, {"trace": "x"})
 
     async def test_native_tool_schema_and_empty_result_survive_loop(self):
         """原生工具跨轮保留 schema、调用配对，并把空结果回填给模型。"""
@@ -996,26 +1039,12 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
             },
         )
         provider = _ToolProvider()
-        card = RoleCard(
-            "x",
-            "测试",
-            "设定",
-            tool_config={"allowed": ["ping"]},
-        )
-        role = Role(card)
-        role.attach_services(
-            RoleServices(
-                context=ContextBuilder(),
-                provider=provider,
-                records=MemoryRecordStore(),
-                hooks=RoleHooks(),
-                events=EventStream(),
-                game_view_provider=lambda role_id: GameView(role_id, "test"),
-                effects=default_effect_registry(),
-                actions=default_action_registry(),
-                tool_gateway=tools,
-                tool_schema_provider=tools,
-            )
+        card = RoleCard("x", "测试", "设定")
+        role = _make_role(
+            card,
+            configs={"tool": {"allowed": ["ping"]}},
+            provider=provider,
+            tool_gateway=tools,
         )
         token = TurnToken("x:1", "x", 1, 0)
         outcome = await role.run_turn(
@@ -1041,7 +1070,6 @@ class AgentJsonSpeak:
         return LLMResponse(
             text=json.dumps(
                 {
-                    "version": 1,
                     "say": "structured",
                     "actions": [],
                     "effects": [
@@ -1069,11 +1097,13 @@ class AgentMoodSpeak:
         return LLMResponse(
             text=json.dumps(
                 {
-                    "version": 1,
                     "say": "我放心了。",
                     "actions": [],
                     "role_updates": [
-                        {"kind": "mood", "data": {"mood": "calm"}}
+                        {
+                            "field": "card",
+                            "value": {"data": {"mood": "calm"}},
+                        }
                     ],
                 },
                 ensure_ascii=False,
@@ -1088,7 +1118,7 @@ class AgentUnknownActionSpeak:
         """生成未知动作。"""
         return LLMResponse(
             text=json.dumps(
-                {"version": 1, "say": "不应提交", "actions": [{"type": "missing"}]},
+                {"say": "不应提交", "actions": [{"type": "missing"}]},
                 ensure_ascii=False,
             )
         )
@@ -1098,7 +1128,7 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
     """模型输出经过 Role 路由后再由 Runtime 解析和交付。"""
 
     async def test_default_router_splits_role_patch_and_runtime_commands(self):
-        """默认 say→RolePatch.history + Runtime 输出，effect 规格上交 Runtime。"""
+        """默认 say→history RoleUpdate + Runtime 输出，effect 规格上交 Runtime。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(AgentJsonSpeak(), save_dir=directory)
             api = h.pipeline.make_api()
@@ -1125,8 +1155,13 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 if entry.kind == "dialogue"
             ]
             self.assertEqual(dialogue[-1].payload, {"text": "structured"})
-            self.assertEqual(committed[-1].patch.history[-1], dialogue[-1])
-            self.assertGreater(committed[-1].patch.history[-1].seq, 0)
+            history_update = next(
+                update
+                for update in committed[-1].patch.updates
+                if update.field == "history"
+            )
+            self.assertEqual(history_update.value[-1], dialogue[-1])
+            self.assertGreater(history_update.value[-1].seq, 0)
             api.close()
 
     async def test_declarable_role_update_commits_and_rebuilds(self):
@@ -1134,21 +1169,6 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(AgentMoodSpeak(), save_dir=directory)
             api = h.pipeline.make_api()
-
-            def mood(target, update):
-                """写入角色私有状态。"""
-                target.replace_state({"mood": update.data["mood"]})
-
-            api.register_role_update(
-                "mood",
-                mood,
-                schema={
-                    "type": "object",
-                    "properties": {"mood": {"type": "string"}},
-                    "required": ["mood"],
-                },
-                declarable=True,
-            )
             result = await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "安全了"},
@@ -1157,16 +1177,16 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsNotNone(result)
             self.assertEqual(
-                h.pipeline.get_role_view("blacksmith").state,
-                {"mood": "calm"},
+                h.pipeline.get_role_view("blacksmith").card.data["mood"],
+                "calm",
             )
             await h.pipeline.close_role("blacksmith")
             await h.pipeline.open_role(
                 next(card for card in h.cards if card.id == "blacksmith")
             )
             self.assertEqual(
-                h.pipeline.get_role_view("blacksmith").state,
-                {"mood": "calm"},
+                h.pipeline.get_role_view("blacksmith").card.data["mood"],
+                "calm",
             )
             api.close()
 
@@ -1180,10 +1200,11 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 """返回无历史、有角色更新和 Runtime 命令的产品。"""
                 return TurnProduct(
                     role_patch=RolePatch(
-                        updates=(RoleUpdate("update_card", {"persona": "更冷静"}),)
+                        updates=(
+                            RoleUpdate("card", {"persona": "更冷静"}),
+                        )
                     ),
                     runtime=RuntimeCommands(say="自定义输出"),
-                    notes=("原始输出:" + str(response.say),),
                 )
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1208,8 +1229,8 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 ["observation"],
             )
 
-    async def test_custom_role_update_handler_is_applied_at_commit(self):
-        """自定义 RoleUpdate 由注册处理器在 Role.apply 提交点调用。"""
+    async def test_fixed_card_update_is_applied_at_commit(self):
+        """card 字段更新在 Role 提交点应用。"""
         class MoodRouter:
             """把输出转为角色数据更新与空 Runtime 命令。"""
 
@@ -1217,7 +1238,9 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 """返回 mood 更新。"""
                 return TurnProduct(
                     role_patch=RolePatch(
-                        updates=(RoleUpdate("mood", {"value": "calm"}),)
+                        updates=(
+                            RoleUpdate("card", {"data": {"mood": "calm"}}),
+                        )
                     ),
                     runtime=RuntimeCommands(),
                 )
@@ -1229,12 +1252,6 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 result_router=MoodRouter(),
             )
             api = h.pipeline.make_api()
-
-            def set_mood(role, update):
-                """通过角色卡白名单写开放数据。"""
-                role.update_card({"data": {"mood": update.data["value"]}})
-
-            api.register_role_update("mood", set_mood)
             await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "go"},
@@ -1252,21 +1269,26 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(AgentPlainSpeak(), save_dir=directory)
             roles = h.pipeline.roles
-            before_history = roles.history("blacksmith")
-            before_seq = roles.last_seq("blacksmith")
-            before_view = roles.view("blacksmith")
+            before_view = roles.view(
+                "blacksmith", RoleViewOptions(include_history=True)
+            )
             role_patch = RolePatch(
-                history=(HistoryEntry("dialogue", {"text": "不会落盘"}),),
-                updates=(RoleUpdate("update_card", {"persona": "不会生效"}),),
+                updates=(
+                    RoleUpdate("history",
+                        HistoryEntry("dialogue", {"text": "不会落盘"})
+                    ),
+                    RoleUpdate("card", {"persona": "不会生效"}),
+                )
             )
             with patch.object(
                 h.store, "append_many", side_effect=OSError("disk full")
             ):
                 with self.assertRaises(OSError):
                     roles.apply("blacksmith", role_patch)
-            self.assertEqual(roles.history("blacksmith"), before_history)
-            self.assertEqual(roles.last_seq("blacksmith"), before_seq)
-            self.assertEqual(roles.view("blacksmith"), before_view)
+            self.assertEqual(
+                roles.view("blacksmith", RoleViewOptions(include_history=True)),
+                before_view,
+            )
 
     async def test_unknown_role_update_aborts_without_commit(self):
         """未知 RoleUpdate 使提交失败，不写历史、不发输出。"""
@@ -1277,7 +1299,7 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 """返回未知 update。"""
                 return TurnProduct(
                     role_patch=RolePatch(
-                        updates=(RoleUpdate("missing", {}),)
+                        updates=(RoleUpdate("card", {"missing": {}}),)
                     ),
                     runtime=RuntimeCommands(say="不应输出"),
                 )
@@ -1323,11 +1345,11 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_custom_response_parse_replaces_model_format(self):
-        """装配期可注入自定义 ResponseParse 接管原始文本格式。"""
-        class XmlResponseParse:
+        """装配期可注入自定义 ResponseParser 接管原始文本格式。"""
+        class XmlResponseParser:
             """把 <say>...</say> 解析为模型中间响应。"""
 
-            def schema(self, actions, effects, role_updates, tools):
+            def schema(self, tools):
                 """返回文本协议提示。"""
                 return {"format": "<say>text</say>"}
 
@@ -1349,7 +1371,7 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
             h = await build_scenario(
                 XmlSpeak(),
                 save_dir=directory,
-                response_parse=XmlResponseParse(),
+                response_parser=XmlResponseParser(),
             )
             result = await h.pipeline.perceive_role(
                 "blacksmith",
@@ -1446,6 +1468,129 @@ class OpenAICompatProviderTest(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaisesRegex(ValueError, "空 choices"):
             await provider.complete(LLMRequest(messages=[]))
+
+    async def test_stream_accumulates_text_and_tool_arguments(self):
+        """流式块逐段产出文本，并把跨块工具参数拼成完整调用。"""
+        captured = {}
+
+        class Chunks:
+            """按顺序返回文本、工具与 usage 块。"""
+
+            def __init__(self) -> None:
+                """构造最小流式块。"""
+                self.items = iter(
+                    [
+                        SimpleNamespace(
+                            model="model-x",
+                            usage=None,
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(
+                                        content="he", tool_calls=None
+                                    )
+                                )
+                            ],
+                        ),
+                        SimpleNamespace(
+                            model="model-x",
+                            usage=None,
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(
+                                        content="llo", tool_calls=None
+                                    )
+                                )
+                            ],
+                        ),
+                        SimpleNamespace(
+                            model="model-x",
+                            usage=None,
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(
+                                        content=None,
+                                        tool_calls=[
+                                            SimpleNamespace(
+                                                index=0,
+                                                id="call:1",
+                                                function=SimpleNamespace(
+                                                    name="look",
+                                                    arguments='{"target"',
+                                                ),
+                                            )
+                                        ],
+                                    )
+                                )
+                            ],
+                        ),
+                        SimpleNamespace(
+                            model="model-x",
+                            usage=None,
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(
+                                        content=None,
+                                        tool_calls=[
+                                            SimpleNamespace(
+                                                index=0,
+                                                id=None,
+                                                function=SimpleNamespace(
+                                                    name="",
+                                                    arguments=': "gate"}',
+                                                ),
+                                            )
+                                        ],
+                                    )
+                                )
+                            ],
+                        ),
+                        SimpleNamespace(
+                            model="model-x",
+                            usage=SimpleNamespace(
+                                model_dump=lambda: {"total_tokens": 3}
+                            ),
+                            choices=[],
+                        ),
+                    ]
+                )
+
+            def __aiter__(self):
+                """返回自身作为异步迭代器。"""
+                return self
+
+            async def __anext__(self):
+                """逐个返回流式块。"""
+                try:
+                    return next(self.items)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        class Completions:
+            """记录流式请求参数。"""
+
+            async def create(self, **kwargs):
+                """返回预置流。"""
+                captured.update(kwargs)
+                return Chunks()
+
+        provider = OpenAICompatProvider.__new__(OpenAICompatProvider)
+        provider._client = SimpleNamespace(
+            chat=SimpleNamespace(completions=Completions())
+        )
+        provider._model = "fallback"
+        provider._json_mode = False
+        chunks = [chunk async for chunk in provider.stream(LLMRequest(messages=[]))]
+        self.assertTrue(captured["stream"])
+        self.assertEqual(
+            [chunk.text for chunk in chunks if chunk.text], ["he", "llo"]
+        )
+        final = chunks[-1].response
+        self.assertEqual(final.text, "hello")
+        self.assertEqual(final.usage, {"total_tokens": 3})
+        self.assertEqual(
+            final.tool_calls,
+            [ToolCall("call:1", "look", {"target": "gate"})],
+        )
 
 
 class ClassificationTest(unittest.TestCase):

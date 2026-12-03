@@ -11,7 +11,7 @@ from conversation.role.types import LLMRequest, LLMResponse
 from studio.project import StudioProject
 from studio.engine import StudioRuntime, open_runtime
 from studio.game import StudioAdapter
-from studio.recorder import to_jsonable
+from conversation.role.types import to_jsonable
 from studio.providers import ConfiguredProvider
 from studio.templates import make_template
 
@@ -35,10 +35,10 @@ class MemoryRecordStoreTests(unittest.TestCase):
 
 
 class StudioAdapterViewTests(unittest.TestCase):
-    """混合角色视图的公开投影与私有记忆上下文。"""
+    """混合角色视图的公开投影。"""
 
     def test_mixed_view_merges_fields_and_filters_secrets(self):
-        """平面字段与 _memory 合并，秘密只进入显式记忆上下文。"""
+        """平面字段与 _memory 合并，私有槽不进入公开视图。"""
         adapter = StudioAdapter(
             role_views={
                 "lin": {
@@ -54,7 +54,6 @@ class StudioAdapterViewTests(unittest.TestCase):
         self.assertEqual(public.data["location"], "square")
         self.assertEqual(public.data["mood"], {"value": "calm"})
         self.assertNotIn("secrets", public.data)
-        self.assertIn("secrets", adapter.memory_view("lin"))
 
 
 class JsonableTests(unittest.TestCase):

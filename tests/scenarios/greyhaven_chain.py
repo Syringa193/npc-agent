@@ -3,7 +3,7 @@
 不是测试夹具的“手写视图”版本，而是游戏侧自己的 director：
 - GreyhavenGame 实现 GameInputPort / GameOutputPort，持有世界真相、角色位置、
   关系、情绪、目标、秘密、证据、事件和摘要；
-- GreyhavenDirector 负责把玩家输入、公开事件和离屏事件转成 PerceivedEvent，
+- GreyhavenDirector 负责把玩家输入、公开事件和离屏事件转成节点 Effect，
   再交给 Pipeline；
 - GreyhavenPolicyProvider 是一个确定性的“行为策略”，根据上下文里的记忆/
   秘密决定台词和动作，用来验证输出确实会反过来改变游戏状态。
@@ -24,15 +24,20 @@ from conversation.role.context.builder import ContextBuilder
 from conversation.role.context.compaction import compact_characters
 from conversation.role.context.sources import dialogue_sources
 from conversation.role.store.record_store import JsonRecordStore
-from conversation.role.types import GameView
+from conversation.types import GameView
+from tests.support.memory import MemoryContributor, MemoryStore
 from inbound import EngineEvent, direct_event
 from pipeline import Pipeline, install_preset
-from tests.support.assets import load_role_cards, load_world
+from tests.support.assets import (
+    load_role_cards,
+    load_role_configs,
+    load_world,
+)
 from conversation.actions import Say
 from outbound.output_port import ActionResult
 from conversation.actions import Emote, MoveTo
 from conversation.role.types import LLMRequest, LLMResponse
-from conversation.types import Activation, Effect, PerceivedEvent
+from conversation.types import Activation, Effect
 
 STORY = Path(__file__).resolve().parent.parent / "content" / "greyhaven"
 SECRET = "我看见镇长把塔钥匙交给了塞拉斯。"
@@ -226,7 +231,6 @@ class GreyhavenGame:
             "summaries": {role_id: [] for role_id in self.role_names},
         }
         self.world_lore = world.get("lore", "")
-        self._revision = 0
 
     # -- GameInputPort -------------------------------------------------
     def get_world_state(self) -> dict[str, Any]:
@@ -264,7 +268,6 @@ class GreyhavenGame:
         }
         return GameView(
             role_id,
-            str(self._revision),
             {
                 "time_of_day": self.state["time"],
                 "player_location": self.state["player_location"],
@@ -273,15 +276,9 @@ class GreyhavenGame:
             },
         )
 
-    def apply_state_update(self, updates: dict[str, Any]) -> None:
-        """应用廉价状态更新。"""
-        self.state.update(updates)
-        self._revision += 1
-
     # -- GameOutputPort ------------------------------------------------
     async def execute(self, role_id: str, action: Any) -> ActionResult:
         """执行动作并返回带原因的结构化回执。"""
-        self._revision += 1
         if isinstance(action, Say):
             self.received.append((role_id, action))
             return ActionResult(True)
@@ -464,6 +461,8 @@ class GreyhavenHarness:
     stack: Any
     director: "GreyhavenDirector"
     cards: list
+    configs: dict
+    memory: MemoryStore
 
 
 class GreyhavenInputAdapter:
@@ -473,7 +472,7 @@ class GreyhavenInputAdapter:
         """保存游戏侧状态源。"""
         self.game = game
 
-    def adapt(self, event: EngineEvent) -> list[PerceivedEvent]:
+    def adapt(self, event: EngineEvent) -> list[Effect]:
         """按 all / location: / 单角色 audience 展开收件人。"""
         audience = event.audience
         if audience == "all":
@@ -485,10 +484,11 @@ class GreyhavenInputAdapter:
         else:
             targets = []
         return [
-            PerceivedEvent(
-                role_id,
-                payload=dict(event.payload),
+            Effect(
                 source_id=event.source_id,
+                target_id=role_id,
+                kind="perceive",
+                data=dict(event.payload),
                 message_role=event.message_role,
                 activation=event.activation,
                 meta=dict(event.meta),
@@ -557,10 +557,10 @@ class GreyhavenDirector:
             payload={"kind": "world_change", "text": text, "salience": 1.0},
             activation=Activation.AUTO,
         )
-        perceived = self.adapter.adapt(event)
-        for item in perceived:
+        effects = self.adapter.adapt(event)
+        for item in effects:
             self.game.record_event(
-                item.role_id,
+                item.target_id,
                 event_id="beacon_out",
                 text=text,
                 importance=5,
@@ -569,7 +569,7 @@ class GreyhavenDirector:
                 source="witnessed",
                 audience=(),
             )
-        return await self.pipeline.submit_batch(perceived)
+        return await self.pipeline.submit_batch(effects)
 
     async def mill_fire(self, *, save_lea: bool):
         """播放磨坊火灾分支并更新各角色记忆。"""
@@ -639,49 +639,53 @@ class GreyhavenDirector:
             )
             self.game.set_relationship("garen", "player", fear=0.5)
 
-        perceived = [
-            PerceivedEvent(
-                "garen",
-                payload={
+        effects = [
+            Effect(
+                source_id="world",
+                target_id="garen",
+                kind="perceive",
+                data={
                     "kind": "world_change",
                     "text": "磨坊起火，莉亚被困在里面。",
                     "salience": 1.0,
                 },
-                source_id="world",
                 activation=Activation.AUTO,
             ),
-            PerceivedEvent(
-                "eileen",
-                payload={
+            Effect(
+                source_id="world",
+                target_id="eileen",
+                kind="perceive",
+                data={
                     "kind": "world_change",
                     "text": "镇里钟声大作，磨坊方向起火。",
                     "salience": 0.8,
                 },
-                source_id="world",
                 activation=Activation.AUTO,
             ),
-            PerceivedEvent(
-                "vera",
-                payload={
+            Effect(
+                source_id="rumor",
+                target_id="vera",
+                kind="perceive",
+                data={
                     "kind": "heard_speech",
                     "text": "磨坊起火，有人说是镇长灭口。",
                     "salience": 0.8,
                 },
-                source_id="rumor",
                 activation=Activation.AUTO,
             ),
-            PerceivedEvent(
-                "thomas",
-                payload={
+            Effect(
+                source_id="rumor",
+                target_id="thomas",
+                kind="perceive",
+                data={
                     "kind": "heard_speech",
                     "text": "磨坊方向起火，城门有人议论。",
                     "salience": 0.8,
                 },
-                source_id="rumor",
                 activation=Activation.AUTO,
             ),
         ]
-        return await self.pipeline.submit_batch(perceived)
+        return await self.pipeline.submit_batch(effects)
 
     async def next_day(self):
         """把游戏时间推进到第二天。"""
@@ -1125,35 +1129,35 @@ class GreyhavenPolicyProvider:
 
         if role == "格伦" and "磨坊起火" in last:
             return LLMResponse(
-                text='{"version": 1, "say": "莉亚！", "actions": [{"type": "move_to", "target": "mill"}]}'
+                text='{"say": "莉亚！", "actions": [{"type": "move_to", "target": "mill"}]}'
             )
         if role == "艾琳" and "守夜灯熄灭" in last:
             return LLMResponse(
-                text='{"version": 1, "say": "我得去塔里。", "actions": [{"type": "move_to", "target": "tower"}]}'
+                text='{"say": "我得去塔里。", "actions": [{"type": "move_to", "target": "tower"}]}'
             )
         if role == "艾琳" and "一周后" in last:
-            return LLMResponse(text='{"version": 1, "say": "灯还亮着。", "actions": []}')
+            return LLMResponse(text='{"say": "灯还亮着。", "actions": []}')
         if role == "格伦" and "莉亚还好吗" in last:
-            return LLMResponse(text='{"version": 1, "say": "莉亚还在，铁匠铺也会重新开张。", "actions": []}')
+            return LLMResponse(text='{"say": "莉亚还在，铁匠铺也会重新开张。", "actions": []}')
         if role == "艾琳" and "你知道的秘密" in text:
-            return LLMResponse(text='{"version": 1, "say": "我看见镇长把塔钥匙交给了塞拉斯。", "actions": []}')
+            return LLMResponse(text='{"say": "我看见镇长把塔钥匙交给了塞拉斯。", "actions": []}')
         if role == "格伦" and "你知道的秘密" in text:
-            return LLMResponse(text='{"version": 1, "say": "塞拉斯抓了莉亚，逼我伪造了钥匙。", "actions": []}')
+            return LLMResponse(text='{"say": "塞拉斯抓了莉亚，逼我伪造了钥匙。", "actions": []}')
         if role == "薇拉" and "你知道的秘密" in text:
-            return LLMResponse(text='{"version": 1, "say": "我为镇长和塞拉斯牵了线。", "actions": []}')
+            return LLMResponse(text='{"say": "我为镇长和塞拉斯牵了线。", "actions": []}')
         if role == "托马斯" and "你知道的秘密" in text:
-            return LLMResponse(text='{"version": 1, "say": "我改了日志。", "actions": []}')
+            return LLMResponse(text='{"say": "我改了日志。", "actions": []}')
         if role == "奥德里克" and "证据在这里" in last:
-            return LLMResponse(text='{"version": 1, "say": "这是为了镇子。", "actions": []}')
+            return LLMResponse(text='{"say": "这是为了镇子。", "actions": []}')
         if role == "塞拉斯" and "火种" in last:
-            return LLMResponse(text='{"version": 1, "say": "雾潮会替我打开门。", "actions": []}')
+            return LLMResponse(text='{"say": "雾潮会替我打开门。", "actions": []}')
         if role == "莉亚" and "磨坊" in last:
-            return LLMResponse(text='{"version": 1, "say": "我在这里。", "actions": []}')
+            return LLMResponse(text='{"say": "我在这里。", "actions": []}')
         if "磨坊" in last and "昨晚" in last:
-            return LLMResponse(text='{"version": 1, "say": "我记得磨坊那晚。", "actions": []}')
+            return LLMResponse(text='{"say": "我记得磨坊那晚。", "actions": []}')
         if "你隐瞒的事" in text:
-            return LLMResponse(text='{"version": 1, "say": "我什么都没看见。", "actions": []}')
-        return LLMResponse(text='{"version": 1, "say": "……", "actions": []}')
+            return LLMResponse(text='{"say": "我什么都没看见。", "actions": []}')
+        return LLMResponse(text='{"say": "……", "actions": []}')
 
     def prompt(self) -> str:
         """把最近一次请求的消息拼成可断言文本。"""
@@ -1172,6 +1176,7 @@ async def build_greyhaven(
     content_dir = Path(content_dir)
     world = load_world(content_dir)
     cards = load_role_cards(content_dir)
+    configs = load_role_configs(content_dir)
     builder = ContextBuilder(compactor=compact_characters)
     for contributor in dialogue_sources(world["lore"]):
         builder.register(contributor)
@@ -1183,19 +1188,21 @@ async def build_greyhaven(
         game_input=game,
         game_output=game,
     )
-    stack = install_preset(
-        pipeline,
-        memory_store=memory_store,
-        memory_view_provider=game.get_memory_view,
+    stack = install_preset(pipeline)
+    memory = memory_store or MemoryStore()
+    pipeline.register_context_source(
+        MemoryContributor(memory, view_provider=game.get_memory_view)
     )
     for card in cards:
-        await pipeline.open_role(card)
+        await pipeline.open_role(card, configs=configs.get(card.id) or {})
     return GreyhavenHarness(
         pipeline=pipeline,
         game=game,
         stack=stack,
         director=GreyhavenDirector(pipeline, game),
         cards=cards,
+        configs=configs,
+        memory=memory,
     )
 
 

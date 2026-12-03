@@ -33,35 +33,40 @@ REPO_ROOT = ROOT.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from conversation.graph import GraphTopology
-from conversation.tool_registry import ToolRegistry
+from conversation.role.agent.tools import ToolRegistry
 from conversation.role import RoleCard
 from conversation.role.context.builder import ContextBuilder
 from conversation.role.context.compaction import compact_characters
 from conversation.role.context.sources import dialogue_sources
-from conversation.role.protocols import LLMProvider
-from conversation.role.provider.mock import MockProvider
+from conversation.role.protocols import ProviderProtocol
+from tests.support.mock_provider import MockProvider
 from conversation.role.store.record_store import JsonRecordStore
 from inbound import BroadcastAdapter, EngineEvent, group_resolver
 from pipeline import GameSession, build_game_session
-from pipeline.channels import ChannelPlan
+from pipeline.channels import apply_channel_plan
 from pipeline.loader import PluginLoader
-from tests.support.assets import load_role_cards, load_world
+from tests.support.assets import (
+    channel_plan_from_cards,
+    load_role_cards,
+    load_role_configs,
+    load_world,
+)
 from tests.support.game_adapters import TextGameAdapter
 from tests.support.text_game import TextGame
 from conversation.role.types import ToolCompleted, ToolResult
 from conversation.types import Activation
 from conversation.turn_events import (
-    EventDropped,
+    InboundEventDropped,
     TurnAdmitted,
 )
 
 
-def make_provider(kind: str) -> LLMProvider:
+def make_provider(kind: str) -> ProviderProtocol:
     """按命令行选择离线 Mock 或环境变量配置的真实模型。"""
     if kind == "mock":
         return MockProvider()
-    from conversation.role.provider.openai_compat import OpenAICompatProvider
+    from conversation.role.provider.openai import OpenAICompatProvider
+    from conversation.role.provider.retry import RetryingProvider
 
     base_url = os.environ.get("NPC_LLM_BASE_URL")
     api_key = os.environ.get("NPC_LLM_API_KEY")
@@ -70,14 +75,15 @@ def make_provider(kind: str) -> LLMProvider:
         raise SystemExit(
             "openai provider 需要环境变量 NPC_LLM_BASE_URL / NPC_LLM_API_KEY / NPC_LLM_MODEL"
         )
-    return OpenAICompatProvider(base_url=base_url, api_key=api_key, model=model)
+    return RetryingProvider(
+        OpenAICompatProvider(base_url=base_url, api_key=api_key, model=model)
+    )
 
 
 async def repl(
     session: GameSession,
     game: TextGame,
     cards: list[RoleCard],
-    graph: GraphTopology,
     start_role_id: str,
 ) -> None:
     """运行控制台交互循环。"""
@@ -149,7 +155,7 @@ async def repl(
             print(json.dumps(session.snapshot(), ensure_ascii=False, indent=2))
             continue
         if line == "/graph":
-            print(json.dumps(graph.snapshot(), ensure_ascii=False, indent=2))
+            print(json.dumps(session.snapshot()["graph"], ensure_ascii=False, indent=2))
             continue
         if line.startswith("/tools "):
             target = line.split(maxsplit=1)[1].strip()
@@ -157,7 +163,7 @@ async def repl(
             if view is None:
                 print("没有这个角色，可选: " + ", ".join(role_names))
                 continue
-            allowed = view.card.tool_config.get("allowed", ())
+            allowed = (view.configs.get("tool") or {}).get("allowed", ())
             print(
                 "工具: 全部开放"
                 if allowed == "*"
@@ -205,6 +211,7 @@ async def main() -> None:
 
     world = load_world(Path(args.content))
     cards = load_role_cards(Path(args.content))
+    configs = load_role_configs(Path(args.content))
     if not cards:
         raise SystemExit("tests/content/village/roles 下没有角色卡")
 
@@ -219,7 +226,7 @@ async def main() -> None:
             f"{role_names.get(event.role_id, event.role_id)}: {event.reason}"
         )
 
-    async def on_dropped(event: EventDropped) -> None:
+    async def on_dropped(event: InboundEventDropped) -> None:
         """打印事件被丢弃的原因。"""
         print(
             f"  [丢弃] "
@@ -241,11 +248,10 @@ async def main() -> None:
     llm_provider = make_provider(args.provider)
 
     # 角色内容与行为策略都在 JSON 里；这里只把内容装配成运行时档案
-    channels = ChannelPlan.from_cards(cards)
+    channels = channel_plan_from_cards(cards, configs)
 
     record_store = JsonRecordStore(Path(args.saves) / "records.jsonl")
-    # 静态拓扑只保留角色成员与纯通道边；权限/激活/内部效果由插件解释
-    graph = channels.topology
+    # 静态拓扑由 runtime 持有；这里只登记纯通道边与权限配置
     # 工具网关用可注册表：内置只读工具 + 插件注册的工具都进这里
     tool_registry = ToolRegistry()
 
@@ -280,20 +286,22 @@ async def main() -> None:
         llm_provider=llm_provider,
         context_builder=context_builder,
         record_store=record_store,
-        topology=graph,
         tool_registry=tool_registry,
         edge_permissions=True,
         channel_permissions=channels.permissions,
     )
+    await apply_channel_plan(session, channels)
     events = session.events
     events.on_event(TurnAdmitted, on_admitted)
-    events.on_event(EventDropped, on_dropped)
+    events.on_event(InboundEventDropped, on_dropped)
     events.on_event(ToolCompleted, on_tool)
 
     # 默认栈由 build_game_session 安装；游戏侧只提供适配器与内容装配。
 
     for card in cards:
-        await session.open_role(card)  # 建节点 + 从存档恢复历史
+        await session.open_role(
+            card, configs=configs.get(card.id) or {}
+        )  # 建节点 + 从存档恢复历史
 
     plugin_loader = PluginLoader(
         api_factory=session.make_api,
@@ -319,7 +327,7 @@ async def main() -> None:
     print(f"记录文件: {Path(args.saves) / 'records.jsonl'}")
     await session.start()
     try:
-        await repl(session, game, cards, graph, start_role_id)
+        await repl(session, game, cards, start_role_id)
     finally:
         plugin_loader.close()
         await session.stop()

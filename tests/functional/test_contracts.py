@@ -8,21 +8,29 @@ import unittest
 import time
 
 from conversation.actions import ActionRegistry, DataclassActionCodec
+from conversation.activation import ActivationScore, threshold_activation
 from conversation.effects import EffectRegistry
-from conversation.extension.meeting.acts import action_data, act_payload, build_act
-from conversation.extension.meeting.scope import MeetingScope
-from conversation.extension.meeting.types import MeetingAct, MeetingLimits, MeetingPolicy
-from conversation.graph import Edge, EdgeSet, GraphScope, GraphTopology
+from conversation.extension.meeting.meeting_record import action_data, act_payload, build_act
+from conversation.extension.meeting.meeting_scope import MeetingScope
+from conversation.extension.meeting.meeting_types import MeetingAct, MeetingLimits
+from conversation.extension.meeting.meeting_policy import MeetingPolicy
+from conversation.graph import GraphScope
+from conversation.graph.edges import Edge, EdgeSet
+from conversation.graph.topology import GraphTopology
 from conversation.role.hooks.hook_bus import HookBus
-from conversation.role.agent.response_parse import DefaultResponseParse
-from conversation.role.types import HistoryEntry, RolePatch
+from conversation.response_parse import DefaultResponseParser
+from conversation.role.types import HistoryEntry, RolePatch, RoleUpdate, RoleView
 from conversation.turn_events import HistoryCommitted
 from conversation.types import (
     Activation,
+    ActivationContext,
+    ActivationDecision,
     Effect,
     EffectResult,
+    merge_activation_decision,
 )
-from inbound import BroadcastAdapter, EngineEvent, direct_event, group_resolver
+from inbound import BroadcastAdapter, EngineEvent, GroupRouter, direct_event, group_resolver
+from tests.support.roles import make_card
 
 
 class EdgeSetTest(unittest.TestCase):
@@ -81,18 +89,17 @@ class GraphScopeTest(unittest.TestCase):
 
 
 class InputAdapterTest(unittest.TestCase):
-    """适配器只处理投递，内容与插件语义保留在 payload。"""
+    """适配器只处理投递，内容与插件语义保留在 Effect.data。"""
 
-    def test_direct_event_preserves_open_payload(self):
-        """直接事件保留任意载荷，并显式使用 user 呈现。"""
+    def test_direct_event_preserves_open_data(self):
+        """直接事件生成 perceive Effect，并显式使用 user 呈现。"""
         payload = {"text": "你好", "custom": {"volume": 3}}
         event = direct_event("a", payload, source_id="player")
-        self.assertEqual(event.role_id, "a")
+        self.assertEqual(event.target_id, "a")
+        self.assertEqual(event.kind, "perceive")
         self.assertEqual(event.message_role, "user")
         self.assertEqual(event.activation, Activation.FORCE)
-        self.assertEqual(event.payload, payload)
-        self.assertFalse(hasattr(event, "kind"))
-        self.assertFalse(hasattr(event, "description"))
+        self.assertEqual(event.data, payload)
 
     def test_broadcast_expands_and_excludes_source(self):
         """广播按 resolver 展开；exclude_source 跳过发起者；载荷透传。"""
@@ -106,14 +113,31 @@ class InputAdapterTest(unittest.TestCase):
                 audience="square",
             )
         )
-        self.assertEqual([event.role_id for event in events], ["a"])
-        self.assertEqual(events[0].payload["urgent"], True)
+        self.assertEqual([event.target_id for event in events], ["a"])
+        self.assertEqual(events[0].data["urgent"], True)
         resolver = group_resolver({"square": ["a", "b"]}, default=["c"])
         self.assertEqual(
             resolver(EngineEvent(source_id="world", audience="d")), ["d"]
         )
         self.assertEqual(
             resolver(EngineEvent(source_id="world", audience=None)), ["c"]
+        )
+
+    def test_group_router_resolver_reflects_dynamic_membership(self):
+        """GroupRouter.resolver 与静态 group_resolver 同源，且运行期增删立即生效。"""
+        router = GroupRouter()
+        router.add_group("room", ["b", "a"])
+        resolve = router.resolver(default=["c"])
+        self.assertEqual(resolve(EngineEvent(audience="room")), ["a", "b"])
+        router.join("room", "d")
+        self.assertEqual(resolve(EngineEvent(audience="room")), ["a", "b", "d"])
+        router.leave("room", "a")
+        self.assertEqual(resolve(EngineEvent(audience="room")), ["b", "d"])
+        self.assertEqual(resolve(EngineEvent(audience=None)), ["c"])
+        self.assertEqual(resolve(EngineEvent(audience="solo")), ["solo"])
+        self.assertEqual(
+            group_resolver({"room": ["b", "a"]})(EngineEvent(audience="room")),
+            ["a", "b"],
         )
 
     def test_broadcast_message_role_is_explicit(self):
@@ -164,9 +188,9 @@ class EffectContractTest(unittest.IsolatedAsyncioTestCase):
             lambda node, effect: EffectResult(False),
             declarable=True,
         )
-        parser = DefaultResponseParse()
+        parser = DefaultResponseParser()
         response = parser.parse(
-            '{"version": 1, "say": "x", "actions": [], "effects": ['
+            '{"say": "x", "actions": [], "effects": ['
             '{"kind": "speech", "target": "b", "activation": "auto",'
             ' "message_role": "user", "text": "hi"}]}'
         )
@@ -176,7 +200,7 @@ class EffectContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(effect.message_role, "user")
 
         response = parser.parse(
-            '{"version": 1, "say": null, "actions": [], "effects": ['
+            '{"say": null, "actions": [], "effects": ['
             '{"kind": "speech", "target": "b"}]}'
         )
         effect = registry.parse_declarable("speech", response.effects[0])
@@ -186,7 +210,6 @@ class EffectContractTest(unittest.IsolatedAsyncioTestCase):
             response = parser.parse(
                 json.dumps(
                     {
-                        "version": 1,
                         "say": None,
                         "actions": [],
                         "effects": [
@@ -240,10 +263,9 @@ class EffectContractTest(unittest.IsolatedAsyncioTestCase):
             declarable=True,
             codec=MoveCodec(),
         )
-        response = DefaultResponseParse().parse(
+        response = DefaultResponseParser().parse(
             json.dumps(
                 {
-                    "version": 1,
                     "say": None,
                     "actions": [{"type": "stride", "target": "gate", "steps": 3}],
                     "effects": [{"kind": "move", "target": "b", "steps": 2}],
@@ -259,12 +281,83 @@ class EffectContractTest(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class ActivationDecisionTest(unittest.IsolatedAsyncioTestCase):
+    """激活裁决只暴露固定结论；阈值策略在内部换算分数。"""
+
+    @staticmethod
+    def _context() -> ActivationContext:
+        """构造一个带最小角色视图的激活上下文。"""
+        return ActivationContext(
+            role_id="x",
+            turn_id="",
+            trigger=Effect("game", "x", "perceive"),
+            role=RoleView(make_card("x"), {}, 0),
+        )
+
+    def test_replace_requires_activation(self):
+        """replace 只能在 activate=True 时出现。"""
+        decision = ActivationDecision(True, replace=True, reason="urgent")
+        self.assertTrue(decision.activate)
+        self.assertTrue(decision.replace)
+        with self.assertRaises(ValueError):
+            ActivationDecision(False, replace=True)
+        with self.assertRaises(TypeError):
+            ActivationDecision(1)
+        with self.assertRaises(TypeError):
+            ActivationDecision(True, replace=1)
+
+    def test_merge_keeps_deny_and_replace_precedence(self):
+        """链聚合中否决优先，其次顶替，普通允许不覆盖已提升的结论。"""
+        allow = ActivationDecision(True, reason="allow")
+        replace = ActivationDecision(True, replace=True, reason="urgent")
+        deny = ActivationDecision(False, reason="deny")
+        self.assertIs(merge_activation_decision(allow, replace), replace)
+        self.assertIs(merge_activation_decision(replace, allow), replace)
+        self.assertIs(merge_activation_decision(replace, deny), deny)
+
+    async def test_threshold_maps_scores_to_fixed_decision(self):
+        """阈值策略对外只返回 activate/replace，不暴露分数。"""
+        context = self._context()
+        below = await threshold_activation(
+            lambda _: 0.2,
+            lambda _: ActivationScore(0.3, "topic"),
+            activate_threshold=0.6,
+        )(context)
+        self.assertFalse(below.activate)
+        self.assertFalse(below.replace)
+
+        above = await threshold_activation(
+            lambda _: 0.4,
+            lambda _: 0.3,
+            activate_threshold=0.6,
+        )(context)
+        self.assertTrue(above.activate)
+        self.assertFalse(above.replace)
+
+        replacing = await threshold_activation(
+            lambda _: 0.6,
+            lambda _: ActivationScore(0.4, "urgent"),
+            activate_threshold=0.6,
+            replace_threshold=1.0,
+        )(context)
+        self.assertTrue(replacing.activate)
+        self.assertTrue(replacing.replace)
+
+    def test_threshold_configuration_is_validated(self):
+        """顶替阈值不能低于激活阈值，评分值必须是有限数字。"""
+        with self.assertRaises(ValueError):
+            threshold_activation(activate_threshold=0.8, replace_threshold=0.5)
+        with self.assertRaises(TypeError):
+            ActivationScore(True)
+        with self.assertRaises(ValueError):
+            ActivationScore(float("nan"))
+
 
 class ResponseSchemaTest(unittest.TestCase):
     """默认提示词 schema 与格式解析、Runtime 解析器 保持一致。"""
 
-    def test_schema_produces_flat_action_and_effect_items(self):
-        """动作/效果 schema 不包装伪 schema 字段，示例可直接解析。"""
+    def test_schema_keeps_action_and_effect_items_opaque(self):
+        """动作/效果 schema 由 conversation 拥有，Role schema 只保留对象数组。"""
         @dataclass
         class Wave:
             """带目标的测试动作。"""
@@ -279,19 +372,18 @@ class ResponseSchemaTest(unittest.TestCase):
             lambda node, effect: EffectResult(False),
             declarable=True,
         )
-        parser = DefaultResponseParse()
-        schema = parser.schema(actions.schemas(), effects.schemas(), {}, [])
-        action_item = schema["properties"]["actions"]["items"]["anyOf"][0]
-        effect_item = schema["properties"]["effects"]["items"]["anyOf"][0]
-        self.assertIn("type", action_item["required"])
-        self.assertIn("target", action_item["required"])
-        self.assertNotIn("schema", action_item["properties"])
-        self.assertEqual(effect_item["properties"]["kind"]["const"], "note")
+        parser = DefaultResponseParser()
+        schema = parser.schema([])
+        self.assertEqual(
+            schema["properties"]["actions"]["items"], {"type": "object"}
+        )
+        self.assertEqual(
+            schema["properties"]["effects"]["items"], {"type": "object"}
+        )
 
         response = parser.parse(
             json.dumps(
                 {
-                    "version": 1,
                     "say": "x",
                     "actions": [{"type": "wave", "target": "gate"}],
                     "effects": [{"kind": "note", "target": "elder"}],
@@ -306,14 +398,13 @@ class ResponseSchemaTest(unittest.TestCase):
 
     def test_parser_rejects_schema_invalid_shapes(self):
         """缺失必填字段、显式 null 数组与非法工具 id 均被拒绝。"""
-        parser = DefaultResponseParse()
+        parser = DefaultResponseParser()
         invalid = (
-            {"version": 1, "actions": []},
-            {"version": 1, "say": None},
-            {"version": 1, "say": None, "actions": None},
-            {"version": 1, "say": None, "actions": [], "effects": None},
+            {"actions": []},
+            {"say": None},
+            {"say": None, "actions": None},
+            {"say": None, "actions": [], "effects": None},
             {
-                "version": 1,
                 "say": None,
                 "actions": [],
                 "tools": [{"name": "ping", "arguments": {}, "call_id": 1}],
@@ -368,7 +459,14 @@ class MeetingActProjectionTest(unittest.TestCase):
         event = HistoryCommitted(
             role_id="blacksmith",
             turn_id="turn:1",
-            patch=RolePatch(history=(HistoryEntry("dialogue", {"text": None}),)),
+            patch=RolePatch(
+                updates=(
+                    RoleUpdate(
+                        "history",
+                        (HistoryEntry("dialogue", {"text": None}),),
+                    ),
+                )
+            ),
             trigger=Effect("game", "blacksmith", "perceive"),
             knowledge_upto=1,
         )

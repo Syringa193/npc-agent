@@ -6,25 +6,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
-
-from conversation.graph.topology import GraphTopology
-from conversation.tool_registry import ToolRegistry
+from conversation.role.agent.tools import ToolRegistry
 from conversation.role.protocols import (
-    ContextContributor,
-    ContextPipeline,
-    LLMProvider,
-    ResponseParse,
+    ContextProtocol,
+    ProviderProtocol,
+    ResponseParser,
     ResultRouter,
+    StoreProtocol,
+    ToolGateway,
 )
 from conversation.role.store.record_store import MemoryRecordStore
-from conversation.role.types import RecordStore
 from conversation.runtime import SingleRuntime
 from inbound.adapters import InputAdapter
 from pipeline.core import Pipeline
 from pipeline.adapter import GameAdapter
-from pipeline.presets import install_preset, validate_preset_overrides
+from pipeline.presets import install_preset, validate_preset
 from pipeline.session import GameSession
 
 
@@ -32,20 +28,18 @@ def build_game_session(
     *,
     adapter: GameAdapter,
     input_adapter: InputAdapter,
-    llm_provider: LLMProvider,
-    context_builder: ContextPipeline,
-    record_store: RecordStore | None = None,
-    topology: GraphTopology | None = None,
+    llm_provider: ProviderProtocol,
+    context_builder: ContextProtocol,
+    record_store: StoreProtocol | None = None,
     tool_registry: ToolRegistry | None = None,
+    tool_gateway: ToolGateway | None = None,
     max_concurrent_turns: int = 4,
     llm_timeout_seconds: float | None = 20.0,
+    stream_say: bool = False,
     runtime_cls: type[SingleRuntime] = SingleRuntime,
-    response_parse: ResponseParse | None = None,
+    response_parser: ResponseParser | None = None,
     result_router: ResultRouter | None = None,
     preset: str | None = "standard",
-    memory_store: Any | None = None,
-    memory_contributor: ContextContributor | None = None,
-    memory_view_provider: Callable[[str], dict[str, Any]] | None = None,
     channel_permissions: dict | None = None,
     **preset_overrides: bool | None,
 ) -> GameSession:
@@ -53,10 +47,11 @@ def build_game_session(
 
     适配器同时作为 game_input/game_output；只有 start/stop 或 export/import 成对
     实现时才绑定可选端口。preset=None 表示完全显式装配，不安装任何默认组件；
-    response_parse/result_router 是高级装配能力，不属于角色 hooks。预设覆盖在
-    创建 Pipeline 前校验，避免配置错误留下半装配资源。
+    response_parser/result_router/tool_gateway 是高级装配能力，不属于角色 hooks。
+    预设名、组件覆盖与权限前置条件在创建 Pipeline 前整体校验，避免配置错误
+    留下半装配资源。
     """
-    validate_preset_overrides(preset_overrides)
+    validate_preset(preset, preset_overrides, channel_permissions)
     if record_store is None:
         record_store = MemoryRecordStore()
     pipeline = Pipeline(
@@ -65,12 +60,13 @@ def build_game_session(
         record_store=record_store,
         game_input=adapter,
         game_output=adapter,
-        topology=topology,
         tool_registry=tool_registry,
+        tool_gateway=tool_gateway,
         max_concurrent_turns=max_concurrent_turns,
         llm_timeout_seconds=llm_timeout_seconds,
+        stream_say=stream_say,
         runtime_cls=runtime_cls,
-        response_parse=response_parse,
+        response_parser=response_parser,
         result_router=result_router,
     )
     stack = None
@@ -78,9 +74,6 @@ def build_game_session(
         stack = install_preset(
             pipeline,
             preset=preset,
-            memory_store=memory_store,
-            memory_contributor=memory_contributor,
-            memory_view_provider=memory_view_provider,
             channel_permissions=channel_permissions,
             **preset_overrides,
         )

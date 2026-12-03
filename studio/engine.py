@@ -14,12 +14,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from conversation.graph import GraphTopology
 from conversation.role.store.record_store import JsonRecordStore, MemoryRecordStore
+from conversation.role.types import to_jsonable
 from conversation.types import Activation
 from inbound.adapters import BroadcastAdapter, EngineEvent
 from pipeline import GameSession, build_game_session
-from pipeline.channels import ChannelPlan
+from pipeline.channels import ChannelPlan, apply_channel_plan
 from studio.game import StudioAdapter
 from studio.context import build_context_builder
 from studio.profiles import ProfileDefinition, get_profile, profile_catalog
@@ -31,7 +31,6 @@ from studio.project import (
     save_project,
 )
 from studio.providers import build_provider
-from studio.recorder import to_jsonable
 
 
 @dataclass(frozen=True)
@@ -140,8 +139,8 @@ class StudioRuntime:
             if record.kind != "input_received":
                 continue
             data = record.data
-            role_id = data.get("role_id")
-            payload = data.get("payload")
+            role_id = data.get("target_id")
+            payload = data.get("data")
             if not isinstance(role_id, str) or not isinstance(payload, dict):
                 continue
             for fact_id in payload.get("revealed_facts", ()):
@@ -179,10 +178,7 @@ class StudioRuntime:
             self._project.provider,
             speech_only=self._profile.speech_only,
         )
-        topology = GraphTopology()
-        for role in self._project.roles:
-            topology.add_member(role.id)
-        channels = ChannelPlan(topology, {})
+        channels = ChannelPlan()
         for channel in self._project.channels:
             channels.add(channel.source, channel.target, **channel.config)
         builder = build_context_builder(
@@ -200,9 +196,7 @@ class StudioRuntime:
             llm_provider=provider,
             context_builder=builder,
             record_store=self._store,
-            topology=channels.topology,
             preset=self._profile.preset,
-            memory_view_provider=adapter.memory_view,
             channel_permissions=channels.permissions,
             **self._profile.override_dict(),
         )
@@ -211,8 +205,9 @@ class StudioRuntime:
         self._session = session
         try:
             await session.start()
+            await apply_channel_plan(session, channels)
             for role in self._project.roles:
-                await session.open_role(role.to_card())
+                await session.open_role(role.to_card(), **role.to_config())
         except Exception:
             self._session = None
             await session.stop()
@@ -378,7 +373,10 @@ class StudioRuntime:
             return "completed"
         if "turn_admitted" in names and not any(results):
             return "rejected"
-        if names & {"event_dropped", "input_rejected", "effect_dropped"}:
+        if names & {
+            "inbound_event_dropped",
+            "effect_dropped",
+        }:
             return "dropped"
         if "msg_append" in names:
             return "recorded"
@@ -464,12 +462,17 @@ class StudioRuntime:
             card_updates = {
                 key: copy.deepcopy(value)
                 for key, value in updates.items()
-                if key in {"name", "persona", "goals", "data", "plugin_config"}
+                if key in {"name", "persona", "goals", "data"}
             }
+            configs = {}
             if "context" in updates:
-                card_updates["context_config"] = copy.deepcopy(updates["context"])
+                configs["context"] = copy.deepcopy(updates["context"])
             if "tools" in updates:
-                card_updates["tool_config"] = copy.deepcopy(updates["tools"])
+                configs["tool"] = copy.deepcopy(updates["tools"])
+            if "plugin_config" in updates:
+                configs["plugin"] = copy.deepcopy(updates["plugin_config"])
+            if configs:
+                card_updates["configs"] = configs
             self._session.update_role_card(role_id, card_updates)
         await self._replace_project(StudioProject.from_dict(data))
 
@@ -545,7 +548,6 @@ class StudioRuntime:
             role_id = str(record.data.get("role_id", "session"))
             records.setdefault(role_id, []).append(to_jsonable(record))
         return {
-            "version": 1,
             "saved_at": time.time(),
             "project": self._project.to_dict(),
             "game": self._adapter.export_state() if self._adapter else {},

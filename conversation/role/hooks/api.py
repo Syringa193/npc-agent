@@ -1,7 +1,8 @@
-"""角色内部钩子 API：只暴露上下文、模型、解析与工具钩子。
+"""角色内部钩子注册入口：只暴露六个固定相位。
 
-与表层 PluginAPI 分开，这里看不到节点、边和调度。contributor 与回调一起
-由 API 跟踪，关闭时逆序撤销，避免默认组件残留到后续装配。
+与表层 PluginAPI 分开，这里看不到节点、边和调度。插件只能注册六个固定
+回调；长期上下文来源由开发者通过 Pipeline 装配，不在此开放。钩子接口在
+conversation/role/protocols.py，本模块只负责注册与撤销。
 """
 
 from __future__ import annotations
@@ -16,9 +17,7 @@ if TYPE_CHECKING:
         AfterToolCall,
         BeforeLLMRequest,
         BeforeToolCall,
-        ContextContributor,
-        ContextPipeline,
-        RoleHooksRegistry,
+        RoleHooksPort,
         ToolLoopContinue,
     )
 
@@ -26,24 +25,15 @@ if TYPE_CHECKING:
 class RoleHookAPI:
     """面向角色域插件的注册入口；关闭时逆序撤销所有订阅。"""
 
-    def __init__(
-        self, hooks: "RoleHooksRegistry", *, builder: "ContextPipeline"
-    ) -> None:
-        """绑定钩子总线与上下文组装器。"""
+    def __init__(self, hooks: "RoleHooksPort") -> None:
+        """绑定钩子总线。"""
         self._hooks = hooks
-        self._builder = builder
         self._subscriptions: list[Callable[[], None]] = []
 
     def _track(self, unsub: Callable[[], None]) -> Callable[[], None]:
         """记录撤销句柄，供 close() 统一清理。"""
         self._subscriptions.append(unsub)
         return unsub
-
-    def register_contributor(
-        self, contributor: "ContextContributor"
-    ) -> Callable[[], None]:
-        """注册一个上下文来源；与钩子一起在 close() 时撤销。"""
-        return self._track(self._builder.register(contributor))
 
     def on_after_context_build(
         self, fn: "AfterContextBuild"
@@ -80,7 +70,7 @@ class RoleHookAPI:
         return self._track(self._hooks.on_tool_loop_continue(fn))
 
     def close(self) -> None:
-        """逆序撤销本 API 注册的所有钩子与来源。"""
+        """逆序撤销本 API 注册的所有钩子。"""
         for unsub in reversed(self._subscriptions):
             unsub()
         self._subscriptions.clear()

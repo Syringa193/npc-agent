@@ -1,4 +1,4 @@
-"""Studio 的 provider 构造：离线 mock、固定脚本与环境变量真实模型。"""
+"""Studio 的 provider 构造：离线演示、固定脚本与环境变量真实模型。"""
 
 from __future__ import annotations
 
@@ -7,16 +7,64 @@ import os
 from dataclasses import replace
 from typing import Any
 
-from conversation.role.protocols import LLMProvider
-from conversation.role.provider.mock import MockProvider
+from conversation.role.protocols import ProviderProtocol
+from conversation.role.provider.retry import RetryingProvider
 from conversation.role.types import LLMRequest, LLMResponse
 from studio.project import ProviderSpec
+
+
+class StudioMockProvider:
+    """Studio 演示用离线 provider；规则只服务工作台试玩。"""
+
+    _TOOL_HINTS = ("看看", "查看", "周围", "观察", "look")
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """按最后一条输入生成合法 JSON；工具结果直接转成文本。"""
+        messages = request.messages
+        if any(m.content.startswith("[工具结果") for m in messages):
+            return self._envelope("（看了看）没什么异常。")
+        last = messages[-1] if messages else None
+        last_user = next(
+            (m.content for m in reversed(messages) if m.role == "user"), ""
+        )
+        prompt = last_user or (
+            last.content
+            if last is not None and "[本轮触发]" in last.content
+            else ""
+        )
+        if any(hint in prompt.lower() for hint in self._TOOL_HINTS):
+            return LLMResponse(
+                text=json.dumps(
+                    {
+                        "say": None,
+                        "actions": [],
+                        "tools": [{"name": "look", "arguments": {}}],
+                    },
+                    ensure_ascii=False,
+                ),
+                model="studio-mock",
+            )
+        if "?" in prompt or "？" in prompt:
+            say = "这件事我还需要再想想。"
+        elif prompt:
+            say = "嗯，我听见了。"
+        else:
+            say = "（沉默）"
+        return self._envelope(say)
+
+    @staticmethod
+    def _envelope(say: str) -> LLMResponse:
+        """生成纯文本响应信封。"""
+        return LLMResponse(
+            text=json.dumps({"say": say, "actions": []}, ensure_ascii=False),
+            model="studio-mock",
+        )
 
 
 class SpeechOnlyProvider:
     """把任意 provider 响应收敛为纯文本信封。"""
 
-    def __init__(self, inner: LLMProvider) -> None:
+    def __init__(self, inner: ProviderProtocol) -> None:
         """保存被包装的 provider。"""
         self._inner = inner
 
@@ -42,7 +90,7 @@ class SpeechOnlyProvider:
         if say is None and used_tools:
             say = "我暂时没有更多信息。"
         envelope = json.dumps(
-            {"version": 1, "say": say, "actions": [], "effects": [], "tools": []},
+            {"say": say, "actions": [], "effects": [], "tools": []},
             ensure_ascii=False,
         )
         return LLMResponse(
@@ -71,7 +119,7 @@ class ScriptedProvider:
             stripped
             if stripped.startswith("{")
             else json.dumps(
-                {"version": 1, "say": response, "actions": [], "effects": [], "tools": []},
+                {"say": response, "actions": [], "effects": [], "tools": []},
                 ensure_ascii=False,
             )
         )
@@ -81,7 +129,7 @@ class ScriptedProvider:
 class ConfiguredProvider:
     """用 Studio 项目配置覆盖单次请求的模型与温度默认值。"""
 
-    def __init__(self, inner: LLMProvider, *, model: str, temperature: float) -> None:
+    def __init__(self, inner: ProviderProtocol, *, model: str, temperature: float) -> None:
         """保存内层 provider 与项目配置。"""
         self._inner = inner
         self._model = model
@@ -101,10 +149,10 @@ class ConfiguredProvider:
         return await self._inner.complete(request)
 
 
-def build_provider(spec: ProviderSpec, *, speech_only: bool = False) -> LLMProvider:
+def build_provider(spec: ProviderSpec, *, speech_only: bool = False) -> ProviderProtocol:
     """按项目配置构造 provider；真实密钥只从环境变量读取。"""
     if spec.kind == "mock":
-        provider: LLMProvider = MockProvider()
+        provider: ProviderProtocol = StudioMockProvider()
     elif spec.kind == "scripted":
         provider = ScriptedProvider(spec.responses)
     elif spec.kind == "openai":
@@ -116,14 +164,16 @@ def build_provider(spec: ProviderSpec, *, speech_only: bool = False) -> LLMProvi
                 "openai provider 需要环境变量 "
                 "NPC_LLM_BASE_URL / NPC_LLM_API_KEY / NPC_LLM_MODEL"
             )
-        from conversation.role.provider.openai_compat import OpenAICompatProvider
+        from conversation.role.provider.openai import OpenAICompatProvider
 
         provider = ConfiguredProvider(
-            OpenAICompatProvider(
-                base_url=base_url,
-                api_key=api_key,
-                model=model,
-                json_mode=True,
+            RetryingProvider(
+                OpenAICompatProvider(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    json_mode=True,
+                )
             ),
             model=spec.model if spec.model != "mock" else "",
             temperature=spec.temperature,

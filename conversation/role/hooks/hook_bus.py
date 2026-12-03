@@ -1,14 +1,13 @@
 """通用钩子总线：observe / transform / gate 三种语义。
 
-role 是最内层，通用横切设施也放在这里，由上层反向 import。两个钩子层各自
-持有独立实例：
+role 是最内层，通用横切设施也放在这里，由上层反向 import。各消费者持有独立
+实例：
+- conversation.types.EventStream：只复用 observe 表发布已发生事实；
 - interfaces.boundary.BoundaryHooks：输入/输出边界；
 - conversation.role.hooks.RoleHooks：角色内部 agent 循环。
 
-conversation.plugins.policy_chains.GateChain 是专用的否决链，语义与 gate 相同，
-但保留自己的最小接口，不复用本类。
-
-观测事件走 conversation.event_stream.EventStream，不占用干预总线。
+事件类型到稳定名称的映射归 EventStream；本类只按名称执行钩子。激活 GateChain 是
+activation 的专用否决链，语义与 gate 相同，但保留自己的最小接口，不复用本类。
 
 语义：
 - observe   异常吞掉记日志（fail-open）
@@ -16,6 +15,8 @@ conversation.plugins.policy_chains.GateChain 是专用的否决链，语义与 g
 - gate      任一 False 即否决；异常视为否决（fail-closed）
 执行顺序 = 注册顺序；handler 可同步可异步。
 """
+
+from __future__ import annotations
 
 import copy
 import inspect
@@ -67,14 +68,6 @@ class HookBus:
                 await self._call(fn, copy.deepcopy(payload))
             except Exception:
                 log.exception("观察钩子 %s 失败（已隔离）", name)
-
-    def on_event(self, event_cls: type, fn: Callable) -> Callable[[], None]:
-        """按事件类型名注册观察钩子。"""
-        return self.on_observe(event_cls.name, fn)
-
-    async def emit(self, event: Any) -> None:
-        """按事件的稳定 name 广播观察事件。"""
-        await self.observe(event.name, event)
 
     def on_transform(self, name: str, fn: Callable) -> Callable[[], None]:
         """注册转换钩子，返回退订函数。"""

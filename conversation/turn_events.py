@@ -1,8 +1,9 @@
-"""回合与节点观测事件：类型化事实流，供 UI/日志/插件订阅。
+"""核心回合与节点观测事件：类型化事实流，供 UI/日志/插件订阅。
 
-事件是对外只读事实，不参与控制；想改行为走闸门/策略接缝。role 自产事件
-（TurnStarted / ContextBuilt / Tool* 等）定义在 `conversation/role/types.py`，
-这里汇入统一联合；runtime 事件与跨层结果仍在 conversation。
+本文件是 core turn event 的唯一目录：runtime 事件定义在这里；role 自产事件
+（TurnStarted / ContextBuilt / Tool* 等）必须定义在 `conversation/role/types.py`，
+因为 role 是最内层，不能反向 import 本合同，本文件只负责导入并纳入 TurnEvent。
+Meeting 等 extension 事件属于扩展协议，不进入核心事件目录。
 
 没有全局 flow/epoch/barrier 事件：因果顺序由插件组合实现与观测。frozen 只冻结
 属性绑定，嵌套载荷仍需深拷贝，观察者不能借事件改写活角色或已提交输出。
@@ -58,7 +59,7 @@ class ActionExecuted:
 
 @dataclass(frozen=True)
 class ActionRejected:
-    """by: gate（插件闸门否决）| game（游戏侧合理性检查拒绝）；reason 保留原因。"""
+    """动作在执行前被拒绝；by 区分插件闸门（gate）与游戏侧检查（game）。"""
 
     name: ClassVar[str] = "action_rejected"
     role_id: str
@@ -77,15 +78,10 @@ class TurnCompleted:
     result: TurnResult
     trigger: Effect
 
-    @property
-    def turn_id(self) -> str:
-        """返回本回合标识，兼容按 turn_id 清理的订阅方。"""
-        return self.result.turn_id
-
 
 @dataclass(frozen=True)
 class TurnAborted:
-    """phase 记录中止发生时所在的阶段。"""
+    """回合在提交前被中止；phase 记录中止发生时所在的阶段。"""
 
     name: ClassVar[str] = "turn_aborted"
     role_id: str
@@ -96,7 +92,7 @@ class TurnAborted:
 
 @dataclass(frozen=True)
 class TurnAdmitted:
-    """启动准入对一个触发（effect）的裁决；trigger 统一是 Effect。"""
+    """准入账本对一次触发（effect）的开工裁决；trigger 统一是 Effect。"""
 
     name: ClassVar[str] = "turn_admitted"
     role_id: str
@@ -106,10 +102,10 @@ class TurnAdmitted:
 
 
 @dataclass(frozen=True)
-class EventDropped:
-    """输入或效果被丢弃（未知目标、路由丢弃等），从未进入回合。"""
+class InboundEventDropped:
+    """入站输入在进入回合前被丢弃；效果丢弃使用 EffectDropped。"""
 
-    name: ClassVar[str] = "event_dropped"
+    name: ClassVar[str] = "inbound_event_dropped"
     role_id: str
     reason: str
     description: str = ""
@@ -270,16 +266,8 @@ class CancelRequested:
 
 
 @dataclass(frozen=True)
-class StateUpdated:
-    """廉价路径 StateUpdate 已应用；keys 只记字段名，不记敏感值。"""
-
-    name: ClassVar[str] = "state_updated"
-    keys: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
 class HistoryCommitted:
-    """Role 补丁已在提交点原子应用；patch 带实际 seq，trigger 保留来源。"""
+    """Role 补丁已在提交点原子应用；history 更新带实际 seq，trigger 保留来源。"""
 
     name: ClassVar[str] = "history_committed"
     role_id: str
@@ -287,6 +275,22 @@ class HistoryCommitted:
     patch: "RolePatch"
     trigger: Effect
     knowledge_upto: int = 0
+
+
+@dataclass(frozen=True)
+class PartialTurnCommitted:
+    """回合在提交前中断，但已流出的台词按最小历史提交。
+
+    该事件不表示回合完成：动作、效果与正式 TurnResult 都没有产生；只保证
+    外部已经说出的文本在角色历史中可审计。precommit 拒绝与提交失败不走此路径。
+    """
+
+    name: ClassVar[str] = "partial_turn_committed"
+    role_id: str
+    turn_id: str
+    say: str
+    reason: str
+    patch: "RolePatch"
 
 
 @dataclass(frozen=True)
@@ -380,7 +384,7 @@ TurnEvent = (
     | TurnCompleted
     | TurnAborted
     | TurnAdmitted
-    | EventDropped
+    | InboundEventDropped
     | TicketQueued
     | TicketCanceled
     | ActivationDeferred
@@ -399,8 +403,8 @@ TurnEvent = (
     | RoleOpened
     | RoleClosed
     | CancelRequested
-    | StateUpdated
     | HistoryCommitted
+    | PartialTurnCommitted
     | EffectDelivered
     | EffectDropped
     | EffectApplied

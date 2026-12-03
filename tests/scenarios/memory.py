@@ -28,7 +28,7 @@ class AlwaysSpeak:
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """返回带序号的一句话。"""
         self.calls += 1
-        return LLMResponse(text='{"version": 1, "say": "话%d", "actions": []}' % self.calls)
+        return LLMResponse(text='{"say": "话%d", "actions": []}' % self.calls)
 
 
 class ExternalKnowledge:
@@ -41,9 +41,7 @@ class ExternalKnowledge:
         """保存要注入的外部事实。"""
         self._fact = fact
 
-    def render(
-        self, role, trigger_text, game_view
-    ) -> list[Message]:
+    def render(self, role, trigger_text) -> list[Message]:
         """把事实渲染为易变上下文块。"""
         return [Message("system", f"[外部知识]\n{self._fact}")]
 
@@ -59,7 +57,7 @@ async def long_dialogue() -> dict:
         history = h.pipeline.get_role_history("blacksmith")
         view = h.pipeline.get_role_view("blacksmith")
         assert len(history) == 60, len(history)  # 30 问 + 30 答，无压缩
-        window = view.card.context_config.get("history_window", 20)
+        window = (view.configs.get("context") or {}).get("history_window", 20)
         history_blocks = [
             b for b in builds[-1].blocks if b.source == "history"
         ]
@@ -78,8 +76,9 @@ async def knowledge_contributor() -> dict:
     """F：注册自定义 contributor 注入知识，无需改核心。"""
     with tempfile.TemporaryDirectory() as d:
         h = await build(AlwaysSpeak(), save_dir=d)
-        role_api = h.pipeline.make_role_hooks_api()
-        role_api.register_contributor(ExternalKnowledge("汤姆其实去了村北"))
+        h.pipeline.register_context_source(
+            ExternalKnowledge("汤姆其实去了村北")
+        )
         builds: list[ContextBuilt] = []
         h.events.on_event(ContextBuilt, builds.append)
         await h.pipeline.submit(direct_event("blacksmith", {"text": "你知道汤姆在哪吗？"}))

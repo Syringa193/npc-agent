@@ -11,7 +11,7 @@ from tests.scenarios.greyhaven_chain import (
     GreyhavenPolicyProvider,
     build_greyhaven,
 )
-from tests.scenarios.greyhaven_save import SAVE_VERSION, load_combined, save_combined
+from tests.scenarios.greyhaven_save import load_combined, save_combined
 
 
 class GreyhavenCombinedSaveTest(unittest.IsolatedAsyncioTestCase):
@@ -57,7 +57,7 @@ class GreyhavenCombinedSaveTest(unittest.IsolatedAsyncioTestCase):
                         for entry in history
                     ),
                 )
-                self.assertTrue(loaded.stack.memory.for_role("eileen"))
+                self.assertTrue(loaded.memory.for_role("eileen"))
                 self.assertEqual(eileen.card.goals, ("成为临时守灯人",))
                 observation = next(
                     entry
@@ -67,24 +67,12 @@ class GreyhavenCombinedSaveTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(observation.kind, "observation")
                 self.assertEqual(observation.source_id, "player")
 
-    async def test_load_rejects_old_version_and_clears_target_records(self):
-        """旧版存档被拒绝，恢复前清空目标记录目录。"""
+    async def test_load_clears_target_records(self):
+        """恢复前清空目标记录目录。"""
         with tempfile.TemporaryDirectory() as save_dir:
             harness = await build_greyhaven(GreyhavenPolicyProvider(), save_dir)
             save_path = Path(save_dir) / "combined.json"
             save_combined(harness, save_path)
-            data = json.loads(save_path.read_text(encoding="utf-8"))
-            data["version"] = 1
-            save_path.write_text(json.dumps(data), encoding="utf-8")
-            with self.assertRaises(ValueError):
-                await load_combined(
-                    save_path,
-                    Path(save_dir) / "restored",
-                    GreyhavenPolicyProvider(),
-                )
-
-            data["version"] = SAVE_VERSION
-            save_path.write_text(json.dumps(data), encoding="utf-8")
             restored_dir = Path(save_dir) / "restored"
             restored_dir.mkdir()
             target = JsonRecordStore(restored_dir / "records.jsonl")

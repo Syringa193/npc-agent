@@ -87,9 +87,9 @@ class GreyhavenChainTest(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
-        self.assertEqual({item.role_id for item in local}, {"eileen", "garen"})
-        self.assertIn("eileen", {item.role_id for item in everyone})
-        self.assertIn("silas", {item.role_id for item in everyone})
+        self.assertEqual({item.target_id for item in local}, {"eileen", "garen"})
+        self.assertIn("eileen", {item.target_id for item in everyone})
+        self.assertIn("silas", {item.target_id for item in everyone})
 
     async def test_public_speech_only_reaches_present_roles(self):
         """公开讲话只触达同地点角色。"""

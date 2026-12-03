@@ -30,14 +30,14 @@ class TopicProvider:
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """返回带主题的 JSON 发言。"""
         content = "\n".join(message.content for message in request.messages)
-        match = re.search(r"会议主题：([^\n]+)", content)
-        topic = match.group(1) if match else "未知主题"
+        topics = re.findall(r"会议主题：([^\n]+)", content)
+        topic = topics[-1] if topics else "未知主题"
         async with self._lock:
             self.calls += 1
             call_no = self.calls
         return LLMResponse(
             text=json.dumps(
-                {"version": 1, "say": f"{topic}·发言{call_no}", "actions": []},
+                {"say": f"{topic}·发言{call_no}", "actions": []},
                 ensure_ascii=False,
             )
         )

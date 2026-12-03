@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any
 
 from conversation.actions import Action, Say
-from conversation.role.types import GameView
+from conversation.types import GameView
 from outbound.output_port import ActionResult
 
 
@@ -46,7 +46,6 @@ class StudioAdapter:
         self.state = copy.deepcopy(state or {})
         self.role_views = copy.deepcopy(role_views or {})
         self.outputs: list[OutputRecord] = []
-        self._revision = 0
         self.started = False
         self.stopped = False
 
@@ -80,15 +79,7 @@ class StudioAdapter:
         view = self.role_views.get(role_id)
         if view is None:
             return None
-        return GameView(
-            role_id,
-            str(self._revision),
-            self._public_view_data(view),
-        )
-
-    def memory_view(self, role_id: str) -> dict[str, Any]:
-        """返回记忆模块需要的完整私有上下文。"""
-        return copy.deepcopy(self._merged_view_data(self.role_views.get(role_id, {})))
+        return GameView(role_id, self._public_view_data(view))
 
     @staticmethod
     def _merged_view_data(view: dict[str, Any]) -> dict[str, Any]:
@@ -100,7 +91,7 @@ class StudioAdapter:
 
     @classmethod
     def _public_view_data(cls, view: dict[str, Any]) -> dict[str, Any]:
-        """移除只供记忆模块使用的私有事实槽。"""
+        """移除只供内部使用的私有事实槽。"""
         return {
             key: value
             for key, value in cls._merged_view_data(view).items()
@@ -136,17 +127,11 @@ class StudioAdapter:
         """返回调试用世界状态副本。"""
         return copy.deepcopy(self.state)
 
-    def apply_state_update(self, updates: dict[str, Any]) -> None:
-        """合并廉价状态更新并推进视图版本。"""
-        self.state.update(copy.deepcopy(updates))
-        self._revision += 1
-
     def export_state(self) -> dict[str, Any]:
         """导出世界状态、角色视图和输出记录。"""
         return {
             "state": copy.deepcopy(self.state),
             "role_views": copy.deepcopy(self.role_views),
-            "revision": self._revision,
             "outputs": [output.to_dict() for output in self.outputs],
         }
 
@@ -154,7 +139,6 @@ class StudioAdapter:
         """恢复适配器导出的状态。"""
         self.state = copy.deepcopy(state.get("state") or {})
         self.role_views = copy.deepcopy(state.get("role_views") or {})
-        self._revision = int(state.get("revision", 0))
         self.outputs = [
             OutputRecord(
                 sequence=int(item["sequence"]),

@@ -1,27 +1,32 @@
 """场景装配：只用框架公开接口搭一个小游戏，供功能测试与场景脚本共用。"""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 from conversation.role.context.builder import ContextBuilder
 from conversation.role.context.compaction import compact_characters
 from conversation.role.context.sources import dialogue_sources
-from conversation.role.context.state import RoleStateContributor
-from conversation.graph import (
-    ChannelRouting,
-    EdgeSet,
-    GraphTopology,
+from conversation.role.context.sources import RoleStateContributor
+from conversation.role.protocols import (
+    ProviderProtocol,
+    ResponseParser,
+    ResultRouter,
 )
-from conversation.role.protocols import LLMProvider, ResponseParse, ResultRouter
-from conversation.role.provider.mock import MockProvider
+from tests.support.mock_provider import MockProvider
 from conversation.role.store.record_store import JsonRecordStore
 from conversation.runtime import SingleRuntime
 from pipeline import Pipeline, PresetStack, install_preset
-from pipeline.channels import ChannelPlan
-from tests.support.assets import load_role_cards, load_world
+from pipeline.channels import ChannelPlan, apply_channel_plan
+from tests.support.assets import (
+    channel_plan_from_cards,
+    load_role_cards,
+    load_role_configs,
+    load_world,
+)
+from tests.support.memory import MemoryContributor, MemoryStore
 from tests.support.text_game import TextGame
-from conversation.event_stream import EventStreamView
+from conversation.types import EventStreamView
 from conversation.role.types import ToolCall, ToolResult
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,6 +56,32 @@ class GameToolGateway:
             )
         return ToolResult(call.call_id, False, error="unknown_tool")
 
+    def schemas(self, names=None) -> list[dict]:
+        """返回场景只读工具的函数 schema。"""
+        available = {
+            "look": {
+                "description": "查看角色周围的环境。",
+                "parameters": {"type": "object", "properties": {}},
+            },
+            "get_time": {
+                "description": "查看当前游戏时间。",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+        selected = available.keys() if names is None else names
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": available[name]["description"],
+                    "parameters": available[name]["parameters"],
+                },
+            }
+            for name in sorted(selected)
+            if name in available
+        ]
+
 
 @dataclass
 class Harness:
@@ -58,28 +89,26 @@ class Harness:
 
     pipeline: Pipeline
     store: JsonRecordStore
-    provider: LLMProvider
+    provider: ProviderProtocol
     stack: PresetStack
     game: TextGame
     events: EventStreamView
-    graph: GraphTopology
-    edges: EdgeSet
     cards: list
-    routing: ChannelRouting
+    configs: dict
+    memory: MemoryStore
 
 
 async def build(
-    provider: LLMProvider | None = None,
+    provider: ProviderProtocol | None = None,
     *,
     save_dir: str | Path,
     content_dir: str | Path | None = None,
     activation_overrides: dict[str, dict] | None = None,
     graph_edit: Callable[[ChannelPlan], None] | None = None,
     max_concurrent_turns: int = 4,
-    decision_provider=None,
     memory_store=None,
     runtime_cls: type | None = None,
-    response_parse: ResponseParse | None = None,
+    response_parser: ResponseParser | None = None,
     result_router: ResultRouter | None = None,
 ) -> Harness:
     """按内容目录装配一个可直接运行的离线场景。"""
@@ -90,30 +119,24 @@ async def build(
     )
     world = load_world(root)
     cards = load_role_cards(root)
+    configs = load_role_configs(root)
     if activation_overrides:
-        cards = [
-            replace(
-                card,
-                plugin_config={
-                    **card.plugin_config,
-                    "activation": activation_overrides.get(
-                        card.id, card.plugin_config.get("activation", {})
-                    ),
-                },
+        for role_id, config in configs.items():
+            plugin = dict(config.get("plugin") or {})
+            plugin["activation"] = activation_overrides.get(
+                role_id, plugin.get("activation", {})
             )
-            for card in cards
-        ]
+            config["plugin"] = plugin
 
     builder = ContextBuilder(compactor=compact_characters)
     for contributor in dialogue_sources(world["lore"]):
         builder.register(contributor)
     builder.register(RoleStateContributor())
 
-    channels = ChannelPlan.from_cards(cards)
+    channels = channel_plan_from_cards(cards, configs)
     if graph_edit is not None:
         graph_edit(channels)
 
-    graph = channels.topology
     game = TextGame(
         {card.id: card.name for card in cards}, world.get("initial_state")
     )
@@ -125,37 +148,22 @@ async def build(
         record_store=store,
         game_input=game,
         game_output=game,
-        topology=graph,
         tool_gateway=GameToolGateway(game),
         max_concurrent_turns=max_concurrent_turns,
         runtime_cls=runtime_cls or SingleRuntime,
-        response_parse=response_parse,
+        response_parser=response_parser,
         result_router=result_router,
     )
-    stack = install_preset(
-        pipeline,
-        memory_store=memory_store,
-        memory_view_provider=game.get_memory_view,
+    stack = install_preset(pipeline)
+    pipeline.enable_channel_permissions(channels.permissions)
+    await apply_channel_plan(pipeline, channels)
+    memory = memory_store or MemoryStore()
+    pipeline.register_context_source(
+        MemoryContributor(memory, view_provider=game.get_memory_view)
     )
-    policy_api = stack.api
-    if decision_provider is not None:
-        from conversation.runtime.activation import install_decision_gate
-
-        install_decision_gate(policy_api, decision_provider)
-
-    routing = stack.routing
-    if routing is None:
-        routing = ChannelRouting(
-            permissions=channels.permissions,
-            audience=False,
-            enforce_permissions=True,
-        )
-        routing.install(policy_api)
-    else:
-        routing.enable_permissions(channels.permissions)
 
     for card in cards:
-        await pipeline.open_role(card)
+        await pipeline.open_role(card, configs=configs.get(card.id) or {})
 
     return Harness(
         pipeline=pipeline,
@@ -164,8 +172,7 @@ async def build(
         stack=stack,
         game=game,
         events=EventStreamView(pipeline.events),
-        graph=graph,
-        edges=graph.edges,
         cards=cards,
-        routing=routing,
+        configs=configs,
+        memory=memory,
     )

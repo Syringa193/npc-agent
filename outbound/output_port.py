@@ -22,3 +22,18 @@ class GameOutputPort(Protocol):
     async def execute(self, role_id: str, action: Action) -> ActionResult:
         """执行一个中性动作；ok=False 时通过 reason 说明拒绝原因。"""
         ...
+
+
+class StreamingGameOutputPort(GameOutputPort, Protocol):
+    """可选输出能力：台词可以按增量片段交付，动作仍逐条 execute。
+
+    `stream_say` 每次收到一个文本片段，游戏按顺序追加呈现即可；框架仍把整段
+    Say 作为一个已执行动作记录，传播与历史不会看到多个片段。未启用流式时，
+    完整台词会作为单个片段调用同一方法。
+    """
+
+    async def stream_say(
+        self, role_id: str, text: str, turn_id: str = ""
+    ) -> ActionResult:
+        """追加一个台词片段，返回该片段的执行回执。"""
+        ...

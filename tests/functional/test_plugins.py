@@ -1,34 +1,33 @@
 """插件层测试：激活、传播、权限、调度规则与插件宿主。"""
 
 
-from pathlib import Path
-from unittest.mock import patch
 import asyncio
 import json
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from conversation.graph import parse_permission
+from conversation.activation import ActivationSettings
 from conversation.effects import EffectGuardPlugin
-from conversation.runtime.activation import ActivationPolicy, LLMDecisionProvider
-from conversation.scheduler.causal import (
-    CausalGuard,
-    CausalRule,
-    install_causal,
-)
+from conversation.role.agent.tools import ToolRegistry
+from conversation.role.types import LLMRequest, LLMResponse, TurnToken
+from conversation.scheduler import Scheduler, install_causal
+from conversation.scheduler.causal import CausalGuard, CausalRule
 from conversation.scheduler.priority import AgingRule
 from conversation.scheduler.serial import SerialRule
-from conversation.tool_registry import ToolRegistry
-from conversation.scheduler import AdmissionTicket, Scheduler
-from conversation.role.types import GameView, LLMRequest, LLMResponse, TurnToken
-from conversation.event_stream import EventStream
 from conversation.turn_events import TurnStarted
 from conversation.types import (
     Activation,
+    ActivationDecision,
+    AdmissionTicket,
     Effect,
     EffectDrop,
     EffectResult,
+    EventStream,
+    GameView,
+    parse_permission,
 )
 from inbound import BroadcastAdapter, EngineEvent
 from pipeline.loader import PluginLoader
@@ -49,7 +48,7 @@ class PluginCountingProvider:
         """等待放行后返回一句话。"""
         self.calls += 1
         await self.gate.wait()
-        return LLMResponse(text='{"version": 1, "say": "话", "actions": []}')
+        return LLMResponse(text='{"say": "话", "actions": []}')
 
 
 class IntakeTest(unittest.IsolatedAsyncioTestCase):
@@ -118,7 +117,7 @@ class IntakeTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_activation_values_fail_closed(self):
         """非法显著度与字符串 urgent 不得意外开工，非法配置回退默认值。"""
-        policy = ActivationPolicy.from_dict(
+        policy = ActivationSettings.from_dict(
             {"threshold": 2.0, "cooldown_seconds": float("nan")}
         )
         self.assertEqual(policy.threshold, 1.0)
@@ -151,47 +150,8 @@ class IntakeTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(result)
             self.assertEqual(provider.calls, 1)
 
-    async def test_decision_failures_use_default_and_invalid_confidence_is_safe(self):
-        """判断器异常按默认放行，模型返回的非法置信度按 0 处理。"""
-        class BrokenDecisionProvider:
-            """模拟判断器整体故障。"""
-
-            async def yes_no(self, question, *, context="", default=True):
-                """抛出判断器故障。"""
-                raise RuntimeError("decision unavailable")
-
-        class InvalidConfidenceProvider:
-            """返回结构正确但置信度非法的模型响应。"""
-
-            async def complete(self, request):
-                """返回固定的非法置信度 JSON。"""
-                return LLMResponse(
-                    text=json.dumps({"answer": "yes", "confidence": "bad"})
-                )
-
-        with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(
-                PluginCountingProvider(),
-                save_dir=directory,
-                decision_provider=BrokenDecisionProvider(),
-            )
-            with self.assertLogs(
-                "conversation.runtime.activation", level="ERROR"
-            ):
-                result = await h.pipeline.perceive_role(
-                    "blacksmith",
-                    {"text": "hello"},
-                    source_id="player",
-                )
-            self.assertIsNotNone(result)
-            decision = await LLMDecisionProvider(
-                InvalidConfidenceProvider()
-            ).yes_no("speak?")
-            self.assertFalse(decision.yes)
-            self.assertEqual(decision.probability, 0.0)
-
-    async def test_urgent_broadcast_replaces_running_turn(self):
-        """payload.urgent 的广播在忙时顶替，而不是延迟到提交后。"""
+    async def test_urgent_broadcast_waits_for_running_turn(self):
+        """payload.urgent 的广播在忙时排队，等当前 Turn 提交后再执行。"""
         with tempfile.TemporaryDirectory() as directory:
             provider = PluginCountingProvider()
             provider.gate.clear()
@@ -217,14 +177,13 @@ class IntakeTest(unittest.IsolatedAsyncioTestCase):
                 )
             )
             second = asyncio.create_task(h.pipeline.submit_batch(events))
-            for _ in range(100):
-                if provider.calls >= 2:
-                    break
-                await asyncio.sleep(0.01)
-            self.assertEqual(provider.calls, 2)
+            await asyncio.sleep(0.1)
+            self.assertEqual(provider.calls, 1)
             provider.gate.set()
-            self.assertIsNone(await first)
-            self.assertIsNotNone((await second)[0])
+            first_result = await first
+            second_result = await second
+            self.assertIsNotNone(first_result)
+            self.assertIsNotNone(second_result[0])
             await h.pipeline.wait_idle()
 
 
@@ -241,13 +200,13 @@ class PluginAlwaysSpeak:
         self.calls += 1
         return LLMResponse(
             text=json.dumps(
-                {"version": 1, "say": f"话{self.calls}", "actions": []}, ensure_ascii=False
+                {"say": f"话{self.calls}", "actions": []}, ensure_ascii=False
             )
         )
 
 
 class PropagationTest(unittest.IsolatedAsyncioTestCase):
-    """传播插件行为。"""
+    """传播与通道路由行为。"""
 
     async def test_speech_reaches_neighbor_as_observation(self):
         """elder 的话沿边到达 blacksmith，成为观察并可触发回应。"""
@@ -290,7 +249,7 @@ class PropagationTest(unittest.IsolatedAsyncioTestCase):
             await h.pipeline.open_role(make_card("witness"))
             h.events.on_event(
                 TurnStarted,
-                lambda event: h.routing.direct(event.turn_id, ["blacksmith"]),
+                lambda event: h.pipeline.direct_speech(event.turn_id, ["blacksmith"]),
             )
             await h.pipeline.perceive_role(
                 "elder",
@@ -314,7 +273,9 @@ class PropagationTest(unittest.IsolatedAsyncioTestCase):
                 ],
                 [],
             )
-            self.assertEqual(h.routing.snapshot()["directed_turns"], 0)
+            self.assertEqual(
+                h.pipeline.routing_snapshot()["directed_turns"], 0
+            )
 
     async def test_no_edge_no_propagation(self):
         """没有出边时不传播。"""
@@ -620,7 +581,7 @@ def _PriorityTicket(seq: int, priority: int, enqueued_at: float) -> AdmissionTic
 class PriorityTest(unittest.IsolatedAsyncioTestCase):
     """普通输入与 aging 排序。"""
 
-    async def test_perceived_meta_reaches_scheduler(self):
+    async def test_perceive_meta_reaches_scheduler(self):
         """perceive_role 的显式 meta 原样到达 AdmissionTicket。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(save_dir=directory)
@@ -668,7 +629,7 @@ class _Speak:
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """返回固定台词。"""
-        return LLMResponse(text=json.dumps({"version": 1, "say": "好", "actions": []}))
+        return LLMResponse(text=json.dumps({"say": "好", "actions": []}))
 
 
 class _Rule:
@@ -685,6 +646,34 @@ class _Rule:
 
 class PluginHostTest(unittest.IsolatedAsyncioTestCase):
     """宿主账本与冲突。"""
+
+    async def test_api_close_restores_scheduler_and_route_registrations(self):
+        """关闭插件 API 后撤销调度组件与路由中间件，调度恢复基础规则。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(_Speak(), save_dir=directory)
+            api = h.pipeline.make_api()
+            baseline = h.pipeline.snapshot()["plugins"]
+            api.register_scheduler_order(_Rule().order)
+            api.register_route_middleware(lambda effect: effect)
+
+            capabilities = h.pipeline.snapshot()["plugins"]
+            self.assertEqual(
+                capabilities["scheduler_orders"], baseline["scheduler_orders"] + 1
+            )
+            self.assertEqual(
+                capabilities["route_middlewares"],
+                baseline["route_middlewares"] + 1,
+            )
+
+            api.close()
+            capabilities = h.pipeline.snapshot()["plugins"]
+            self.assertEqual(
+                capabilities["scheduler_orders"], baseline["scheduler_orders"]
+            )
+            self.assertEqual(
+                capabilities["route_middlewares"], baseline["route_middlewares"]
+            )
+            self.assertEqual(capabilities["scheduler_rule"], "FifoRule")
 
     async def test_scheduler_order_and_readiness_compose(self):
         """排序与就绪可由不同插件独立注册并同时生效。"""
@@ -708,7 +697,8 @@ class PluginHostTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("speech", capabilities["effect_kinds"])
             self.assertEqual(capabilities["declarable_effects"], [])
             self.assertGreaterEqual(capabilities["activation_policies"], 1)
-            self.assertGreaterEqual(capabilities["busy_policies"], 1)
+            self.assertTrue(capabilities["default_activation"])
+            self.assertEqual(capabilities["role_activation_overrides"], 0)
             view = h.pipeline.runtime.plugin_views.runtimes.get("blacksmith")
             self.assertIsNotNone(view)
             self.assertEqual(view.slot_state.value, "idle")
@@ -717,7 +707,7 @@ class PluginHostTest(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_decision_context_and_read_views_are_complete(self):
-        """激活策略可读取角色、意图与触发，插件可查询历史和角色游戏视图。"""
+        """激活策略可读取角色与触发，插件可查询历史和角色游戏视图。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(_Speak(), save_dir=directory)
             api = h.pipeline.make_api()
@@ -726,7 +716,7 @@ class PluginHostTest(unittest.IsolatedAsyncioTestCase):
             def capture(context):
                 """记录激活上下文并放行。"""
                 seen.append(context)
-                return Activation.AUTO
+                return ActivationDecision(True, reason="captured")
 
             api.register_activation_policy(capture)
             await h.pipeline.perceive_role(
@@ -756,14 +746,14 @@ class PluginHostTest(unittest.IsolatedAsyncioTestCase):
             )
             api.close()
 
-    async def test_activation_policy_requires_tri_state(self):
+    async def test_activation_policy_requires_decision(self):
         """激活策略返回 bool 等非法值时 fail-closed，观察仍先记录。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(_Speak(), save_dir=directory)
             api = h.pipeline.make_api()
             api.register_activation_policy(lambda context: True)
             with self.assertLogs(
-                "conversation.plugins.policy_chains", level="ERROR"
+                "conversation.activation.chain", level="ERROR"
             ):
                 result = await h.pipeline.perceive_role(
                     "blacksmith",
@@ -779,6 +769,60 @@ class PluginHostTest(unittest.IsolatedAsyncioTestCase):
                 ],
                 ["observation"],
             )
+            api.close()
+
+    async def test_role_activation_strategy_overrides_default(self):
+        """角色级策略只影响绑定角色，其他角色仍使用默认策略。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(_Speak(), save_dir=directory)
+            api = h.pipeline.make_api()
+            api.set_role_activation_strategy(
+                "blacksmith",
+                lambda context: ActivationDecision(True, reason="role_allow"),
+            )
+
+            allowed = await h.pipeline.perceive_role(
+                "blacksmith",
+                {"text": "你好", "salience": 0.0},
+                source_id="player",
+                activation=Activation.AUTO,
+            )
+            self.assertIsNotNone(allowed)
+            self.assertTrue(allowed.spoke)
+
+            blocked = await h.pipeline.perceive_role(
+                "elder",
+                {"text": "远处鸟叫", "salience": 0.0},
+                source_id="player",
+                activation=Activation.AUTO,
+            )
+            self.assertIsNone(blocked)
+
+            capabilities = h.pipeline.snapshot()["plugins"]
+            self.assertTrue(capabilities["default_activation"])
+            self.assertEqual(capabilities["role_activation_overrides"], 1)
+
+            api.set_role_activation_strategy("blacksmith", None)
+            reset = await h.pipeline.perceive_role(
+                "blacksmith",
+                {"text": "你好", "salience": 0.0},
+                source_id="player",
+                activation=Activation.AUTO,
+            )
+            self.assertIsNone(reset)
+
+            api.set_default_activation_strategy(
+                lambda context: ActivationDecision(
+                    True, reason="default_allow"
+                )
+            )
+            default_allowed = await h.pipeline.perceive_role(
+                "elder",
+                {"text": "远处鸟叫", "salience": 0.0},
+                source_id="player",
+                activation=Activation.AUTO,
+            )
+            self.assertIsNotNone(default_allowed)
             api.close()
 
     async def test_runtime_close_cancels_plugin_background_tasks(self):

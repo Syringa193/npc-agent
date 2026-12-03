@@ -1,29 +1,71 @@
-"""把本次回合的开放触发载荷渲染为上下文尾部消息。
+"""本轮触发处理：尾部消息渲染与触发观察的历史投影排除。
 
 触发原因由投递方写入 payload，呈现方式由投递方单独声明；Role 不解释信息类别。
 trigger 内容与尾部位置在压缩后必须保持不变。
 """
 
-import json
+from __future__ import annotations
+
 from typing import Any
 
-from conversation.role.types import Message
+from conversation.role.protocols import ContextRolePort
+from conversation.role.types import (
+    ContextPolicy,
+    HistoryEntry,
+    Message,
+    RoleCard,
+    trigger_text,
+)
 
 
-def _trigger_text(payload: dict[str, Any]) -> str:
-    """优先渲染默认 text/goal 字段，其余开放字段序列化为 JSON。"""
-    for key in ("text", "goal"):
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+class TriggerHistoryView:
+    """本轮上下文使用的历史过滤视图；只隐藏触发观察，不改活角色。"""
+
+    def __init__(self, role: ContextRolePort, exclude_seq: int) -> None:
+        """保存原角色与要排除的记录序号。"""
+        self._role = role
+        self._exclude_seq = exclude_seq
+
+    @property
+    def id(self) -> str:
+        """角色 id。"""
+        return self._role.id
+
+    @property
+    def card(self) -> RoleCard:
+        """角色卡只读视图。"""
+        return self._role.card
+
+    @property
+    def context_policy(self) -> ContextPolicy:
+        """角色上下文策略。"""
+        return self._role.context_policy
+
+    def history_snapshot(
+        self, limit: int | None = None
+    ) -> tuple[HistoryEntry, ...]:
+        """返回排除触发观察后的历史快照，limit 最后应用。"""
+        entries = tuple(
+            entry
+            for entry in self._role.history_snapshot()
+            if entry.seq != self._exclude_seq
+        )
+        if limit is None:
+            return entries
+        if limit <= 0:
+            return ()
+        return entries[-limit:]
+
+    def response_schema(self) -> dict:
+        """角色模型输出 schema。"""
+        return self._role.response_schema()
 
 
 def render_trigger(
     payload: dict[str, Any], message_role: str = "system"
 ) -> list[Message]:
     """把本次回合的触发原因渲染成尾部消息。"""
-    text = _trigger_text(payload)
+    text = trigger_text(payload)
     if message_role == "user":
         return [Message("user", text)]
     return [
@@ -33,3 +75,6 @@ def render_trigger(
             "你可以选择回应，也可以保持沉默（say 为 null）。",
         )
     ]
+
+
+__all__ = ["TriggerHistoryView", "render_trigger"]

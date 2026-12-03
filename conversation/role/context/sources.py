@@ -1,37 +1,76 @@
-"""上下文来源功能：系统指令、角色内容、历史与游戏视图。
+"""上下文来源：定义来源身份、管理注册，并提供默认来源目录。
 
-这些组件围绕 ContextBuilder 提供可替换来源，不属于组装机制本身。稳定区不放
-时间戳，避免击穿前缀缓存；角色知道什么仍由游戏经 game_view 或自定义来源决定。
+每个来源只拥有 source 名、tier、可选 order 与数据提取逻辑；消息格式化委托
+给 render.py。来源的注册、按策略筛选与同层排序由 ContextSources 负责。
 """
 
-import json
+from __future__ import annotations
+
+from collections.abc import Callable
 from typing import Any
 
 from conversation.role.protocols import ContextContributor, ContextRolePort
-from conversation.role.types import GameView, Message, StabilityTier
+from conversation.role.types import ContextPolicy, Message, StabilityTier
+
+from .render import (
+    render_dialogue_history,
+    render_game_view,
+    render_role_goals,
+    render_role_persona,
+    render_role_secrets,
+    render_role_state,
+    render_system_instructions,
+    render_world_lore,
+)
 
 HISTORY_WINDOW_OPTION = "history_window"
 
 
-def _trigger_text(payload: dict[str, Any]) -> str:
-    """优先渲染默认 text/goal 字段，其余开放字段序列化为 JSON。"""
-    for key in ("text", "goal"):
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+def _source_order_key(
+    item: tuple[int, ContextContributor], ranks: dict[str, int]
+) -> tuple[int, int, int, float, int]:
+    """生成层内排序键；策略顺序优先，其次显式 order，缺省排最后。"""
+    index, contributor = item
+    rank = ranks.get(contributor.source)
+    if rank is not None:
+        return (contributor.tier, 0, rank, 0, index)
+    order = getattr(contributor, "order", None)
+    if order is None:
+        return (contributor.tier, 1, 1, 0, index)
+    return (contributor.tier, 1, 0, order, index)
 
 
-SYSTEM_INSTRUCTIONS = """你是游戏中的 NPC 对话引擎。根据下面的世界观、角色卡、对话历史和当前状态，
-产出该 NPC 的回应。保持角色一致，不要承认自己是 AI。
-只输出一个符合下面 JSON Schema 的对象，不要输出任何其他内容：
-{schema}
-version 必须为 1。say 是 NPC 说的话；如果本回合选择沉默，say 为 null。
-actions 是伴随动作列表，可以为空数组。role_updates 只在 schema 声明时可用。
-effects 是可选的内部影响列表；未知效果会使本回合解析失败，越权效果在投递时被拒绝。
-tools 是可选的工具调用列表；需要外部信息时只输出 tools（say 为 null），
-工具结果会再次提供给你。没有权限的工具会被拒绝。
-当上下文出现"[本轮触发]"时，表示有一条新信息；你可以回应，也可以保持沉默。"""
+class ContextSources:
+    """维护上下文来源，并按 ContextPolicy 给出稳定的渲染顺序。"""
+
+    def __init__(self) -> None:
+        """创建空来源列表。"""
+        self._contributors: list[ContextContributor] = []
+
+    def register(self, contributor: ContextContributor) -> Callable[[], None]:
+        """注册长期来源，返回撤销函数。"""
+        self._contributors.append(contributor)
+
+        def remove() -> None:
+            """从来源列表中移除该注册。"""
+            if contributor in self._contributors:
+                self._contributors.remove(contributor)
+
+        return remove
+
+    def ordered(self, policy: ContextPolicy) -> list[ContextContributor]:
+        """按策略过滤来源，并在每个稳定性层级内稳定排序。"""
+        contributors = list(self._contributors)
+        if policy.allowed_sources is not None:
+            allowed = set(policy.allowed_sources)
+            contributors = [c for c in contributors if c.source in allowed]
+
+        ranks: dict[str, int] = {}
+        for rank, source in enumerate(policy.source_order or ()):
+            ranks.setdefault(source, rank)
+        indexed = list(enumerate(contributors))
+        indexed.sort(key=lambda item: _source_order_key(item, ranks))
+        return [contributor for _, contributor in indexed]
 
 
 class SystemInstructions:
@@ -39,22 +78,15 @@ class SystemInstructions:
 
     source = "system_instructions"
     tier = StabilityTier.STATIC
+    order = 0
 
     def render(
         self,
         role: ContextRolePort,
         trigger: dict[str, Any],
-        game_view: GameView | None,
     ) -> list[Message]:
         """渲染系统指令块。"""
-        return [
-            Message(
-                "system",
-                SYSTEM_INSTRUCTIONS.format(
-                    schema=json.dumps(role.response_schema(), ensure_ascii=False)
-                ),
-            )
-        ]
+        return render_system_instructions(role.response_schema())
 
 
 class WorldLore:
@@ -62,6 +94,7 @@ class WorldLore:
 
     source = "world_lore"
     tier = StabilityTier.STATIC
+    order = 10
 
     def __init__(self, lore: str) -> None:
         """保存共享世界观文本。"""
@@ -71,10 +104,9 @@ class WorldLore:
         self,
         role: ContextRolePort,
         trigger: dict[str, Any],
-        game_view: GameView | None,
     ) -> list[Message]:
         """渲染世界观块。"""
-        return [Message("system", f"[世界观]\n{self._lore}")]
+        return render_world_lore(self._lore)
 
 
 class RolePersona:
@@ -82,16 +114,16 @@ class RolePersona:
 
     source = "role_card"
     tier = StabilityTier.STATIC
+    order = 20
 
     def render(
         self,
         role: ContextRolePort,
         trigger: dict[str, Any],
-        game_view: GameView | None,
     ) -> list[Message]:
         """渲染角色卡块。"""
         card = role.card
-        return [Message("system", f"[角色卡]\n名字：{card.name}\n{card.persona}")]
+        return render_role_persona(card.name, card.persona)
 
 
 class RoleSecrets:
@@ -99,19 +131,15 @@ class RoleSecrets:
 
     source = "role_secrets"
     tier = StabilityTier.STATIC
+    order = 30
 
     def render(
         self,
         role: ContextRolePort,
         trigger: dict[str, Any],
-        game_view: GameView | None,
     ) -> list[Message]:
         """按开关渲染角色秘密。"""
-        secrets = role.card.secrets
-        if not secrets:
-            return []
-        lines = "\n".join(f"- {s}" for s in secrets)
-        return [Message("system", f"[只有你自己知道]\n{lines}")]
+        return render_role_secrets(role.card.secrets)
 
 
 class RoleGoals:
@@ -119,22 +147,15 @@ class RoleGoals:
 
     source = "role_goals"
     tier = StabilityTier.STATIC
+    order = 40
 
     def render(
         self,
         role: ContextRolePort,
         trigger: dict[str, Any],
-        game_view: GameView | None,
     ) -> list[Message]:
         """按开关渲染静态目标。"""
-        if not role.card.goals:
-            return []
-        return [
-            Message(
-                "system",
-                "[你的长期目标]\n" + "\n".join(f"- {g}" for g in role.card.goals),
-            )
-        ]
+        return render_role_goals(role.card.goals)
 
 
 class DialogueHistory:
@@ -142,12 +163,12 @@ class DialogueHistory:
 
     source = "history"
     tier = StabilityTier.APPEND_ONLY
+    order = 0
 
     def render(
         self,
         role: ContextRolePort,
         trigger: dict[str, Any],
-        game_view: GameView | None,
     ) -> list[Message]:
         """把最近的中立历史条目渲染成 LLM 消息。"""
         limit = max(
@@ -158,44 +179,51 @@ class DialogueHistory:
                 )
             ),
         )
-        history = role.history_snapshot()
-        if limit > 0:
-            history = history[-limit:]
-        messages: list[Message] = []
-        for entry in history:
-            if entry.kind == "dialogue":
-                speaker = "assistant" if entry.source_id == role.id else "user"
-            elif entry.kind == "observation":
-                speaker = entry.message_role
-            else:
-                continue
-            messages.append(Message(speaker, _trigger_text(entry.payload)))
-        return messages
+        return render_dialogue_history(role.history_snapshot(), role.id, limit)
 
 
-class GameStateContributor:
+class GameViewContributor:
     """把游戏提供的角色已知状态渲染为易变上下文块。"""
 
     source = "game_view"
     tier = StabilityTier.VOLATILE
+    order = 0
 
     def render(
         self,
         role: ContextRolePort,
         trigger: dict[str, Any],
-        game_view: GameView | None,
     ) -> list[Message]:
-        """渲染角色已知游戏视图，跳过插件私有键。"""
-        if game_view is None or not game_view.data:
-            return []
-        snapshot = json.dumps(
-            game_view.data, ensure_ascii=False, sort_keys=True, default=str
-        )
-        return [Message("system", f"[当前状态]\n{snapshot}")]
+        """渲染 trigger 中的角色已知游戏视图，跳过插件私有键。"""
+        return render_game_view(trigger)
+
+
+class RoleStateContributor(ContextContributor):
+    """把 trigger 中的角色状态按固定顺序渲染为易变上下文。
+
+    只读取当前角色已知视图，不访问世界全量状态；场景、关系、情绪、目标、承诺
+    与证据各自拥有稳定标签，最终统一受字符预算限制。
+    """
+
+    source = "role_state"
+    tier = StabilityTier.VOLATILE
+    order = 30
+
+    def __init__(self, *, max_chars: int = 800) -> None:
+        """保存角色状态渲染长度上限。"""
+        self._max_chars = max_chars
+
+    def render(
+        self,
+        role: ContextRolePort,
+        trigger: dict[str, Any],
+    ) -> list[Message]:
+        """按固定顺序渲染易变状态。"""
+        return render_role_state(trigger, self._max_chars)
 
 
 def dialogue_sources(world_lore: str) -> list[ContextContributor]:
-    """返回 NPC 对话上下文来源；由装配方显式注册。"""
+    """返回 NPC 对话上下文的默认来源；由装配方显式注册。"""
     return [
         SystemInstructions(),
         WorldLore(world_lore),
@@ -203,5 +231,19 @@ def dialogue_sources(world_lore: str) -> list[ContextContributor]:
         RoleSecrets(),
         RoleGoals(),
         DialogueHistory(),
-        GameStateContributor(),
+        GameViewContributor(),
     ]
+
+
+__all__ = [
+    "ContextSources",
+    "DialogueHistory",
+    "GameViewContributor",
+    "RoleGoals",
+    "RolePersona",
+    "RoleSecrets",
+    "RoleStateContributor",
+    "SystemInstructions",
+    "WorldLore",
+    "dialogue_sources",
+]

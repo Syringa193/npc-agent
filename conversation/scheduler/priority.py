@@ -108,25 +108,7 @@ def _boost(waited: float, aging_seconds: float, max_boost: int) -> int:
     return min(max_boost, int(waited / aging_seconds))
 
 
-def install_priority(api: Any) -> None:
-    """安装固定优先级排序策略。"""
-    api.register_scheduler_order(PriorityRule().order)
-
-
-def install_aging(
-    api: Any, *, aging_seconds: float = 30.0, max_boost: int = 100
-) -> None:
-    """安装按请求等待时间增长的 aging 排序策略。"""
-    api.register_scheduler_order(
-        AgingRule(
-            aging_seconds=aging_seconds, max_boost=max_boost
-        ).order
-    )
-
-
 __all__ = [
     "AgingRule",
     "PriorityRule",
-    "install_aging",
-    "install_priority",
 ]

@@ -9,7 +9,7 @@ Say 来自响应的 say 字段，不经过动作注册表。Emote/MoveTo 是随�
 from __future__ import annotations
 
 import types
-from collections.abc import Callable, ItemsView
+from collections.abc import Callable
 from dataclasses import MISSING, dataclass, fields
 from typing import Any, Protocol, Union, get_args, get_origin, get_type_hints
 
@@ -124,20 +124,8 @@ class ActionRegistry:
         name = item.get("type")
         if not isinstance(name, str) or name not in self._codecs:
             raise ValueError(f"未知动作: {item!r}")
-        fields = {key: value for key, value in item.items() if key != "type"}
-        return self._codecs[name].parse(fields)
-
-    def __contains__(self, name: object) -> bool:
-        """判断动作名是否已注册。"""
-        return name in self._codecs
-
-    def get(self, name: str) -> ActionCodec | None:
-        """按名称取动作 codec。"""
-        return self._codecs.get(name)
-
-    def items(self) -> ItemsView[str, ActionCodec]:
-        """返回名称到 codec 的可迭代视图。"""
-        return self._codecs.items()
+        payload = {key: value for key, value in item.items() if key != "type"}
+        return self._codecs[name].parse(payload)
 
     def names(self) -> tuple[str, ...]:
         """返回排序后的已注册动作名。"""
@@ -148,11 +136,6 @@ class ActionRegistry:
         return {
             name: codec.schema() for name, codec in self._codecs.items()
         }
-
-
-def default_action_registry() -> ActionRegistry:
-    """核心默认空注册表；具体动作由装配方按需注册。"""
-    return ActionRegistry()
 
 
 # -- 默认动作内容 ----------------------------------------------------------

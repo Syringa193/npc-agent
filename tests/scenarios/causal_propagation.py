@@ -28,7 +28,7 @@ class AlwaysSpeak:
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """返回带序号的一句话。"""
         self.calls += 1
-        return LLMResponse(text='{"version": 1, "say": "话%d", "actions": []}' % self.calls)
+        return LLMResponse(text='{"say": "话%d", "actions": []}' % self.calls)
 
 
 def _mutual(channels):
@@ -58,9 +58,9 @@ async def deferred_merge() -> dict:
                 self.started.set()
                 await self.release.wait()
                 return LLMResponse(
-                    text='{"version": 1, "say": "先占住这一轮", "actions": []}'
+                    text='{"say": "先占住这一轮", "actions": []}'
                 )
-            return LLMResponse(text='{"version": 1, "say": "随后回应", "actions": []}')
+            return LLMResponse(text='{"say": "随后回应", "actions": []}')
 
     with tempfile.TemporaryDirectory() as d:
         provider = BusyProvider()
@@ -120,11 +120,11 @@ async def edge_cut_reconcile() -> dict:
             """第一轮返回话头，第二轮等待 release。"""
             self.calls += 1
             if self.calls == 1:
-                return LLMResponse(text='{"version": 1, "say": "话头", "actions": []}')
+                return LLMResponse(text='{"say": "话头", "actions": []}')
             self.started.set()
             await self.release.wait()
             return LLMResponse(
-                text='{"version": 1, "say": "本该被取消", "actions": []}'
+                text='{"say": "本该被取消", "actions": []}'
             )
 
     with tempfile.TemporaryDirectory() as d:
@@ -167,10 +167,10 @@ async def depth_budget() -> dict:
     with tempfile.TemporaryDirectory() as d:
         provider = AlwaysSpeak()
         h = await build(provider, save_dir=d, graph_edit=_mutual)
-        h.routing.set_permission(
+        h.pipeline.set_channel_permission(
             "elder", "blacksmith", {"can_activate": True}
         )
-        h.routing.set_permission(
+        h.pipeline.set_channel_permission(
             "blacksmith", "elder", {"can_activate": True}
         )
         await asyncio.wait_for(

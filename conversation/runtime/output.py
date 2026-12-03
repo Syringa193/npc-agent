@@ -1,30 +1,34 @@
-"""对话层统一出口：输出汇点协议 + 即时交付与观测。输出不再是图节点。
+"""对话层统一出口：即时交付、提交前台词投影与观测。
 
 OutputSink 由输出层实现，把中性响应转成游戏能懂的动作；OutputGateway 负责
 空输出跳过、交付失败补偿与观测事件。dispatch 被回合执行器同步 await：
 先完成先输出，交付即最终结果，失败只能补偿（OutputDispatchFailed 是补偿的
 观测入口）。文本与动作属于同一 Turn 的逻辑输出，不承诺跨回合物理串行。
+开启 stream_say 时，提交前可先投影台词增量；最终 dispatch 用 say_already_streamed
+去重，并把已流出的 Say 计入执行事实。TurnOutput / RuntimeResolution / OutputSink
+是中性输出合同，定义在 conversation/types.py；本模块只保留网关实现。
 """
 
 from __future__ import annotations
 
 import copy
+import inspect
 import itertools
 import logging
-from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
-from conversation.actions import Action
-from conversation.event_stream import EventStream
-from conversation.role.recording import to_jsonable
-from conversation.role.types import RecordStore, TurnProduct, TurnToken
+from conversation.actions import Say
+from conversation.role.protocols import StoreProtocol
+from conversation.role.types import TurnToken, to_jsonable
 from conversation.types import (
     ActionDispatchError,
-    Effect,
-    GameResponse,
+    EventStream,
+    OutputSink,
+    TurnOutput,
     TurnResult,
 )
 from conversation.turn_events import (
+    ActionExecuted,
     CompensationNeeded,
     OutputDispatchFailed,
     OutputDispatched,
@@ -35,37 +39,6 @@ from conversation.turn_events import (
 log = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
-class TurnOutput:
-    """一个已提交回合交给输出网关的完整信封。"""
-
-    token: TurnToken
-    result: TurnResult
-
-
-@dataclass(frozen=True)
-class ResolvedTurnProduct:
-    """Runtime 已解析动作与效果、可提交交付的回合产物。"""
-
-    product: TurnProduct
-    response: GameResponse
-    effects: tuple[Effect, ...]
-
-
-class OutputSink(Protocol):
-    """对话层唯一的外部输出通道，一次 dispatch 逻辑交付一个 Turn。
-
-    实现可逐项 await，因此不承诺跨回合物理连续；中途失败应抛 ActionDispatchError，
-    携带已经确认的执行前缀，便于网关保留事实并补偿。
-    """
-
-    async def dispatch(
-        self, role_id: str, response: GameResponse, turn_id: str = ""
-    ) -> list[Action]:
-        """把中性响应交给游戏，返回真正执行的动作。"""
-        ...
-
-
 class OutputGateway:
     """对话层统一出口：跳过空输出，交付失败时发补偿事实。"""
 
@@ -74,7 +47,7 @@ class OutputGateway:
         *,
         events: EventStream,
         output_sink: OutputSink,
-        records: RecordStore,
+        records: StoreProtocol,
     ) -> None:
         """绑定事件流、记录存储与游戏输出汇点。"""
         self._events = events
@@ -82,7 +55,9 @@ class OutputGateway:
         self._records = records
         self._sequence = itertools.count(1)
 
-    def _record(self, kind: str, output_id: str, result: TurnResult, **extra: Any) -> None:
+    def _record(
+        self, kind: str, output_id: str, result: TurnResult, **extra: Any
+    ) -> None:
         """记录输出阶段事实。"""
         try:
             self._records.append(
@@ -100,8 +75,35 @@ class OutputGateway:
         except Exception:
             log.exception("[%s] 输出记录失败: %s", result.role_id, kind)
 
-    async def dispatch(self, output: TurnOutput) -> list:
-        """把一次回合输出交给游戏，并发出完整的输出观测事件。"""
+    async def stream_say(self, token: TurnToken, text: str) -> bool:
+        """把提交前的台词增量交给输出汇点；不支持或失败时返回 False。"""
+        stream = getattr(self._output_sink, "stream_say", None)
+        if not callable(stream):
+            return False
+        try:
+            return bool(await stream(token.role_id, text, token.turn_id))
+        except Exception:
+            log.exception("[%s] 流式台词交付失败", token.role_id)
+            return False
+
+    async def end_stream(self, token: TurnToken) -> None:
+        """结束一个回合的流式状态；支持该能力的汇点自行清理。"""
+        close = getattr(self._output_sink, "end_stream", None)
+        if not callable(close):
+            return
+        try:
+            result = close(token.role_id, token.turn_id)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            log.exception("[%s] 清理流式输出状态失败", token.role_id)
+
+    async def dispatch(self, output: TurnOutput) -> list[Any]:
+        """把一次回合输出交给游戏，并发出完整的输出观测事件。
+
+        say_already_streamed 时最终汇点只执行动作；已增量交付的 Say 仍作为已执行动作
+        进入结果、事件与传播事实，但不会第二次调用游戏输出端口。
+        """
         token = output.token
         result = output.result
         role_id = result.role_id
@@ -123,14 +125,37 @@ class OutputGateway:
                 token.turn_seq,
             )
         )
+        streamed_say = (
+            Say(response.say)
+            if output.say_already_streamed and response.say
+            else None
+        )
+        dispatch_response = copy.deepcopy(response)
+        if streamed_say is not None:
+            dispatch_response.say = None
+            await self._events.emit(
+                ActionExecuted(
+                    role_id=role_id,
+                    turn_id=token.turn_id,
+                    action=copy.deepcopy(streamed_say),
+                    handle="streamed",
+                    data={"streamed": True},
+                )
+            )
         try:
             executed = await self._output_sink.dispatch(
-                role_id, copy.deepcopy(response), turn_id=token.turn_id
+                role_id, dispatch_response, turn_id=token.turn_id
             )
-        except ActionDispatchError as exc:
+        except Exception as exc:
             log.exception("[%s] 输出交付失败", role_id)
-            executed = copy.deepcopy(list(exc.executed))
-            failed_action = copy.deepcopy(exc.failed_action)
+            if isinstance(exc, ActionDispatchError):
+                executed = copy.deepcopy(list(exc.executed))
+                failed_action = copy.deepcopy(exc.failed_action)
+            else:
+                executed = []
+                failed_action = None
+            if streamed_say is not None:
+                executed = [copy.deepcopy(streamed_say), *executed]
             result.executed = executed
             self._record(
                 "output_dispatch_failed",
@@ -149,43 +174,24 @@ class OutputGateway:
                     failed_action,
                 )
             )
+            payload: dict[str, Any] = {
+                "output_id": output_id,
+                "executed": copy.deepcopy(executed),
+            }
+            if isinstance(exc, ActionDispatchError):
+                payload["failed_action"] = failed_action
             await self._events.emit(
                 CompensationNeeded(
                     role_id=role_id,
                     turn_id=token.turn_id,
                     kind="output_failed",
                     reason=str(exc),
-                    payload={
-                        "output_id": output_id,
-                        "executed": copy.deepcopy(executed),
-                        "failed_action": copy.deepcopy(failed_action),
-                    },
+                    payload=payload,
                 )
             )
             return executed
-        except Exception as exc:
-            log.exception("[%s] 输出交付失败", role_id)
-            self._record(
-                "output_dispatch_failed",
-                output_id,
-                result,
-                error=str(exc),
-                executed=0,
-            )
-            await self._events.emit(
-                OutputDispatchFailed(output_id, role_id, token.turn_id, str(exc))
-            )
-            await self._events.emit(
-                CompensationNeeded(
-                    role_id=role_id,
-                    turn_id=token.turn_id,
-                    kind="output_failed",
-                    reason=str(exc),
-                    payload={"output_id": output_id},
-                )
-            )
-            result.executed = []
-            return []
+        if streamed_say is not None:
+            executed = [copy.deepcopy(streamed_say), *list(executed)]
         result.executed = copy.deepcopy(list(executed))
         self._record(
             "output_dispatched",

@@ -26,7 +26,6 @@ _CONTRACT_MODULES = (
     "conversation.role.protocols",
     "conversation.role.hooks.hook_bus",
     "conversation.types",
-    "conversation.event_stream",
     "conversation.actions",
     "conversation.turn_events",
 )
@@ -161,6 +160,17 @@ class ArchitectureTest(unittest.TestCase):
                     _outside(*allowed, *_CONTRACT_MODULES),
                 )
 
+    def test_pipeline_uses_runtime_for_graph_activation_scheduler(self):
+        """Pipeline 不直接依赖 graph/activation/scheduler 实现模块。"""
+        self.assertClean(
+            lambda rel: rel.startswith("pipeline/"),
+            _under(
+                "conversation.graph",
+                "conversation.activation",
+                "conversation.scheduler",
+            ),
+        )
+
     def test_conversation_subdomains_are_isolated(self):
         """graph、scheduler 与 plugins 不反向依赖执行机制或角色实现。"""
         graph_forbidden = _under(
@@ -198,7 +208,9 @@ class ArchitectureTest(unittest.TestCase):
         """role 子域只依赖合同与显式允许的 hooks 注册入口。"""
         areas = {"agent", "context", "provider", "store", "hooks"}
         allowed = {
-            "agent": {"conversation.role.hooks.api"},
+            "agent": {
+                "conversation.role.hooks.api",
+            },
             "context": set(),
             "provider": set(),
             "store": {"conversation.role.hooks.api"},
@@ -227,11 +239,19 @@ class ArchitectureTest(unittest.TestCase):
         """role 核心与默认装配层不直接依赖 context/provider/store 实现。"""
         core_files = [
             ROOT / "conversation" / "role" / name
-            for name in ("role.py", "services.py", "manager.py", "types.py", "protocols.py")
+            for name in (
+                "role.py",
+                "manager.py",
+                "types.py",
+                "services.py",
+                "protocols.py",
+            )
         ]
         violations = []
         for path in core_files:
             for module in _imports(path):
+                if module.endswith(".base"):
+                    continue
                 if any(
                     module == prefix or module.startswith(prefix + ".")
                     for prefix in (
@@ -244,20 +264,9 @@ class ArchitectureTest(unittest.TestCase):
         self.assertEqual(violations, [])
         self.assertClean(
             lambda rel: rel.startswith("pipeline/"),
-            _under("conversation.role.context"),
+            lambda module: _under("conversation.role.context")(module)
+            and not module.endswith(".base"),
         )
-
-    def test_store_package_uses_record_store(self):
-        """store 入口暴露记录存储，不再引用旧 JSON 角色存档模块。"""
-        path = ROOT / "conversation" / "role" / "store" / "__init__.py"
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        modules = [
-            node.module
-            for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom)
-        ]
-        self.assertIn("record_store", modules)
-        self.assertNotIn("json_store", modules)
 
     def test_runtime_accesses_roles_only_through_manager(self):
         """runtime 不依赖 Role 实现，角色管理器也不对外返回活 Role。"""
@@ -301,41 +310,57 @@ class ArchitectureTest(unittest.TestCase):
     def test_role_public_surface_is_curated(self):
         """角色域公共入口只导出合同与门面，内部端口不进入公开面。"""
         import conversation.role as role
-        from conversation.role import protocols, types
+        from conversation.role import protocols
+        from conversation.role.protocols import (
+            ContextProtocol,
+            ProviderProtocol,
+            StoreProtocol,
+        )
 
         self.assertFalse(hasattr(role, "Role"))
-        self.assertFalse(hasattr(role, "RoleServices"))
-        self.assertIn("ContextPipeline", protocols.__all__)
-        self.assertIn("LLMProvider", protocols.__all__)
-        self.assertTrue(hasattr(types, "RecordStore"))
-        self.assertFalse(hasattr(types, "RoleRecord"))
-        self.assertNotIn("RoleStore", protocols.__all__)
-        self.assertNotIn("ContextRolePort", protocols.__all__)
-        self.assertNotIn("EventSink", protocols.__all__)
-        self.assertNotIn("AgentTurnHost", protocols.__all__)
+        self.assertEqual(
+            set(protocols.__all__),
+            {
+                "AfterContextBuild",
+                "AfterParse",
+                "AfterToolCall",
+                "BeforeLLMRequest",
+                "BeforeToolCall",
+                "ContextContributor",
+                "ContextProtocol",
+                "ProviderProtocol",
+                "ResponseParser",
+                "ResultRouter",
+                "RoleHooksPort",
+                "RoleStoreProtocol",
+                "StoreProtocol",
+                "ToolGateway",
+                "ToolLoopContinue",
+            },
+        )
+        self.assertTrue(ContextProtocol and ProviderProtocol and StoreProtocol)
 
     def test_role_protocols_are_centralized(self):
-        """角色层 Protocol 集中在 protocols，基础 RecordStore 合同例外放在 types。"""
+        """角色层 Protocol 与 ABC 端口集中在 protocols，实现文件不定义接口基类。"""
         misplaced = []
         for path in (ROOT / "conversation/role").rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if not isinstance(node, ast.ClassDef):
                     continue
-                uses_protocol = any(
-                    (isinstance(base, ast.Name) and base.id == "Protocol")
+                uses_interface = any(
+                    (
+                        isinstance(base, ast.Name)
+                        and base.id in {"ABC", "Protocol"}
+                    )
                     or (
                         isinstance(base, ast.Attribute)
-                        and base.attr == "Protocol"
+                        and base.attr in {"ABC", "Protocol"}
                     )
                     for base in node.bases
                 )
                 rel = path.relative_to(ROOT).as_posix()
-                if (
-                    uses_protocol
-                    and rel != "conversation/role/protocols.py"
-                    and not (rel == "conversation/role/types.py" and node.name == "RecordStore")
-                ):
+                if uses_interface and rel != "conversation/role/protocols.py":
                     misplaced.append(rel)
         self.assertEqual(misplaced, [])
 

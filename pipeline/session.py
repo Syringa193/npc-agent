@@ -1,30 +1,35 @@
 """面向游戏的外部会话门面，隐藏 Pipeline 装配与对话内部结构。
 
-统一适配 EngineEvent、转发中性信号、管理角色生命周期和查询；事件只暴露订阅
-投影，适配器启停与游戏状态端口可选。本层不拥有对话语义或世界真相。
+统一适配 EngineEvent、转发 Effect 与扩展信号、管理角色生命周期和查询；事件只
+暴露订阅投影，适配器启停与游戏状态端口可选。本层不拥有对话语义或世界真相。
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 
-from inbound.adapters import EngineEvent, InputAdapter
-from pipeline.core import Pipeline
-from pipeline.adapter import AdapterLifecycle, GameStatePort
-from pipeline.presets import PresetStack
-from conversation.event_stream import EventStreamView
 from conversation.plugins.api import PluginAPI
 from conversation.role.hooks import RoleHookAPI
-from conversation.role.types import HistoryEntry, Record, RecordStore, RoleCard, RoleView
+from conversation.role.protocols import ContextContributor, StoreProtocol
+from conversation.role.types import (
+    HistoryEntry,
+    Record,
+    RoleCard,
+    RoleView,
+)
 from conversation.types import (
     Activation,
+    ActivationStrategy,
     Effect,
     EffectReceipt,
-    PerceivedEvent,
-    StateUpdate,
+    EventStreamView,
     TurnResult,
 )
+from inbound.adapters import EngineEvent, InputAdapter
 from interfaces import InterfaceAPI
+from pipeline.adapter import AdapterLifecycle, GameStatePort
+from pipeline.core import Pipeline
+from pipeline.presets import PresetStack
 
 
 class GameSession:
@@ -80,6 +85,7 @@ class GameSession:
                     if self._lifecycle is not None:
                         await self._lifecycle.stop()
 
+    # -- 插件装配 --------------------------------------------------------
     def make_api(self) -> PluginAPI:
         """创建表层插件 API。"""
         return self._pipeline.make_api()
@@ -92,12 +98,19 @@ class GameSession:
         """创建接口层插件 API。"""
         return self._pipeline.interface_api()
 
+    def register_context_source(
+        self, contributor: ContextContributor
+    ) -> Callable[[], None]:
+        """注册开发者拥有的长期上下文来源，返回撤销函数。"""
+        return self._pipeline.register_context_source(contributor)
+
     def register_inbound_handler(
         self, event_type: type, handler: Callable
     ) -> Callable[[], None]:
         """注册自定义入站信号处理器。"""
         return self._pipeline.register_inbound_handler(event_type, handler)
 
+    # -- 外部传话（event = 门面方法）-------------------------------------
     async def submit_engine_event(
         self, event: EngineEvent
     ) -> list[TurnResult | None]:
@@ -107,30 +120,26 @@ class GameSession:
     async def submit_engine_batch(
         self, events: Iterable[EngineEvent]
     ) -> list[TurnResult | None]:
-        """先按输入顺序完成适配，再作为中性信号批次提交。
+        """先按输入顺序完成适配，再作为 Effect 批次提交。
 
         批次只保持提交顺序，不引入批次屏障或跨角色原子性；每个角色仍按自己的
         准入与调度机制独立执行。
         """
         if self._input_adapter is None:
             raise RuntimeError("GameSession 未配置 InputAdapter")
-        perceived = [
-            signal
+        effects = [
+            effect
             for event in events
-            for signal in self._input_adapter.adapt(event)
+            for effect in self._input_adapter.adapt(event)
         ]
-        return await self._pipeline.submit_batch(perceived)
+        return await self._pipeline.submit_batch(effects)
 
-    async def submit(
-        self, event: PerceivedEvent | StateUpdate
-    ) -> TurnResult | None:
-        """提交已经构造好的中性信号。"""
+    async def submit(self, event: object) -> TurnResult | None:
+        """提交已经构造好的外部信号；节点操作使用 Effect。"""
         return await self._pipeline.submit(event)
 
-    async def submit_batch(
-        self, events: list[PerceivedEvent | StateUpdate]
-    ) -> list[TurnResult | None]:
-        """提交已经构造好的中性信号批次。"""
+    async def submit_batch(self, events: list[object]) -> list[TurnResult | None]:
+        """提交已经构造好的外部信号批次。"""
         return await self._pipeline.submit_batch(events)
 
     async def perceive_role(
@@ -153,13 +162,42 @@ class GameSession:
             meta=meta,
         )
 
-    async def open_role(self, card: RoleCard) -> RoleView:
-        """打开角色并返回只读视图。"""
-        return await self._pipeline.open_role(card)
+    def set_default_activation_strategy(
+        self, strategy: ActivationStrategy | None
+    ) -> ActivationStrategy | None:
+        """设置未覆盖角色使用的默认激活策略，返回旧策略。"""
+        return self._pipeline.set_default_activation_strategy(strategy)
 
-    async def close_role(self, role_id: str, reason: str = "") -> None:
-        """关闭角色并归档。"""
-        await self._pipeline.close_role(role_id, reason)
+    def set_role_activation_strategy(
+        self, role_id: str, strategy: ActivationStrategy | None
+    ) -> ActivationStrategy | None:
+        """为单个角色绑定激活策略；None 清除覆盖并回退默认。"""
+        return self._pipeline.set_role_activation_strategy(role_id, strategy)
+
+    async def open_role(
+        self,
+        card: RoleCard,
+        *,
+        configs: dict | None = None,
+    ) -> RoleView:
+        """打开角色并返回只读视图；configs 是可选开放配置袋。"""
+        return await self._pipeline.open_role(card, configs=configs)
+
+    async def close_role(
+        self,
+        role_id: str,
+        reason: str = "",
+        *,
+        drain: bool = True,
+        drain_timeout: float | None = 30.0,
+    ) -> None:
+        """关闭角色并归档；默认先 drain 活跃 Turn。"""
+        await self._pipeline.close_role(
+            role_id,
+            reason,
+            drain=drain,
+            drain_timeout=drain_timeout,
+        )
 
     async def cancel_role(self, role_id: str, reason: str = "canceled") -> None:
         """取消角色当前工作。"""
@@ -168,6 +206,10 @@ class GameSession:
     async def deliver_effect(self, effect: Effect) -> EffectReceipt:
         """通过唯一效果入口改变节点状态。"""
         return await self._pipeline.deliver_effect(effect)
+
+    def update_role_card(self, role_id: str, updates: dict) -> tuple[str, ...] | None:
+        """通过目标节点的卡更新入口提交管理性更新。"""
+        return self._pipeline.update_role_card(role_id, updates)
 
     async def update_edge(
         self,
@@ -179,14 +221,37 @@ class GameSession:
         """增删纯通道边；config=None 表示删除。"""
         await self._pipeline.update_edge(source_id, target_id, config, reason)
 
+    def enable_channel_permissions(
+        self, permissions: dict[tuple[str, str], dict] | None = None
+    ) -> None:
+        """在已安装的通道路由上启用或替换整张权限表。"""
+        self._pipeline.enable_channel_permissions(permissions)
+
+    def direct_speech(self, turn_id: str, targets: Iterable[str]) -> None:
+        """标记一个回合的定向受众。"""
+        self._pipeline.direct_speech(turn_id, targets)
+
+    def clear_direct_speech(self, turn_id: str) -> None:
+        """清除一个回合的定向受众。"""
+        self._pipeline.clear_direct_speech(turn_id)
+
+    def set_channel_permission(
+        self, source_id: str, target_id: str, data: dict | None
+    ) -> None:
+        """设置一条通道权限。"""
+        self._pipeline.set_channel_permission(source_id, target_id, data)
+
+    def remove_channel_permission(
+        self, source_id: str, target_id: str
+    ) -> None:
+        """删除一条通道权限。"""
+        self._pipeline.remove_channel_permission(source_id, target_id)
+
     async def wait_idle(self) -> None:
         """等待当前会话的对话工作结束。"""
         await self._pipeline.wait_idle()
 
-    def update_role_card(self, role_id: str, updates: dict) -> tuple[str, ...] | None:
-        """通过角色域统一提交卡更新。"""
-        return self._pipeline.update_role_card(role_id, updates)
-
+    # -- 只读查询 --------------------------------------------------------
     def get_role_view(self, role_id: str) -> RoleView | None:
         """返回角色只读视图。"""
         return self._pipeline.get_role_view(role_id)
@@ -202,7 +267,7 @@ class GameSession:
         return self._pipeline.list_role_ids()
 
     @property
-    def records(self) -> RecordStore:
+    def records(self) -> StoreProtocol:
         """返回会话记录存储，供宿主与插件读取。"""
         return self._pipeline.records
 
@@ -210,10 +275,15 @@ class GameSession:
         """读取角色权威记录流。"""
         return self._pipeline.get_role_records(role_id)
 
+    def routing_snapshot(self) -> dict:
+        """返回通道路由的只读快照。"""
+        return self._pipeline.routing_snapshot()
+
     def snapshot(self) -> dict:
         """返回会话观测快照。"""
         return self._pipeline.snapshot()
 
+    # -- 游戏状态导入导出 ------------------------------------------------
     def export_game_state(self) -> dict:
         """导出游戏侧状态；未配置状态端口时明确报错。"""
         if self._state_port is None:

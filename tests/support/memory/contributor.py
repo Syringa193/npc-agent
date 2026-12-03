@@ -3,31 +3,24 @@
 渲染前同步尚未处理的历史和事件，再按信任、证据、承诺决定秘密是否透露。
 普通记忆排除 secret，并按有效重要度、新近度、实体重合、置信度和 audience
 排序；摘要由 retrieval 生成，contributor 只负责检索结果与秘密的上下文渲染，
-角色状态渲染由 context.state 负责。
+角色状态渲染由 context.render 负责。
 """
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from typing import Any
 
-from conversation.role.protocols import ContextContributor, ContextRolePort
-from conversation.role.types import GameView, Message, StabilityTier
+from conversation.role.protocols import (
+    ContextContributor,
+    ContextRolePort,
+)
+from conversation.role.types import Message, StabilityTier, trigger_text
 
-from .records import MemoryRecord, SecretRecord
+from .records import SecretRecord
 from .retrieval import query_text, score_record
 from .store import MemoryStore
 from .sync import sync_store
-
-
-def _trigger_text(payload: dict[str, Any]) -> str:
-    """优先渲染默认 text/goal 字段，其余开放字段序列化为 JSON。"""
-    for key in ("text", "goal"):
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
 
 _SOURCE_LABELS = {
     "witnessed": "亲眼",
@@ -52,10 +45,15 @@ def _trust(view: dict[str, Any], target: str) -> float:
 
 
 class MemoryContributor(ContextContributor):
-    """把长期记忆与秘密门控结果渲染成稳定的系统上下文。"""
+    """把长期记忆与秘密门控结果渲染成每轮可变的系统上下文。
+
+    检索与秘密门控依赖当前 trigger 与游戏视图，必须排在历史之后；稳定摘要
+    若需要进入前缀缓存，应由独立的 SLOW contributor 提供。
+    """
 
     source = "long_term_memory"
-    tier = StabilityTier.SLOW
+    tier = StabilityTier.VOLATILE
+    order = 20
 
     def __init__(
         self,
@@ -72,20 +70,18 @@ class MemoryContributor(ContextContributor):
         self._max_chars = max_chars
         self._include_dialogue = include_dialogue
         self._view_provider = view_provider or (lambda role_id: {})
-        self.last_selected: dict[str, tuple[MemoryRecord, ...]] = {}
 
     def render(
         self,
         role: ContextRolePort,
         trigger: dict[str, Any],
-        game_view: GameView | None,
     ) -> list[Message]:
         """同步新记忆后渲染秘密与检索结果。"""
         view = self._view_provider(role.id)
         sync_store(self._store, role.id, list(role.history_snapshot()), view)
         lines: list[str] = []
         self._render_secrets(role.id, view, lines)
-        self._render_memories(role, _trigger_text(trigger), view, lines)
+        self._render_memories(role, trigger_text(trigger), view, lines)
         if not lines:
             return []
         return [Message("system", "\n".join(lines)[: self._max_chars])]
@@ -127,12 +123,10 @@ class MemoryContributor(ContextContributor):
         view: dict,
         lines: list[str],
     ) -> None:
-        """检索并渲染当前角色可见的长期记忆，同时记录本次选择供观测。
+        """检索并渲染当前角色可见的长期记忆。
 
-        先排除秘密、已衰减记录和 audience 不相交记录，再按查询/实体/目标打分；
-        last_selected 只是观测快照，不参与记忆权威状态或后续去重。
+        先排除秘密、已衰减记录和 audience 不相交记录，再按查询/实体/目标打分。
         """
-        self.last_selected[role.id] = ()
         current_index = float(view.get("time_index", 0.0))
         present = set(view.get("present_roles") or ())
         records = [
@@ -173,7 +167,6 @@ class MemoryContributor(ContextContributor):
             reverse=True,
         )
         selected = [record for _, record in ranked[: self._max_records]]
-        self.last_selected[role.id] = tuple(selected)
         if not selected:
             return
         lines.append("[你记得]")

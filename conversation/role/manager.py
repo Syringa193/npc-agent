@@ -1,50 +1,59 @@
-"""角色域门面：角色目录、生命周期、记录重放与统一读写。
+"""角色域门面：目录、生命周期、记录读取与统一写入口。
 
-角色状态是记录流的投影；打开时按顺序重放 rolecard_update、role_state_update、
-role_update、msg_append 与 msg_delete。所有写入口先追加记录再修改内存，关闭只释放
-资源，不再保存独立历史快照。
+RoleStore 拥有角色记录的加载、重放与提交；Manager 只维护活动角色目录、调用
+Role 的字段事务并返回只读视图。card 与 history 固定，configs 是开放配置袋；
+关闭角色只释放活动对象，不额外落盘。
 """
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Callable
-from dataclasses import asdict
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
-from conversation.role.hooks import RoleHooks
-
+from .hooks import RoleHooks
 from .role import Role
-from .types import HistoryEntry, RoleCard, RolePatch, RoleUpdate
+from .types import (
+    HistoryEntry,
+    RoleCard,
+    RolePatch,
+    RoleViewOptions,
+    RoleState,
+    RoleUpdateError,
+)
 
 if TYPE_CHECKING:
-    from conversation.role.protocols import AgentTurnHost, RoleHooksStack
-    from conversation.role.services import RoleServices
+    from conversation.role.protocols import (
+        AgentTurnHost,
+        RoleHooksPort,
+        RoleStoreProtocol,
+        SayDeltaPort,
+    )
     from conversation.role.types import (
         AgentTurnOutcome,
         Record,
-        RecordStore,
         RoleView,
         TurnToken,
     )
 
+RoleFactory = Callable[[RoleState, "RoleHooksPort"], Role]
+
 
 class RoleManager:
-    """角色域门面：管理角色目录、生命周期、记录重放与统一收发。"""
+    """角色域唯一门面：目录、生命周期、读取与写入口。"""
 
     def __init__(
         self,
-        records: RecordStore,
+        role_store: "RoleStoreProtocol",
         *,
-        services_factory: Callable[[str], RoleServices] | None = None,
-        hooks_factory: Callable[[RoleHooksStack | None], RoleHooksStack] | None = None,
+        role_factory: RoleFactory,
+        hooks: "RoleHooksPort | None" = None,
     ) -> None:
-        """绑定记录端口、可选服务工厂与角色钩子工厂。"""
-        self._records = records
-        self._services_factory = services_factory
-        self._hooks_factory = hooks_factory or (lambda parent: RoleHooks(parent=parent))
+        """绑定角色仓储、角色构造器与可替换的共享角色钩子。"""
+        self._role_store = role_store
+        self._role_factory = role_factory
         self._roles: dict[str, Role] = {}
-        self.global_hooks = self._hooks_factory(None)
+        self.hooks = hooks if hooks is not None else RoleHooks()
 
     def has(self, role_id: str) -> bool:
         """判断角色是否已打开。"""
@@ -53,16 +62,6 @@ class RoleManager:
     def ids(self) -> tuple[str, ...]:
         """返回所有已打开角色的 id。"""
         return tuple(self._roles)
-
-    def new_hooks(self) -> RoleHooksStack:
-        """创建绑定全局 parent 的角色钩子栈。"""
-        return self._hooks_factory(self.global_hooks)
-
-    def set_services_factory(
-        self, factory: Callable[[str], RoleServices] | None
-    ) -> None:
-        """替换服务工厂；只影响之后新打开的角色。"""
-        self._services_factory = factory
 
     def _require(self, role_id: str) -> Role:
         """取得已打开角色；不存在时抛出 KeyError。"""
@@ -78,123 +77,92 @@ class RoleManager:
         token: TurnToken,
         role_runtime: AgentTurnHost,
         message_role: str = "system",
+        *,
+        history_exclude_seq: int = 0,
+        say_stream: SayDeltaPort | None = None,
     ) -> AgentTurnOutcome:
-        """通过目标角色执行一个回合。"""
+        """通过目标角色执行一个回合；排除当前触发观察并转发台词投影端口。"""
         return await self._require(role_id).run_turn(
-            trigger, token, role_runtime, message_role
-        )
-
-    def record_observation(self, role_id: str, entry: HistoryEntry) -> None:
-        """通过目标角色记录并持久化一条观察。"""
-        role = self._roles.get(role_id)
-        if role is not None:
-            role.record_observation(entry)
-
-    def update_card(self, role_id: str, updates: dict) -> tuple[str, ...] | None:
-        """通过统一补丁更新角色卡；不存在时返回 None。"""
-        role = self._roles.get(role_id)
-        if role is None:
-            return None
-        before = role.card
-        role.apply(RolePatch(updates=(RoleUpdate("update_card", updates),)))
-        after = role.card
-        return tuple(
-            key
-            for key in updates
-            if key in {
-                "name",
-                "persona",
-                "goals",
-                "secrets",
-                "fallback_lines",
-                "data",
-                "context_config",
-                "tool_config",
-                "plugin_config",
-            }
-            and getattr(before, key) != getattr(after, key)
+            trigger,
+            token,
+            role_runtime,
+            message_role,
+            history_exclude_seq=history_exclude_seq,
+            say_stream=say_stream,
         )
 
     def apply(self, role_id: str, patch: RolePatch) -> RolePatch:
-        """通过目标角色原子应用补丁，并返回实际历史序号。"""
-        return self._require(role_id).apply(patch)
-
-    def view(self, role_id: str) -> RoleView | None:
-        """返回一个角色的只读视图；不存在时返回 None。"""
+        """通过唯一写入口提交字段补丁；角色不存在时明确拒绝。"""
         role = self._roles.get(role_id)
-        return role.view() if role is not None else None
+        if role is None:
+            raise RoleUpdateError(f"角色不存在: {role_id}")
+        return role.apply_patch(patch)
 
-    def views(self) -> list[RoleView]:
-        """返回所有已打开角色的只读视图。"""
-        return [role.view() for role in self._roles.values()]
-
-    def history(
-        self, role_id: str, limit: int | None = None
-    ) -> tuple[HistoryEntry, ...] | None:
-        """返回一个角色的中立历史投影；不存在时返回 None。"""
+    def view(
+        self, role_id: str, options: RoleViewOptions | None = None
+    ) -> "RoleView | None":
+        """返回角色只读快照；读取范围统一由 RoleViewOptions 描述。"""
         role = self._roles.get(role_id)
-        return role.history_snapshot(limit) if role is not None else None
+        if role is None:
+            return None
+        base = role.view()
+        if options is None:
+            return base
+        history = base.history
+        if options.include_history:
+            history = tuple(
+                entry
+                for entry in role.history_snapshot(options.history_limit)
+                if entry.seq > options.history_after_seq
+            )
+        records: tuple[Record, ...] = ()
+        if options.include_records:
+            records = tuple(
+                record
+                for record in self._role_store.records(role_id)
+                if (
+                    record.seq > options.record_after_seq
+                    and (
+                        options.record_kinds is None
+                        or record.kind in options.record_kinds
+                    )
+                )
+            )
+            if options.record_limit is not None:
+                records = records[: options.record_limit]
+        return replace(base, history=history, records=records)
 
     def records(self, role_id: str) -> list["Record"]:
-        """返回属于一个角色的全部权威记录。"""
-        return [
-            record
-            for record in self._records.read()
-            if self._belongs(record, role_id)
-        ]
+        """返回角色全部权威记录，包含已关闭角色；供审计与存档读取。"""
+        return self._role_store.records(role_id)
 
-    def last_seq(self, role_id: str) -> int:
-        """返回角色当前知识序号；不存在时返回 0。"""
-        role = self._roles.get(role_id)
-        return role.last_seq if role is not None else 0
-
-    def open(self, card: RoleCard) -> RoleView:
-        """按记录流重建角色；同一角色重复打开返回当前视图。"""
+    def open(
+        self,
+        card: RoleCard,
+        *,
+        configs: dict[str, Any] | None = None,
+    ) -> "RoleView":
+        """从 RoleStore 加载角色状态并登记活动角色。"""
         role_id = card.id
-        if role_id not in self._roles:
-            records = self._records.read()
-            if not any(self._belongs(record, role_id) for record in records):
-                self._records.append(
-                    "role_opened",
-                    {"role_id": role_id, "card": asdict(card), "state": {}},
-                )
-                records = self._records.read()
-            role = Role(card)
-            if self._services_factory is not None:
-                role.attach_services(self._services_factory(role_id))
-            for record in records:
-                if self._belongs(record, role_id):
-                    self._replay(role, record)
-            self._roles[role_id] = role
-        return self._roles[role_id].view()
+        existing = self._roles.get(role_id)
+        if existing is not None:
+            return existing.view()
+        state = self._role_store.load(role_id, card, configs or {})
+        role = self._role_factory(state, self.hooks)
+        self._roles[role_id] = role
+        return role.view()
 
     def close(self, role_id: str) -> bool:
         """移除角色；所有变更已在写入时提交，关闭不额外落盘。"""
         return self._roles.pop(role_id, None) is not None
 
-    @staticmethod
-    def _belongs(record: "Record", role_id: str) -> bool:
-        """判断记录是否属于指定角色。"""
-        return isinstance(record.data, dict) and record.data.get("role_id") == role_id
-
-    @staticmethod
-    def _replay(role: Role, record: "Record") -> None:
-        """把权威快照与消息记录折叠进角色投影，不重放更新 handler。"""
-        data = record.data
-        if record.kind in {"role_opened", "role_snapshot"}:
-            role.restore_snapshot(
-                RoleCard(**copy.deepcopy(data["card"])),
-                copy.deepcopy(data["state"]),
-            )
-        elif record.kind == "msg_append":
-            raw = copy.deepcopy(data["entry"])
-            raw["record_id"] = str(record.seq)
-            role.apply(
-                RolePatch(history=(HistoryEntry(**raw),)),
-                persist=False,
-            )
-        elif record.kind == "msg_delete":
-            role.delete_history(
-                record_id=str(data.get("record_id", "")),
-                seq=int(data.get("seq", 0)),
-            )
+    def rebuild_history(self, role_id: str) -> tuple[HistoryEntry, ...]:
+        """从 RoleStore 重放历史并恢复当前角色的内存投影。"""
+        role = self._require(role_id)
+        state = self._role_store.load(
+            role_id,
+            role.card,
+            role.configs,
+            ensure_open=False,
+        )
+        return role.restore_history(state.history, last_seq=state.last_seq)

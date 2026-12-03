@@ -10,7 +10,6 @@ from typing import Any
 from conversation.role.types import RoleCard
 from conversation.types import Activation
 
-PROJECT_VERSION = 2
 PROFILE_NAMES = ("speech", "reactive", "causal", "full")
 PROJECT_MODES = ("game", "narrative")
 
@@ -51,17 +50,24 @@ class RoleSpec:
     plugin_config: dict[str, Any] = field(default_factory=dict)
 
     def to_card(self) -> RoleCard:
-        """转换为框架角色卡；剧情秘密统一由事实台账管理。"""
+        """转换为框架角色内容卡；剧情秘密统一由事实台账管理。"""
         return RoleCard(
             id=self.id,
             name=self.name or self.id,
             persona=self.persona,
             data=copy.deepcopy(self.data),
             goals=self.goals,
-            context_config=copy.deepcopy(self.context),
-            tool_config=copy.deepcopy(self.tools),
-            plugin_config=copy.deepcopy(self.plugin_config),
         )
+
+    def to_config(self) -> dict[str, Any]:
+        """转换为框架角色的开放 configs 配置袋。"""
+        return {
+            "configs": {
+                "context": copy.deepcopy(self.context),
+                "tool": copy.deepcopy(self.tools),
+                "plugin": copy.deepcopy(self.plugin_config),
+            }
+        }
 
 
 @dataclass(frozen=True)
@@ -142,9 +148,6 @@ class StudioProject:
     def from_dict(cls, data: dict[str, Any]) -> "StudioProject":
         """校验并构造项目；错误信息面向配置文件使用者。"""
         root = _dict(data, "project")
-        version = int(root.get("version", PROJECT_VERSION))
-        if version != PROJECT_VERSION:
-            raise ValueError(f"不支持的项目版本: {version}")
         name = _text(root.get("name"), "project.name")
         if not name:
             raise ValueError("project.name 不能为空")
@@ -214,7 +217,6 @@ class StudioProject:
     def to_dict(self) -> dict[str, Any]:
         """导出为可编辑的 JSON 兼容字典。"""
         return {
-            "version": PROJECT_VERSION,
             "name": self.name,
             "mode": self.mode,
             "profile": self.profile,

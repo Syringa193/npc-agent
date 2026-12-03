@@ -9,12 +9,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from conversation.event_stream import EventStream
-from conversation.scheduler.scheduler import Scheduler
 from conversation.turn_events import HistoryCommitted, TurnAborted
-from conversation.types import Effect, EffectDrop
+from conversation.types import Effect, EffectDrop, EventStream
 
 if TYPE_CHECKING:
+    from conversation.scheduler.scheduler import Scheduler
     from conversation.types import AdmissionTicket
 
 
@@ -64,6 +63,20 @@ class CausalGuard:
         self._dependencies.setdefault(origin, set()).update(dependencies)
         return effect
 
+    def _reaches(self, start: str, target: str) -> bool:
+        """判断依赖图中是否已存在 start 到 target 的路径。"""
+        pending = [start]
+        seen: set[str] = set()
+        while pending:
+            current = pending.pop()
+            if current == target:
+                return True
+            if current in seen:
+                continue
+            seen.add(current)
+            pending.extend(self._dependencies.get(current, ()))
+        return False
+
     def commit(self, turn_id: str) -> None:
         """移除已提交回合及其依赖边，避免侧表无限增长。"""
         self._failed.discard(turn_id)
@@ -82,20 +95,6 @@ class CausalGuard:
             "dependencies": len(self._dependencies),
             "failed": len(self._failed),
         }
-
-    def _reaches(self, start: str, target: str) -> bool:
-        """判断依赖图中是否已存在 start 到 target 的路径。"""
-        pending = [start]
-        seen: set[str] = set()
-        while pending:
-            current = pending.pop()
-            if current == target:
-                return True
-            if current in seen:
-                continue
-            seen.add(current)
-            pending.extend(self._dependencies.get(current, ()))
-        return False
 
 
 class CausalPolicy:
@@ -174,18 +173,8 @@ def _dependencies(meta: dict[str, Any]) -> tuple[str, ...]:
     return tuple(raw)
 
 
-def install_causal(api: Any) -> None:
-    """安装因果 READY、环防护与提交后唤醒。"""
-    policy = CausalPolicy(wake=api.views.scheduler.wake)
-    api.on_event(HistoryCommitted, policy.on_history_committed)
-    api.on_event(TurnAborted, policy.on_turn_aborted)
-    api.register_route_middleware(policy.route)
-    api.register_scheduler_readiness(policy.is_ready)
-
-
 __all__ = [
     "CausalGuard",
     "CausalPolicy",
     "CausalRule",
-    "install_causal",
 ]

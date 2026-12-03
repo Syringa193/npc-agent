@@ -7,7 +7,7 @@ RoleRuntime 准入账本内。
 
 from __future__ import annotations
 
-from conversation.graph.edges import Edge, EdgeSet
+from .edges import Edge, EdgeSet
 
 
 class GraphTopology:
@@ -20,7 +20,7 @@ class GraphTopology:
         members: set[str] | None = None,
     ) -> None:
         """用可选初始边与成员创建拓扑。"""
-        self.edges = edges or EdgeSet()
+        self.edges = edges if edges is not None else EdgeSet()
         self._members: set[str] = set(members or ())
 
     # -- 成员 ------------------------------------------------------------
@@ -46,24 +46,40 @@ class GraphTopology:
         return self.edges.edge(source_id, target_id)
 
     def out_edges(self, source_id: str) -> list[Edge]:
-        """展开通配边，并排除 source 自身与不在拓扑成员中的目标。"""
+        """展开通配边，并让精确边覆盖通配策略；过滤自环与未知成员。"""
+        exact: list[Edge] = []
+        wildcard: Edge | None = None
+        for edge in self.edges.edges_from(source_id):
+            if edge.target_id == "*":
+                wildcard = edge
+            elif edge.target_id in self._members and edge.target_id != source_id:
+                exact.append(edge)
         expanded: list[Edge] = []
         seen: set[str] = set()
-        for edge in self.edges.edges_from(source_id):
-            candidates = (
-                sorted(self._members)
-                if edge.target_id == "*"
-                else (edge.target_id,)
+        for edge in exact:
+            if edge.target_id in seen:
+                continue
+            seen.add(edge.target_id)
+            expanded.append(
+                Edge(
+                    source_id,
+                    edge.target_id,
+                    policy=edge.policy,
+                    transform=edge.transform,
+                )
             )
-            for target in candidates:
-                if (
-                    target == source_id
-                    or target in seen
-                    or target not in self._members
-                ):
+        if wildcard is not None:
+            for target in sorted(self._members):
+                if target == source_id or target in seen:
                     continue
-                seen.add(target)
-                expanded.append(Edge(source_id, target))
+                expanded.append(
+                    Edge(
+                        source_id,
+                        target,
+                        policy=wildcard.policy,
+                        transform=wildcard.transform,
+                    )
+                )
         return expanded
 
     def snapshot(self) -> dict:
