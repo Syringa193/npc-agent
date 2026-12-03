@@ -1,7 +1,8 @@
 """Studio 独立运行时：装配现有框架并增加项目编辑、追踪与回放。
 
 Studio 不修改对话核心；它拥有 GameSession、provider、事件订阅和角色存储，负责
-把项目配置映射为框架装配，并把运行事实转换为 UI 可消费的快照。
+把项目配置映射为框架装配，并把运行事实转换为 UI 可消费的快照。所有写操作共用
+一把 mutation 锁，避免 HTTP 并发请求在会话重建与提交之间交错。
 """
 
 from __future__ import annotations
@@ -10,54 +11,36 @@ import asyncio
 import copy
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from conversation.role.store.record_store import JsonRecordStore, MemoryRecordStore
 from conversation.role.types import to_jsonable
 from conversation.types import Activation
-from inbound.adapters import BroadcastAdapter, EngineEvent
-from pipeline import GameSession, build_game_session
-from pipeline.channels import ChannelPlan, apply_channel_plan
+from inbound.adapters import EngineEvent
+from pipeline import GameSession
+from studio.assembly import build_assembly
 from studio.game import StudioAdapter
-from studio.context import build_context_builder
+from studio.ledger import FactLedger
 from studio.profiles import ProfileDefinition, get_profile, profile_catalog
 from studio.project import (
-    FactSpec,
     StudioProject,
     load_project,
     parse_activation,
     save_project,
 )
-from studio.providers import build_provider
+from studio.records import StudioRecorder, SubmissionRecord
 
-
-@dataclass(frozen=True)
-class SubmissionRecord:
-    """一次 Studio 输入的可观测提交摘要。"""
-
-    id: str
-    audience: str
-    text: str
-    status: str
-    result_count: int
-    event_count: int
-    output_count: int
-    created_at: float
-
-    def to_dict(self) -> dict[str, Any]:
-        """导出提交摘要。"""
-        return {
-            "id": self.id,
-            "audience": self.audience,
-            "text": self.text,
-            "status": self.status,
-            "result_count": self.result_count,
-            "event_count": self.event_count,
-            "output_count": self.output_count,
-            "created_at": self.created_at,
-        }
+_OUTPUT_WINDOW = 500
+_SUBMISSION_WINDOW = 100
+_CONTENT_FIELDS = ("name", "persona", "goals", "data")
+_CONFIG_FIELDS = {
+    "context": "context",
+    "tools": "tool",
+    "plugin_config": "plugin",
+}
+_DICT_FIELDS = ("data", "context", "tools", "plugin_config")
 
 
 class StudioRuntime:
@@ -78,20 +61,20 @@ class StudioRuntime:
         self._initial_project = project
         self._project = project
         self._profile: ProfileDefinition = get_profile(project.profile)
-        self._facts: dict[str, FactSpec] = project.fact_map()
-        self._known_by = {fact.id: set(fact.known_by) for fact in project.facts}
-        self._submissions: list[SubmissionRecord] = []
-        self._lock = asyncio.Lock()
         self._store = (
             JsonRecordStore(Path(save_dir) / "records.jsonl")
             if save_dir is not None
             else MemoryRecordStore()
         )
-        self._rebuild_derived_state()
+        self._recorder = StudioRecorder(self._store)
+        self._ledger = FactLedger.from_project(project)
+        self._dirty = False
+        self._lock = asyncio.Lock()
         self._project_path = Path(project_path) if project_path is not None else None
         self._session: GameSession | None = None
         self._adapter: StudioAdapter | None = None
         self._provider: Any = None
+        self._replay()
 
     @property
     def project(self) -> StudioProject:
@@ -108,53 +91,39 @@ class StudioRuntime:
         """表示底层会话是否已启动。"""
         return self._session is not None
 
-    def _rebuild_derived_state(self) -> None:
-        """从记录重建提交摘要、输出与事实知识台账。"""
-        records = self._store.read()
-        completed = {
-            str(record.data.get("id")): record.data
-            for record in records
-            if record.kind == "submission_completed"
-        }
-        submissions = []
-        for record in records:
-            if record.kind != "submission_started":
-                continue
-            data = record.data
-            done = completed.get(str(data.get("id")), {})
-            submissions.append(
-                SubmissionRecord(
-                    id=str(data.get("id", "")),
-                    audience=str(data.get("audience", "")),
-                    text=str(data.get("text", "")),
-                    status=str(done.get("status", "submitted")),
-                    result_count=int(done.get("result_count", 0)),
-                    event_count=int(done.get("event_count", 0)),
-                    output_count=int(done.get("output_count", 0)),
-                    created_at=float(data.get("created_at", 0.0)),
-                )
-            )
-        self._submissions = submissions
-        for record in records:
-            if record.kind != "input_received":
-                continue
-            data = record.data
-            role_id = data.get("target_id")
-            payload = data.get("data")
-            if not isinstance(role_id, str) or not isinstance(payload, dict):
-                continue
-            for fact_id in payload.get("revealed_facts", ()):
-                if fact_id in self._facts:
-                    self._known_by.setdefault(str(fact_id), set()).add(role_id)
+    def _replay(self) -> None:
+        """从记录重放提交摘要与事实揭示。"""
+        for fact_id, holders in self._recorder.rebuild():
+            self._ledger.apply(fact_id, holders)
 
     async def start(self) -> None:
         """装配并打开项目中的全部角色。"""
-        if self._session is not None:
-            return
-        await self._build_session()
+        async with self._lock:
+            if self._session is None:
+                await self._start_unlocked()
 
     async def stop(self) -> None:
-        """停止当前会话并撤销事件订阅，失败时也释放运行时句柄。"""
+        """停止当前会话并释放运行时句柄；停止失败也回到停止态。"""
+        async with self._lock:
+            await self._stop_unlocked()
+
+    async def _start_unlocked(
+        self, previous_state: dict[str, Any] | None = None
+    ) -> None:
+        """创建并启动会话；调用方必须持有 mutation 锁。"""
+        assembly = await build_assembly(
+            self._project,
+            self._profile,
+            self._ledger,
+            self._store,
+            previous_state=previous_state,
+        )
+        self._adapter = assembly.adapter
+        self._provider = assembly.provider
+        self._session = assembly.session
+
+    async def _stop_unlocked(self) -> None:
+        """停止当前会话；调用方必须持有 mutation 锁。"""
         session = self._session
         if session is None:
             return
@@ -163,102 +132,36 @@ class StudioRuntime:
         finally:
             self._session = None
 
-    async def _build_session(self, previous_state: dict[str, Any] | None = None) -> None:
-        """创建新会话；失败时保证已创建资源被清理。"""
-        adapter = StudioAdapter(self._project.state, self._project.role_views)
-        if previous_state is not None:
-            adapter.import_state(previous_state)
-        action_records = [
-            record.data
-            for record in self._store.read(kind="action_result")
-        ]
-        if action_records:
-            adapter.restore_outputs(action_records)
-        provider = build_provider(
-            self._project.provider,
-            speech_only=self._profile.speech_only,
-        )
-        channels = ChannelPlan()
-        for channel in self._project.channels:
-            channels.add(channel.source, channel.target, **channel.config)
-        builder = build_context_builder(
-            self._project,
-            self._profile,
-            self._facts,
-            self._known_by,
-        )
-        resolver = BroadcastAdapter(
-            lambda event: [event.audience] if event.audience else []
-        )
-        session = build_game_session(
-            adapter=adapter,
-            input_adapter=resolver,
-            llm_provider=provider,
-            context_builder=builder,
-            record_store=self._store,
-            preset=self._profile.preset,
-            channel_permissions=channels.permissions,
-            **self._profile.override_dict(),
-        )
-        self._adapter = adapter
-        self._provider = provider
-        self._session = session
-        try:
-            await session.start()
-            await apply_channel_plan(session, channels)
-            for role in self._project.roles:
-                await session.open_role(role.to_card(), **role.to_config())
-        except Exception:
-            self._session = None
-            await session.stop()
-            raise
-
-    def _record_events(self, after_seq: int = 0) -> list[dict[str, Any]]:
-        """把记录流投影为 UI 可消费的事件快照。"""
-        records = self._store.read(after_seq=after_seq)
-        if len(records) > 2000:
-            records = records[-2000:]
-        return [
-            {
-                "sequence": record.seq,
-                "name": record.kind,
-                "type": record.kind,
-                "data": to_jsonable(record.data),
-            }
-            for record in records
-        ]
-
     async def reset(self) -> None:
         """恢复初始世界与知识状态，并清空追踪和输出。"""
-        await self.stop()
-        self._clear_store()
-        self._project = replace(
-            self._project,
-            state=copy.deepcopy(self._initial_project.state),
-            role_views=copy.deepcopy(self._initial_project.role_views),
-        )
-        self._known_by = {
-            fact.id: set(fact.known_by) for fact in self._project.facts
-        }
-        self._submissions.clear()
-        self._adapter = None
-        await self.start()
-        self._submissions.clear()
-
-    def _clear_store(self) -> None:
-        """清空角色历史存储。"""
-        if isinstance(self._store, MemoryRecordStore):
+        async with self._lock:
+            await self._stop_unlocked()
             self._store.clear()
-            return
-        self._store.clear()
+            self._recorder.reset()
+            self._ledger = FactLedger.from_project(self._project)
+            self._project = replace(
+                self._project,
+                state=copy.deepcopy(self._initial_project.state),
+                role_views=copy.deepcopy(self._initial_project.role_views),
+            )
+            self._adapter = None
+            self._provider = None
+            await self._start_unlocked()
 
     async def set_profile(self, profile: str) -> None:
         """切换策略模板并保留当前世界、历史与输出。"""
         selected = get_profile(profile)
-        await self.stop()
-        self._profile = selected
-        self._project = replace(self._project, profile=selected.name)
-        await self._build_session(self._adapter.export_state() if self._adapter else None)
+        async with self._lock:
+            await self._stop_unlocked()
+            previous = (
+                self._adapter.export_state()
+                if self._adapter is not None
+                else None
+            )
+            self._profile = selected
+            self._project = replace(self._project, profile=selected.name)
+            self._dirty = True
+            await self._start_unlocked(previous_state=previous)
 
     async def submit(
         self,
@@ -272,19 +175,18 @@ class StudioRuntime:
         wait: bool = True,
     ) -> dict[str, Any]:
         """向一个或全部角色提交输入，并返回本次事件切片。"""
-        mode = parse_activation(activation)
-        targets = self._targets(audience)
-        return await self._submit_targets(
-            targets,
-            text,
-            audience=audience,
-            message_role=message_role,
-            source_id=source_id,
-            activation=mode,
-            reveals=reveals,
-            payload={"text": text},
-            wait=wait,
-        )
+        async with self._lock:
+            return await self._submit_targets(
+                self._targets(audience),
+                text,
+                audience=audience,
+                message_role=message_role,
+                source_id=source_id,
+                activation=parse_activation(activation),
+                reveals=reveals,
+                payload={"text": text},
+                wait=wait,
+            )
 
     async def _submit_targets(
         self,
@@ -299,69 +201,64 @@ class StudioRuntime:
         payload: dict[str, Any],
         wait: bool,
     ) -> dict[str, Any]:
-        """串行提交目标列表并收集对应事件窗口。"""
+        """串行提交目标列表并收集对应事件窗口；调用方必须持有 mutation 锁。"""
         if self._session is None:
             raise RuntimeError("Studio 会话尚未启动")
         if not text:
             raise ValueError("输入文本不能为空")
-        self._reveal(reveals)
-        async with self._lock:
-            submission_id = uuid.uuid4().hex
-            created_at = time.time()
-            existing = self._store.read()
-            start_sequence = existing[-1].seq if existing else 0
-            self._store.append(
-                "submission_started",
-                {
-                    "id": submission_id,
-                    "audience": audience,
-                    "text": text,
-                    "created_at": created_at,
-                },
+        if message_role not in {"user", "system"}:
+            raise ValueError("message_role 必须是 user 或 system")
+        if not source_id:
+            raise ValueError("source_id 不能为空")
+        start_sequence = self._recorder.latest_seq()
+        for fact_id in reveals:
+            added = self._ledger.reveal(fact_id)
+            if added:
+                self._recorder.reveal(fact_id, added)
+        submission_id = uuid.uuid4().hex
+        created_at = time.time()
+        self._recorder.submission_started(
+            submission_id, audience, text, created_at
+        )
+        output_start = len(self._adapter.outputs) if self._adapter else 0
+        event_payload = copy.deepcopy(payload)
+        event_payload["text"] = text
+        event_payload["revealed_facts"] = list(reveals)
+        events = [
+            EngineEvent(
+                source_id=source_id,
+                audience=target,
+                payload=copy.deepcopy(event_payload),
+                message_role=message_role,
+                activation=activation,
+                meta={"studio_submission_id": submission_id},
             )
-            output_start = len(self._adapter.outputs) if self._adapter else 0
-            event_payload = copy.deepcopy(payload)
-            event_payload["text"] = text
-            event_payload["revealed_facts"] = list(reveals)
-            events = [
-                EngineEvent(
-                    source_id=source_id,
-                    audience=target,
-                    payload=copy.deepcopy(event_payload),
-                    message_role=message_role,
-                    activation=activation,
-                    meta={"studio_submission_id": submission_id},
-                )
-                for target in targets
-            ]
-            results = await self._session.submit_engine_batch(events)
-            if wait:
-                await self._session.wait_idle()
-            observed = self._record_events(start_sequence)
-            status = self._submission_status(observed, results)
-            output_count = (
-                len(self._adapter.outputs) - output_start if self._adapter else 0
-            )
-            record = SubmissionRecord(
-                id=submission_id,
-                audience=audience,
-                text=text,
-                status=status,
-                result_count=sum(result is not None for result in results),
-                event_count=len(observed),
-                output_count=output_count,
-                created_at=created_at,
-            )
-            self._store.append(
-                "submission_completed",
-                {"id": submission_id, **record.to_dict()},
-            )
-            self._submissions.append(record)
-            return {
-                "submission": record.to_dict(),
-                "results": to_jsonable(results),
-                "events": observed,
-            }
+            for target in targets
+        ]
+        results = await self._session.submit_engine_batch(events)
+        if wait:
+            await self._session.wait_idle()
+        observed, observed_total = self._recorder.events(start_sequence)
+        status = self._submission_status(observed, results)
+        output_count = (
+            len(self._adapter.outputs) - output_start if self._adapter else 0
+        )
+        record = SubmissionRecord(
+            id=submission_id,
+            audience=audience,
+            text=text,
+            status=status,
+            result_count=sum(result is not None for result in results),
+            event_count=observed_total,
+            output_count=output_count,
+            created_at=created_at,
+        )
+        self._recorder.submission_completed(record)
+        return {
+            "submission": record.to_dict(),
+            "results": to_jsonable(results),
+            "events": observed,
+        }
 
     @staticmethod
     def _submission_status(
@@ -391,14 +288,6 @@ class StudioRuntime:
             raise ValueError(f"受众不存在: {audience}")
         return (audience,)
 
-    def _reveal(self, fact_ids: tuple[str, ...]) -> None:
-        """在回合生成前把事实标记给指定角色。"""
-        for fact_id in fact_ids:
-            fact = self._facts.get(fact_id)
-            if fact is None:
-                raise ValueError(f"事实不存在: {fact_id}")
-            self._known_by.setdefault(fact_id, set()).update(fact.reveal_to)
-
     async def run_scene(self, scene_id: str) -> dict[str, Any]:
         """触发场景入口，并在生成回合前更新事实台账。"""
         scene = self._project.scene_map().get(scene_id)
@@ -410,112 +299,121 @@ class StudioRuntime:
         payload.setdefault("text", scene.description or scene.name)
         payload.setdefault("kind", "scene")
         payload["scene_id"] = scene.id
-        return await self._submit_targets(
-            scene.participants,
-            str(payload["text"]),
-            audience=scene.id,
-            message_role=str(payload.pop("message_role", "system")),
-            source_id=str(payload.pop("source_id", "world")),
-            activation=parse_activation(
-                payload.pop("activation", "auto"), "scene.activation"
-            ),
-            reveals=scene.reveals,
-            payload=payload,
-            wait=True,
-        )
+        async with self._lock:
+            return await self._submit_targets(
+                scene.participants,
+                str(payload["text"]),
+                audience=scene.id,
+                message_role=str(payload.pop("message_role", "system")),
+                source_id=str(payload.pop("source_id", "world")),
+                activation=parse_activation(
+                    payload.pop("activation", "auto"), "scene.activation"
+                ),
+                reveals=scene.reveals,
+                payload=payload,
+                wait=True,
+            )
 
     async def run_script(self) -> list[dict[str, Any]]:
         """按顺序回放项目脚本。"""
-        return [
-            await self.submit(
-                step.audience,
-                step.text,
-                message_role=step.message_role,
-                source_id=step.source_id,
-                activation=step.activation,
-                reveals=step.reveals,
-            )
-            for step in self._project.script
-        ]
+        results = []
+        async with self._lock:
+            for step in self._project.script:
+                results.append(
+                    await self._submit_targets(
+                        self._targets(step.audience),
+                        step.text,
+                        audience=step.audience,
+                        message_role=step.message_role,
+                        source_id=step.source_id,
+                        activation=step.activation,
+                        reveals=step.reveals,
+                        payload={"text": step.text},
+                        wait=True,
+                    )
+                )
+        return results
 
     async def update_role(self, role_id: str, updates: dict[str, Any]) -> None:
-        """更新角色内容并重建会话以应用新上下文。"""
-        if role_id not in self._project.role_map():
-            raise ValueError(f"角色不存在: {role_id}")
-        data = self._project.to_dict()
-        allowed = {"name", "persona", "goals", "data", "context", "tools", "plugin_config"}
-        unknown = set(updates) - allowed
-        if unknown:
-            raise ValueError(f"不支持的角色字段: {', '.join(sorted(unknown))}")
-        for role in data["roles"]:
-            if role["id"] == role_id:
-                project_updates = copy.deepcopy(updates)
-                for key in ("data", "context", "tools", "plugin_config"):
-                    if key in project_updates:
-                        project_updates[key] = {
-                            **copy.deepcopy(role.get(key, {})),
-                            **project_updates[key],
-                        }
-                role.update(project_updates)
-                break
-        if self._session is not None:
-            card_updates = {
-                key: copy.deepcopy(value)
-                for key, value in updates.items()
-                if key in {"name", "persona", "goals", "data"}
-            }
-            configs = {}
-            if "context" in updates:
-                configs["context"] = copy.deepcopy(updates["context"])
-            if "tools" in updates:
-                configs["tool"] = copy.deepcopy(updates["tools"])
-            if "plugin_config" in updates:
-                configs["plugin"] = copy.deepcopy(updates["plugin_config"])
-            if configs:
-                card_updates["configs"] = configs
-            self._session.update_role_card(role_id, card_updates)
-        await self._replace_project(StudioProject.from_dict(data))
-
-    async def _replace_project(self, project: StudioProject) -> None:
-        """保存运行状态后应用新项目定义。"""
-        if self._adapter is not None:
-            project = replace(
-                project,
-                state=copy.deepcopy(self._adapter.state),
-                role_views=copy.deepcopy(self._adapter.role_views),
+        """更新角色内容并即时写入活角色，不重建会话。"""
+        async with self._lock:
+            if role_id not in self._project.role_map():
+                raise ValueError(f"角色不存在: {role_id}")
+            allowed = set(_CONTENT_FIELDS) | set(_DICT_FIELDS)
+            unknown = set(updates) - allowed
+            if unknown:
+                raise ValueError(
+                    f"不支持的角色字段: {', '.join(sorted(unknown))}"
+                )
+            payload = self._project.to_dict()
+            entry = next(
+                item for item in payload["roles"] if item["id"] == role_id
             )
-        await self.stop()
-        self._project = project
-        self._profile = get_profile(project.profile)
-        self._facts = project.fact_map()
-        for fact in project.facts:
-            self._known_by.setdefault(fact.id, set()).update(fact.known_by)
-        await self._build_session(self._adapter.export_state() if self._adapter else None)
+            merged = copy.deepcopy(updates)
+            for key in _DICT_FIELDS:
+                if key not in merged:
+                    continue
+                if not isinstance(merged[key], dict):
+                    raise ValueError(f"角色字段 {key} 必须是对象")
+                merged[key] = {
+                    **copy.deepcopy(entry.get(key, {})),
+                    **merged[key],
+                }
+            entry.update(merged)
+            project = StudioProject.from_dict(payload)
+            if self._session is not None:
+                card = project.role_map()[role_id].to_card()
+                card_updates = {
+                    key: copy.deepcopy(getattr(card, key))
+                    for key in _CONTENT_FIELDS
+                    if key in merged
+                }
+                configs = project.role_map()[role_id].to_config()["configs"]
+                config_updates = {
+                    config_key: copy.deepcopy(configs[config_key])
+                    for field, config_key in _CONFIG_FIELDS.items()
+                    if field in merged
+                }
+                if config_updates:
+                    card_updates["configs"] = config_updates
+                self._session.update_role_card(role_id, card_updates)
+            self._project = project
+            self._dirty = True
 
     async def save_scene(self, scene: dict[str, Any]) -> None:
         """新增或覆盖一个场景并校验项目引用。"""
-        data = self._project.to_dict()
-        scene_id = scene.get("id")
-        scenes = data["scenes"]
-        for index, item in enumerate(scenes):
-            if item.get("id") == scene_id:
-                scenes[index] = copy.deepcopy(scene)
-                break
-        else:
-            scenes.append(copy.deepcopy(scene))
-        self._project = StudioProject.from_dict(data)
+        async with self._lock:
+            data = self._project.to_dict()
+            scene_id = scene.get("id")
+            scenes = data["scenes"]
+            for index, item in enumerate(scenes):
+                if item.get("id") == scene_id:
+                    scenes[index] = copy.deepcopy(scene)
+                    break
+            else:
+                scenes.append(copy.deepcopy(scene))
+            self._project = StudioProject.from_dict(data)
+            self._dirty = True
 
-    def save(self) -> None:
+    async def save(self) -> None:
         """把当前项目写回加载路径。"""
-        if self._project_path is None:
-            raise ValueError("当前 Studio 运行时没有项目文件路径")
-        save_project(self._project, self._project_path)
+        async with self._lock:
+            if self._project_path is None:
+                raise ValueError("当前 Studio 运行时没有项目文件路径")
+            save_project(self._project, self._project_path)
+            self._dirty = False
 
     def snapshot(self) -> dict[str, Any]:
-        """返回 UI 所需的项目、运行、知识与事件快照。"""
-        session_snapshot = self._session.snapshot() if self._session is not None else {}
+        """返回 UI 所需的项目、运行、知识与有界事件快照。"""
+        session_snapshot = (
+            self._session.snapshot() if self._session is not None else {}
+        )
+        outputs = self._adapter.outputs if self._adapter is not None else []
+        submissions = self._recorder.submissions
+        events, event_window_total = self._recorder.events()
         return {
             "project": self._project.to_dict(),
+            "project_dirty": self._dirty,
             "profile": {
                 "name": self._profile.name,
                 "label": self._profile.label,
@@ -526,14 +424,19 @@ class StudioRuntime:
             "running": self.running,
             "session": session_snapshot,
             "outputs": [
-                output.to_dict() for output in (self._adapter.outputs if self._adapter else [])
+                output.to_dict() for output in outputs[-_OUTPUT_WINDOW:]
             ],
-            "submissions": [item.to_dict() for item in self._submissions],
-            "events": self._record_events(),
+            "outputs_total": len(outputs),
+            "submissions": [
+                item.to_dict() for item in submissions[-_SUBMISSION_WINDOW:]
+            ],
+            "submissions_total": len(submissions),
+            "events": events,
+            "events_total": event_window_total,
             "facts": [
                 {
                     **fact.to_dict(),
-                    "holders": sorted(self._known_by.get(fact.id, set())),
+                    "holders": list(self._ledger.holders(fact.id)),
                 }
                 for fact in self._project.facts
             ],
@@ -541,22 +444,20 @@ class StudioRuntime:
 
     async def export_state(self) -> dict[str, Any]:
         """在空闲点导出项目、游戏状态、历史与知识台账。"""
-        if self._session is not None:
-            await self._session.wait_idle()
-        records: dict[str, list[Any]] = {}
-        for record in self._store.read():
-            role_id = str(record.data.get("role_id", "session"))
-            records.setdefault(role_id, []).append(to_jsonable(record))
-        return {
-            "saved_at": time.time(),
-            "project": self._project.to_dict(),
-            "game": self._adapter.export_state() if self._adapter else {},
-            "records": records,
-            "knowledge": {
-                fact_id: sorted(holders)
-                for fact_id, holders in self._known_by.items()
-            },
-        }
+        async with self._lock:
+            if self._session is not None:
+                await self._session.wait_idle()
+            records: dict[str, list[Any]] = {}
+            for record in self._store.read():
+                role_id = str(record.data.get("role_id", "session"))
+                records.setdefault(role_id, []).append(to_jsonable(record))
+            return {
+                "saved_at": time.time(),
+                "project": self._project.to_dict(),
+                "game": self._adapter.export_state() if self._adapter else {},
+                "records": records,
+                "knowledge": self._ledger.projection(),
+            }
 
 
 def open_runtime(path: str | Path, *, save_dir: str | Path | None = None) -> StudioRuntime:

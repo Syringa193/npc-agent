@@ -1,6 +1,6 @@
 [project]
 name = "npc-agent"
-version = "0.80.1"
+version = "0.85.0"
 description = "可扩展、低耦合的游戏 NPC 对话 agent 框架（核心只做机制，语义由插件/扩展组合）"
 requires-python = ">=3.10"
 dependencies = []

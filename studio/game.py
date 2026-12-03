@@ -128,25 +128,13 @@ class StudioAdapter:
         return copy.deepcopy(self.state)
 
     def export_state(self) -> dict[str, Any]:
-        """导出世界状态、角色视图和输出记录。"""
+        """导出世界状态与角色视图；输出由记录流单独重建。"""
         return {
             "state": copy.deepcopy(self.state),
             "role_views": copy.deepcopy(self.role_views),
-            "outputs": [output.to_dict() for output in self.outputs],
         }
 
     def import_state(self, state: dict[str, Any]) -> None:
-        """恢复适配器导出的状态。"""
+        """恢复适配器导出的世界状态与角色视图。"""
         self.state = copy.deepcopy(state.get("state") or {})
         self.role_views = copy.deepcopy(state.get("role_views") or {})
-        self.outputs = [
-            OutputRecord(
-                sequence=int(item["sequence"]),
-                role_id=str(item["role_id"]),
-                action_type=str(item["action_type"]),
-                text=str(item.get("text", "")),
-                data=copy.deepcopy(item.get("data") or {}),
-                handle=item.get("handle"),
-            )
-            for item in state.get("outputs", [])
-        ]

@@ -4,7 +4,7 @@
 
 `npc-agent` 把游戏输入转换为节点 Effect，管理 NPC 的激活、排队、模型回合、角色间通信和游戏输出。核心只负责稳定机制，具体语义由插件、角色 Hooks 或扩展实现。
 
-- 当前版本：`0.84.0`
+- 当前版本：`0.85.0`
 - Python：`>= 3.10`
 - 核心依赖：无
 - 真实模型：通过 OpenAI 兼容 Provider 接入，密钥只读环境变量
@@ -188,7 +188,7 @@ flowchart TB
 5. **FIFO 默认**：核心使用一条全局等待队列和 N 个匿名槽。
 6. **Effect 唯一节点操作通道**：外部输入、节点交流与工作请求都走 Effect；角色自更新走 `RoleManager`，不能给自己发 Effect。
 
-## 上下文五层
+## 上下文层级
 
 | 层 | 内容 | 默认消息角色 | 压缩 |
 |---|---|---|---|
@@ -196,12 +196,14 @@ flowchart TB
 | `SLOW` | 稳定摘要、长期关系概况 | system | 否 |
 | `APPEND_ONLY` | 交互历史 | user / assistant | 只允许这一层 |
 | `VOLATILE` | 本轮检索、场景、关系、情绪、事实 | system | 否 |
-| `TRIGGER` | 当前输入与回应要求 | user | 否 |
+| `TRIGGER` | 当前输入与回应要求（尾部消息，不是 `StabilityTier`） | 由投递方 `message_role` 决定 | 否 |
 
-同层来源先按 `ContextPolicy.source_order`，再按显式 `order` 排序；未声明 `order` 的
-来源默认排在该层最后。新增来源只能选择现有层级，不能跨层移动。压缩插件只能拿到
-`APPEND_ONLY` 消息，无法删改 system、角色设定或 trigger；当前触发观察也不会在历史里
-重复出现，只在尾部呈现一次。
+前四层是 `StabilityTier`；`TRIGGER` 是 `AssembledContext.trigger` 的尾部消息，由
+`render_trigger` 生成，不能注册新的 TRIGGER 来源。同层来源先按
+`ContextPolicy.source_order`，再按显式 `order` 排序；未声明 `order` 的来源默认排在
+该层最后。新增来源只能选择现有四层，不能跨层移动。压缩插件只能拿到 `APPEND_ONLY`
+消息，无法删改 system、角色设定或 trigger；当前触发观察也不会在历史里重复出现，
+只在尾部呈现一次。
 
 ## 一次回合的完整流程
 
@@ -224,7 +226,7 @@ AdmissionTicket 进入 Scheduler
     ↓
 叫号后创建 Turn
     ↓
-BUILD：组装五层上下文，只压缩 APPEND_ONLY 历史，记录 knowledge_upto
+BUILD：组装四层来源 + 尾部 trigger，只压缩 APPEND_ONLY 历史，记录 knowledge_upto
     ↓
 RoleAgent：Provider → ResponseParser → Tools → ResultRouter
     ↓
@@ -329,7 +331,8 @@ python -m studio serve my-npc-project
 
 然后访问终端显示的本地地址，默认绑定 `127.0.0.1:8765`。
 
-Studio 支持角色与通道编辑、场景运行、脚本回放、事件追踪、项目保存和状态导出。
+Studio 支持角色与场景编辑、场景运行、脚本回放、事件追踪、项目显式保存和状态导出；
+未保存编辑会在顶栏标示，输出与事件只展示最近窗口。
 
 > Studio 没有鉴权，不应直接暴露到公网。
 
@@ -439,7 +442,7 @@ Parser 与 ResultRouter 是装配期能力，不放进 Role Hooks 的相位覆�
 
 ### Extension：替换执行骨架
 
-需要自定义入站协议、会议流程、输出策略或 Turn 顺序时，继承 Runtime / RoleRuntime / Turn 等基类，并通过 `runtime_cls` 显式装配。
+需要自定义入站协议、会议流程、输出策略或 Turn 顺序时，继承 `SingleRuntime` / `RoleRuntime` / `Turn` 等基类，并通过 `runtime_cls` 显式装配。
 
 判断标准只有一条：
 
@@ -546,7 +549,7 @@ python -m tests.scenarios.run_all
 
 - 全量套件：233 项（功能测试 + 场景验收）；
 - 业务场景脚本：11 个（11/11 通过）；
-- Studio 测试：21 项。
+- Studio 测试：31 项。
 
 场景覆盖村庄广播、多轮对话、因果传播、记忆、会议、主动型角色、灰港故事与组合存档。
 

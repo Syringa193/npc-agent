@@ -43,6 +43,12 @@ class StudioService:
         text = data.get("text")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text 必须是非空字符串")
+        message_role = data.get("message_role", "user")
+        if message_role not in {"user", "system"}:
+            raise ValueError("message_role 必须是 user 或 system")
+        source_id = data.get("source_id", "player")
+        if not isinstance(source_id, str) or not source_id.strip():
+            raise ValueError("source_id 必须是非空字符串")
         reveals = data.get("reveals", [])
         if not isinstance(reveals, list) or not all(
             isinstance(item, str) for item in reveals
@@ -51,8 +57,8 @@ class StudioService:
         return await self._runtime.submit(
             str(data.get("audience", "all")),
             text.strip(),
-            message_role=str(data.get("message_role", "user")),
-            source_id=str(data.get("source_id", "player")),
+            message_role=message_role,
+            source_id=source_id,
             activation=data.get("activation", "auto"),
             reveals=tuple(reveals),
         )

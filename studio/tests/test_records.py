@@ -1,0 +1,84 @@
+"""Studio 事实台账与记录域单元测试。"""
+
+from __future__ import annotations
+
+import unittest
+
+from conversation.role.store.record_store import MemoryRecordStore
+from studio.ledger import FactLedger
+from studio.project import FactSpec
+from studio.records import EVENT_WINDOW, StudioRecorder, SubmissionRecord
+
+
+class FactLedgerTests(unittest.TestCase):
+    """知识持有关系的初始、揭示与重放。"""
+
+    def test_reveal_returns_only_new_holders(self) -> None:
+        """揭示只返回新增持有者，重复揭示为空。"""
+        ledger = FactLedger(
+            {
+                "f": FactSpec(
+                    id="f",
+                    text="事实",
+                    known_by=("a",),
+                    reveal_to=("b", "c"),
+                )
+            }
+        )
+        self.assertEqual(ledger.holders("f"), ("a",))
+        self.assertEqual(ledger.reveal("f"), ("b", "c"))
+        self.assertEqual(ledger.reveal("f"), ())
+        self.assertEqual(ledger.holders("f"), ("a", "b", "c"))
+        self.assertEqual(ledger.projection(), {"f": ["a", "b", "c"]})
+        self.assertTrue(ledger.knows("c", "f"))
+
+    def test_unknown_fact_reveal_fails_but_replay_is_ignored(self) -> None:
+        """实时揭示未知事实报错；重放旧记录时静默跳过。"""
+        ledger = FactLedger({})
+        with self.assertRaisesRegex(ValueError, "事实不存在"):
+            ledger.reveal("missing")
+        ledger.apply("missing", ("a",))
+        self.assertEqual(ledger.projection(), {})
+
+
+class StudioRecorderTests(unittest.TestCase):
+    """提交摘要与揭示记录的重放。"""
+
+    def test_rebuild_restores_submissions_and_reveals(self) -> None:
+        """重放同时恢复提交摘要并返回按序揭示。"""
+        store = MemoryRecordStore()
+        recorder = StudioRecorder(store)
+        recorder.reveal("f", ("a",))
+        recorder.submission_started("s1", "all", "hello", 1.0)
+        recorder.submission_completed(
+            SubmissionRecord(
+                id="s1",
+                audience="all",
+                text="hello",
+                status="completed",
+                result_count=1,
+                event_count=3,
+                output_count=2,
+                created_at=1.0,
+            )
+        )
+        reveals = recorder.rebuild()
+        self.assertEqual(reveals, (("f", ("a",)),))
+        self.assertEqual(len(recorder.submissions), 1)
+        self.assertEqual(recorder.submissions[0].status, "completed")
+        self.assertEqual(recorder.latest_seq(), 3)
+
+    def test_events_keep_window_and_report_total(self) -> None:
+        """事件投影只保留窗口大小，同时返回窗口前总数。"""
+        store = MemoryRecordStore()
+        recorder = StudioRecorder(store)
+        for index in range(EVENT_WINDOW + 5):
+            store.append("dummy", {"index": index})
+        events, total = recorder.events()
+        self.assertEqual(total, EVENT_WINDOW + 5)
+        self.assertEqual(len(events), EVENT_WINDOW)
+        self.assertEqual(events[-1]["data"]["index"], EVENT_WINDOW + 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

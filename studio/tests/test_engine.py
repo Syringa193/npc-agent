@@ -2,20 +2,38 @@
 
 from __future__ import annotations
 
+import asyncio
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from conversation.role.store.record_store import MemoryRecordStore
-from conversation.role.types import LLMRequest, LLMResponse
-from studio.project import StudioProject
+from conversation.role.types import LLMRequest, LLMResponse, to_jsonable
 from studio.engine import StudioRuntime, open_runtime
 from studio.game import StudioAdapter
-from conversation.role.types import to_jsonable
+from studio.project import StudioProject, load_project
 from studio.providers import ConfiguredProvider
+from studio.records import EVENT_WINDOW
 from studio.templates import make_template
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+
+
+class GatedProvider:
+    """阻塞到测试放行的 provider，用于制造在途回合。"""
+
+    def __init__(self) -> None:
+        """初始化开始与放行信号。"""
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """通知测试已开始生成，等待放行后返回合法响应。"""
+        self.started.set()
+        await self.release.wait()
+        return LLMResponse(text='{"say":"收到。","actions":[]}', model="gated")
 
 
 class MemoryRecordStoreTests(unittest.TestCase):
@@ -113,6 +131,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("output_dispatch_failed", event_names)
             self.assertNotIn("compensation_needed", event_names)
             self.assertEqual(len(runtime.provider.requests), 1)
+            self.assertEqual(snapshot["submissions_total"], 1)
+            self.assertEqual(snapshot["submissions"][0]["status"], "completed")
         finally:
             await runtime.stop()
 
@@ -253,6 +273,136 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 await runtime.submit("missing", "hello")
         finally:
             await runtime.stop()
+
+
+class FactReplayTests(unittest.IsolatedAsyncioTestCase):
+    """事实揭示在实时与重启重放之间保持一致。"""
+
+    async def test_reveal_holder_differs_from_audience_survives_restart(self) -> None:
+        """揭示对象与受众不同时，重启仍按揭示记录恢复知识。"""
+        with tempfile.TemporaryDirectory() as directory:
+            first = open_runtime(EXAMPLES / "story.json", save_dir=directory)
+            await first.start()
+            try:
+                await first.submit("zhou", "hello", reveals=["cut_wire"])
+                self.assertEqual(_holders(first, "cut_wire"), ["lin", "zhou"])
+                await first.submit("zhou", "again", reveals=["cut_wire"])
+                names = [event["name"] for event in first.snapshot()["events"]]
+                self.assertEqual(names.count("studio_reveal"), 1)
+            finally:
+                await first.stop()
+
+            second = open_runtime(EXAMPLES / "story.json", save_dir=directory)
+            self.assertEqual(_holders(second, "cut_wire"), ["lin", "zhou"])
+
+
+class MutationLockTests(unittest.IsolatedAsyncioTestCase):
+    """写操作串行：策略切换不会打断在途提交。"""
+
+    async def test_profile_switch_waits_for_running_submission(self) -> None:
+        """提交持锁期间，切换策略必须等待而不是重启会话。"""
+        gate = GatedProvider()
+        runtime = open_runtime(EXAMPLES / "story.json")
+        with mock.patch("studio.assembly.build_provider", return_value=gate):
+            await runtime.start()
+        try:
+            session = runtime._session
+            submit_task = asyncio.create_task(runtime.submit("lin", "hello"))
+            await asyncio.wait_for(gate.started.wait(), timeout=5)
+            profile_task = asyncio.create_task(runtime.set_profile("reactive"))
+            await asyncio.sleep(0.05)
+            self.assertFalse(profile_task.done())
+            self.assertIs(runtime._session, session)
+            gate.release.set()
+            result = await asyncio.wait_for(submit_task, timeout=5)
+            await asyncio.wait_for(profile_task, timeout=5)
+            self.assertEqual(result["submission"]["status"], "completed")
+            self.assertEqual(runtime.project.profile, "reactive")
+            self.assertIsNot(runtime._session, session)
+        finally:
+            gate.release.set()
+            await runtime.stop()
+
+
+class RoleEditTests(unittest.IsolatedAsyncioTestCase):
+    """角色编辑热更新：不重建会话，项目保持脏标记。"""
+
+    async def test_content_and_config_updates_apply_without_rebuild(self) -> None:
+        """内容与配置更新都即时写入活角色，会话对象保持不变。"""
+        runtime = open_runtime(EXAMPLES / "story.json")
+        await runtime.start()
+        try:
+            session = runtime._session
+            await runtime.update_role(
+                "lin",
+                {"persona": "新的记者人设", "data": {"review_key": "new"}},
+            )
+            self.assertIs(runtime._session, session)
+            self.assertTrue(runtime.snapshot()["project_dirty"])
+            view = runtime._session.get_role_view("lin")
+            self.assertEqual(view.card.persona, "新的记者人设")
+            self.assertEqual(view.card.data["review_key"], "new")
+            await runtime.update_role("lin", {"context": {"history_window": 5}})
+            self.assertIs(runtime._session, session)
+            view = runtime._session.get_role_view("lin")
+            self.assertEqual(view.configs["context"]["history_window"], 5)
+        finally:
+            await runtime.stop()
+
+
+class PersistenceTests(unittest.IsolatedAsyncioTestCase):
+    """显式保存：编辑只改内存，保存才写文件并清除脏标记。"""
+
+    async def test_explicit_save_persists_edits_and_clears_dirty(self) -> None:
+        """未保存前文件不变；保存后重新加载可见编辑。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "project.json"
+            shutil.copy(EXAMPLES / "story.json", path)
+            runtime = open_runtime(path)
+            await runtime.start()
+            try:
+                self.assertFalse(runtime.snapshot()["project_dirty"])
+                await runtime.update_role("lin", {"persona": "未保存的人设"})
+                self.assertTrue(runtime.snapshot()["project_dirty"])
+                self.assertNotEqual(
+                    load_project(path).role_map()["lin"].persona,
+                    "未保存的人设",
+                )
+                await runtime.save()
+                self.assertFalse(runtime.snapshot()["project_dirty"])
+                self.assertEqual(
+                    load_project(path).role_map()["lin"].persona,
+                    "未保存的人设",
+                )
+            finally:
+                await runtime.stop()
+
+
+class SnapshotWindowTests(unittest.TestCase):
+    """快照只返回有界事件窗口，同时报告总数。"""
+
+    def test_event_window_is_bounded_with_total(self) -> None:
+        """超过窗口的历史记录不进入快照，但总数不丢失。"""
+        runtime = StudioRuntime(
+            StudioProject.from_dict(make_template("game"))
+        )
+        for index in range(EVENT_WINDOW + 100):
+            runtime._store.append("dummy", {"index": index})
+        snapshot = runtime.snapshot()
+        self.assertEqual(snapshot["events_total"], EVENT_WINDOW + 100)
+        self.assertEqual(len(snapshot["events"]), EVENT_WINDOW)
+        self.assertEqual(
+            snapshot["events"][-1]["data"]["index"], EVENT_WINDOW + 99
+        )
+
+
+def _holders(runtime: StudioRuntime, fact_id: str) -> list[str]:
+    """从快照读取一条事实的持有者。"""
+    return next(
+        item["holders"]
+        for item in runtime.snapshot()["facts"]
+        if item["id"] == fact_id
+    )
 
 
 if __name__ == "__main__":

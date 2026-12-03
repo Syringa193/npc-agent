@@ -85,6 +85,7 @@ function render(data) {
   byId("project-description").textContent = data.project.description || "暂无项目描述。";
   byId("running-badge").textContent = data.running ? "运行中" : "已停止";
   byId("running-badge").classList.toggle("offline", !data.running);
+  byId("dirty-badge").hidden = !data.project_dirty;
 
   const profiles = data.profile.catalog.map((profile) => ({
     value: profile.name,
@@ -106,8 +107,8 @@ function render(data) {
   renderFacts(data.facts || []);
   renderScenes(data.project.scenes || []);
   renderReveals(data.project.facts || []);
-  renderOutputs(data.outputs || []);
-  renderEvents(data.events || []);
+  renderOutputs(data.outputs || [], data.outputs_total);
+  renderEvents(data.events || [], data.events_total);
   renderSubmissions(data.submissions || []);
 
   if (!state.roleDirty) fillRoleEditor();
@@ -194,10 +195,10 @@ function renderReveals(facts) {
   }
 }
 
-function renderOutputs(outputs) {
+function renderOutputs(outputs, total) {
   const list = byId("output-list");
   list.replaceChildren();
-  byId("output-count").textContent = String(outputs.length);
+  byId("output-count").textContent = String(total ?? outputs.length);
   if (!outputs.length) {
     list.append(element("div", "empty", "提交输入后，角色台词与动作会显示在这里。"));
     return;
@@ -216,10 +217,10 @@ function renderOutputs(outputs) {
   }
 }
 
-function renderEvents(events) {
+function renderEvents(events, total) {
   const list = byId("event-list");
   list.replaceChildren();
-  byId("event-count").textContent = String(events.length);
+  byId("event-count").textContent = String(total ?? events.length);
   if (!events.length) {
     list.append(element("div", "empty", "事件流为空。"));
     return;
@@ -382,6 +383,7 @@ byId("save-button").addEventListener("click", () => {
   run(async () => {
     await api("/api/project/save", { method: "POST", body: "{}" });
     notify("项目已保存");
+    await loadState();
   });
 });
 
