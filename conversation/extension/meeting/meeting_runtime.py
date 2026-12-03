@@ -18,8 +18,7 @@ from dataclasses import replace
 from typing import Any
 
 from conversation.actions import Say
-from conversation.extension.meeting.types import (
-    MeetingActCommitted,
+from conversation.extension.meeting.meeting_types import (
     MeetingDecision,
     MeetingEdgeChanged,
     MeetingError,
@@ -27,23 +26,31 @@ from conversation.extension.meeting.types import (
     MeetingLimits,
     MeetingMemberJoined,
     MeetingMemberLeft,
-    MeetingPolicy,
     MeetingRequest,
     MeetingSnapshot,
     MeetingStarted,
     MeetingTurn,
     MeetingTurnStarted,
 )
-from conversation.extension.meeting.acts import act_payload, action_data, build_act
-from conversation.extension.meeting.boundaries import SessionBoundary
-from conversation.extension.meeting.policy import eligible_candidates, validate_turn
-from conversation.extension.meeting.scope import MeetingScope
-from conversation.extension.meeting.sessions import MeetingSessions
+from conversation.extension.meeting.meeting_policy import (
+    MeetingPolicy,
+    eligible_candidates,
+    validate_turn,
+)
+from conversation.extension.meeting.meeting_record import (
+    MeetingRecorder,
+    act_payload,
+    action_data,
+)
+from conversation.extension.meeting.meeting_scope import (
+    MeetingScope,
+    MeetingSessions,
+    SessionBoundary,
+)
 from conversation.runtime import SingleRuntime
+from conversation.role.types import Record
 from conversation.scheduler.causal import CausalPolicy
 from conversation.scheduler.priority import AgingRule, PriorityRule
-from conversation.scheduler.rules import CompositeRule
-from conversation.turn_events import HistoryCommitted, ResponseParsed
 from conversation.types import (
     Activation,
     Effect,
@@ -86,19 +93,12 @@ class MeetingRuntime(SingleRuntime):
         self._priority = priority_rule or AgingRule()
         super().__init__(**kwargs)
         self.register_inbound_handler(MeetingRequest, self._on_meeting_request)
-        self._unsubscribe = self.events.on_event(
-            HistoryCommitted, self._on_history_committed
+        self._recorder = MeetingRecorder(self.records, self._sessions, self.events)
+        self.set_scheduler_base_components(
+            orders=(self._priority.order,),
+            readiness=(self._causal.is_ready,),
         )
-        self._unsubscribe_response = self.events.on_event(
-            ResponseParsed, self._on_response_parsed
-        )
-        self.scheduler.set_base_rule(
-            CompositeRule(
-                orders=(self._priority.order,),
-                readiness=(self._causal.is_ready,),
-            )
-        )
-        self._causal.attach(self.scheduler, self.events)
+        self.attach_causal(self._causal)
 
     # -- 配置与查询 ------------------------------------------------------
     def register_meeting_policy(self, name: str, policy: MeetingPolicy) -> None:
@@ -113,6 +113,14 @@ class MeetingRuntime(SingleRuntime):
         if scope is not None:
             return scope.snapshot()
         return copy.deepcopy(self._terminal.get(meeting_id))
+
+    def meeting_records(self, meeting_id: str) -> list[Record]:
+        """返回属于指定会议的权威记录流（审计与存档用）。"""
+        return self._recorder.records(meeting_id)
+
+    def meeting_record_snapshot(self, meeting_id: str) -> MeetingSnapshot | None:
+        """从共享记录流重放会议快照；不依赖内存活动/终态缓存。"""
+        return self._recorder.rebuild(meeting_id)
 
     async def wait_meeting(self, meeting_id: str) -> MeetingSnapshot:
         """等待指定会议结束并返回终态快照。
@@ -165,6 +173,7 @@ class MeetingRuntime(SingleRuntime):
         if node.slot_state is not SlotState.IDLE:
             raise MeetingError("role_busy")
         self._sessions.add_member(scope, role_id)
+        self._recorder.record_member(meeting_id, role_id, True)
         await self.events.emit(MeetingMemberJoined(meeting_id, role_id))
 
     async def leave_meeting(
@@ -182,6 +191,7 @@ class MeetingRuntime(SingleRuntime):
         if scope.current_speaker == role_id:
             raise MeetingError("speaker_active")
         self._sessions.remove_member(scope, role_id)
+        self._recorder.record_member(meeting_id, role_id, False, reason)
         await self.events.emit(MeetingMemberLeft(meeting_id, role_id, reason))
         if not scope.members:
             await self._finish_scope(scope, "completed", "no_members")
@@ -283,7 +293,8 @@ class MeetingRuntime(SingleRuntime):
         )
 
     async def _start_scope(self, scope: MeetingScope) -> None:
-        """发布开始事实，并向成员记录会议主题。"""
+        """记录创建事实，发布开始事件，并向成员记录会议主题。"""
+        self._recorder.record_opened(scope)
         await self.events.emit(MeetingStarted(scope.snapshot()))
         for role_id in scope.members:
             await self._deliver_start(scope, role_id)
@@ -316,7 +327,7 @@ class MeetingRuntime(SingleRuntime):
                     scope, "completed", "no_eligible_speaker"
                 )
             turn = validate_turn(snapshot, scope.policy.floor(
-                MeetingDecision(snapshot, candidates), candidates
+                MeetingDecision(snapshot), candidates
             ), candidates)
             scope.consume_candidate(turn.speaker_id)
             scope.mark_attempted(turn.speaker_id)
@@ -451,31 +462,6 @@ class MeetingRuntime(SingleRuntime):
                     wait=False,
                 )
 
-    async def _on_response_parsed(self, event: ResponseParsed) -> None:
-        """记录当前话轮已解析动作，供提交后的Act使用。"""
-        scope = self._sessions.for_role(event.role_id)
-        if scope is None or scope.current_speaker != event.role_id:
-            return
-        scope.current_turn_id = event.turn_id
-        scope.current_actions = tuple(
-            action_data(action) for action in event.response.actions
-        )
-
-    async def _on_history_committed(self, event: HistoryCommitted) -> None:
-        """把当前话轮的提交结果转换为结构化会议行为。
-
-        token、speaker 与 open 状态必须同时匹配，避免迟到提交写入新话轮；act_id
-        去重后发布深拷贝事件，动作-only 与沉默都能被准确记录。
-        """
-        scope = self._sessions.for_token(event.trigger.meta.get("_meeting_token"))
-        if scope is None or scope.status != "open":
-            return
-        if event.role_id != scope.current_speaker:
-            return
-        act = build_act(scope, event, scope.current_actions)
-        if scope.append_act(act):
-            await self.events.emit(MeetingActCommitted(copy.deepcopy(act)))
-
     async def _finish_scope(
         self, scope: MeetingScope, status: str, reason: str
     ) -> MeetingSnapshot:
@@ -493,6 +479,7 @@ class MeetingRuntime(SingleRuntime):
         await self._settle_scope_turn(scope, reason)
         scope.end_act()
         snapshot = scope.snapshot()
+        self._recorder.record_finished(snapshot)
         self._sessions.remove(scope)
         self._terminal[scope.meeting_id] = copy.deepcopy(snapshot)
         while len(self._terminal) > self._max_terminal_snapshots:
@@ -552,6 +539,7 @@ class MeetingRuntime(SingleRuntime):
             scope.cut_edge(source_id, target_id)
         else:
             scope.restore_edge(source_id, target_id)
+        self._recorder.record_edge(meeting_id, source_id, target_id, cut, reason)
         await self.events.emit(
             MeetingEdgeChanged(
                 meeting_id, source_id, target_id, cut, reason
@@ -596,12 +584,21 @@ class MeetingRuntime(SingleRuntime):
         return self._boundary.route(routed)
 
     # -- 生命周期 --------------------------------------------------------
-    async def close_role(self, role_id: str, reason: str = "") -> None:
-        """先取消包含该角色的会议，再关闭单角色节点。"""
+    async def close_role(
+        self,
+        role_id: str,
+        reason: str = "",
+        *,
+        drain: bool = True,
+        drain_timeout: float | None = 30.0,
+    ) -> None:
+        """先取消包含该角色的会议，再按基类 drain 语义关闭单角色节点。"""
         scope = self._sessions.for_role(role_id)
         if scope is not None:
             await self.cancel_meeting(scope.meeting_id, reason or "role_closed")
-        await super().close_role(role_id, reason)
+        await super().close_role(
+            role_id, reason, drain=drain, drain_timeout=drain_timeout
+        )
 
     async def wait_idle(self) -> None:
         """等待全部会议 owner task 与单角色工作。
@@ -629,8 +626,7 @@ class MeetingRuntime(SingleRuntime):
         self._closing = True
         for meeting_id in self._sessions.active_ids():
             await self.cancel_meeting(meeting_id, reason)
-        self._unsubscribe()
-        self._unsubscribe_response()
+        self._recorder.close()
         try:
             await super().close(reason)
         finally:

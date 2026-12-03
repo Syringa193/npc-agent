@@ -17,7 +17,6 @@ def make_template(name: str) -> dict[str, Any]:
 def _game_template() -> dict[str, Any]:
     """构造多角色反应式游戏模板。"""
     return {
-        "version": 2,
         "name": "石炉村工作室",
         "mode": "game",
         "profile": "reactive",
@@ -84,7 +83,6 @@ def _game_template() -> dict[str, Any]:
 def _narrative_template() -> dict[str, Any]:
     """构造纯说话、逐步揭示信息的互动叙事模板。"""
     return {
-        "version": 2,
         "name": "雾港来信",
         "mode": "narrative",
         "profile": "speech",

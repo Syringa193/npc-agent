@@ -6,56 +6,28 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
 from conversation.turn_events import EdgeChanged
 from conversation.types import (
-    Activation,
     ActivationContext,
+    ActivationDecision,
     Effect,
     EffectDrop,
+    effect_turn_id,
+    internal_cancel,
+    parse_permission,
+    permission_for,
 )
 
+from .edges import Edge
 
-def parse_permission(data: dict | None) -> dict:
-    """解析通道权限；缺省拒绝激活，非法可见性与写权限按关闭处理。"""
-    data = data if isinstance(data, dict) else {}
-    visible = data.get("visible", True)
-    if not isinstance(visible, bool):
-        visible = False
-    can_activate = data.get("can_activate", False)
-    if not isinstance(can_activate, bool):
-        can_activate = False
-    writes = data.get("writes", ())
-    if isinstance(writes, str):
-        writes = (writes,)
-    elif not isinstance(writes, (list, tuple, set, frozenset)):
-        writes = ()
-    max_effects = _non_negative_int(data.get("max_effects", 2))
-    return {
-        "visible": visible,
-        "can_activate": can_activate,
-        "writes": frozenset(kind for kind in writes if isinstance(kind, str) and kind),
-        "max_effects": max_effects,
-    }
+GRAPH_ROUTED = "_graph_routed"
 
-
-def _non_negative_int(value: Any) -> int:
-    """解析非负整数配置；布尔、浮点小数与非法值一律按 0。"""
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int):
-        return max(0, value)
-    if isinstance(value, float):
-        return max(0, int(value)) if value.is_integer() else 0
-    if isinstance(value, str):
-        try:
-            return max(0, int(value))
-        except ValueError:
-            return 0
-    return 0
+log = logging.getLogger(__name__)
 
 
 class ChannelRouting:
@@ -116,6 +88,11 @@ class ChannelRouting:
         """返回装配方持有的权限表（供 effect guard 等正交组件复用）。"""
         return self._permissions
 
+    @property
+    def installed(self) -> bool:
+        """是否已经向 PluginAPI 安装激活/路由/改边订阅。"""
+        return self._api is not None
+
     def _ensure_route(self) -> None:
         """需要受众或权限时安装唯一的路由中间件。"""
         if self._route_installed:
@@ -134,11 +111,9 @@ class ChannelRouting:
         self._permissions_installed = True
 
     # -- 路由变换 --------------------------------------------------------
-    def _route(self, effect: Effect) -> Effect | EffectDrop | None:
-        """按通道权限与定向受众过滤 speech，必要时隐藏来源。"""
-        if effect.kind != "speech":
-            return effect
-        turn_id = str(effect.meta.get("turn_id", effect.meta.get("origin_turn_id", "")))
+    def prepare(self, edge: Edge, effect: Effect) -> Effect | EffectDrop | None:
+        """按有向边策略、定向受众与 transform 处理 Graph 生成的效果。"""
+        turn_id = effect_turn_id(effect)
         allowed = self._directed.get(turn_id)
         visible = True
         if allowed is not None:
@@ -146,7 +121,43 @@ class ChannelRouting:
                 return EffectDrop(effect, "outside_audience")
             visible = False
         if self._enforce_permissions:
-            permission = self._permission(effect.source_id, effect.target_id)
+            permission = edge.policy
+            if not permission.get("can_activate", False):
+                return EffectDrop(effect, "channel_denied")
+            if not permission.get("visible", True):
+                visible = False
+        if edge.transform is not None:
+            try:
+                effect = edge.transform(effect)
+            except Exception:
+                log.exception("[%s] edge transform 失败", edge.source_id)
+                return EffectDrop(effect, "edge_transform_error")
+            if effect is None:
+                return None
+            if not isinstance(effect, Effect):
+                return EffectDrop(effect, "edge_transform_invalid")
+        meta = {**effect.meta, GRAPH_ROUTED: True}
+        if not visible:
+            meta["visible"] = False
+        return replace(effect, meta=meta)
+
+    def _route(self, effect: Effect) -> Effect | EffectDrop | None:
+        """处理绕过 Graph 的外部 speech；Graph 已处理的效果直接放行。"""
+        if effect.meta.get(GRAPH_ROUTED):
+            return effect
+        if effect.kind != "speech":
+            return effect
+        turn_id = effect_turn_id(effect)
+        allowed = self._directed.get(turn_id)
+        visible = True
+        if allowed is not None:
+            if effect.target_id not in allowed:
+                return EffectDrop(effect, "outside_audience")
+            visible = False
+        if self._enforce_permissions:
+            permission = permission_for(
+                self._permissions, effect.source_id, effect.target_id
+            )
             if permission is None or not permission["can_activate"]:
                 return EffectDrop(effect, "channel_denied")
             if not permission["visible"]:
@@ -157,23 +168,17 @@ class ChannelRouting:
 
     async def _activation_policy(
         self, context: ActivationContext
-    ) -> Activation:
+    ) -> ActivationDecision:
         """角色来源的触发必须拥有 can_activate；外部来源默认放行。"""
         source_id = context.trigger.source_id or ""
         if not source_id or source_id == context.role_id:
-            return Activation.AUTO
+            return ActivationDecision(True, reason="external_source")
         if self._roles.get(source_id) is None:
-            return Activation.AUTO
-        permission = self._permission(source_id, context.role_id)
+            return ActivationDecision(True, reason="external_source")
+        permission = permission_for(self._permissions, source_id, context.role_id)
         if permission and permission["can_activate"]:
-            return Activation.AUTO
-        return Activation.NEVER
-
-    def _permission(self, source: str, target: str) -> dict | None:
-        """取精确权限条目；不存在时回退到该源的通配权限。"""
-        return self._permissions.get((source, target)) or self._permissions.get(
-            (source, "*")
-        )
+            return ActivationDecision(True, reason="channel_allowed")
+        return ActivationDecision(False, reason="channel_denied")
 
     def direct(self, turn_id: str, targets: Iterable[str]) -> None:
         """标记一个回合的话语受众；空集合表示静默扇出。"""
@@ -197,16 +202,13 @@ class ChannelRouting:
         for target_id in members:
             if target_id == source:
                 continue
-            permission = self._permission(source, target_id)
+            permission = permission_for(self._permissions, source, target_id)
             if permission is not None and permission["can_activate"]:
                 continue
             await self._api.deliver_effect(
-                Effect(
-                    source_id="",
-                    target_id=target_id,
-                    kind="cancel",
-                    reason=f"edge_changed:{event.reason or source}",
-                    meta={"runtime_internal": True},
+                internal_cancel(
+                    target_id,
+                    f"edge_changed:{event.reason or source}",
                 )
             )
 
@@ -220,4 +222,4 @@ class ChannelRouting:
         }
 
 
-__all__ = ["ChannelRouting", "parse_permission"]
+__all__ = ["ChannelRouting"]

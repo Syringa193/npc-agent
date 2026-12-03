@@ -6,7 +6,9 @@ DELIVERING → SETTLING。它在叫号后创建，在 settle 后把控制权交�
 RoleRuntime；不访问调度器，也不决定谁可以开工。
 
 取消权限由 phase 决定：提交点之前可中止；COMMITTING 之后不可撤回，只能
-发补偿事实。Turn 内声明的 effect 只发送、不等待目标回合，避免自锁。
+发补偿事实。提交前已流出的台词在中止时按最小历史提交；provider/解析失败
+则把已说部分作为正常部分回合继续提交。Turn 内声明的 effect 只发送、不等待
+目标回合，避免自锁。
 """
 
 from __future__ import annotations
@@ -19,12 +21,23 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from conversation.actions import Say
-from conversation.role.types import TurnAbortedError, TurnPhase, TurnToken
-from conversation.runtime.output import ResolvedTurnProduct, TurnOutput
-from conversation.types import PreparedTurn, TurnResult
+from conversation.role.types import (
+    HistoryEntry,
+    RolePatch,
+    TurnAbortedError,
+    TurnPhase,
+    TurnToken,
+)
+from conversation.types import (
+    PreparedTurn,
+    RuntimeResolution,
+    TurnOutput,
+    TurnResult,
+)
 from conversation.turn_events import (
     CompensationNeeded,
     HistoryCommitted,
+    PartialTurnCommitted,
     ResponseParsed,
     TurnAborted,
     TurnCompleted,
@@ -92,6 +105,85 @@ class TurnState:
         }
 
 
+class _SayStream:
+    """提交前台词增量：累积、关闭、最终去重与中断补记。
+
+    只在 Turn 内使用，所有流式状态集中在这里；输出层是否真正流出仍由 gateway
+    决定。Turn 的提交/交付路径只通过一个协作者接触流式，不把增量细节写进主流程。
+    """
+
+    def __init__(self, turn: "Turn") -> None:
+        """绑定所属回合、节点与输出网关，并清空已投影文本。"""
+        self._turn = turn
+        self._node = turn._role_runtime
+        self._gateway = turn._role_runtime.runtime._output_gateway
+        self._text = ""
+
+    async def say_delta(self, text: str) -> None:
+        """投影一段增量；只有输出层确认流出后才累积。"""
+        if not text:
+            return
+        streamed = await self._gateway.stream_say(self._turn.token, text)
+        if streamed:
+            self._text += text
+
+    async def close(self) -> None:
+        """结束本回合的流式输出状态。"""
+        await self._gateway.end_stream(self._turn.token)
+
+    def matches(self, say: str | None) -> bool:
+        """完整台词是否与已流文本一致；只有一致时最终交付才去重。"""
+        return bool(self._text) and say == self._text
+
+    async def commit_partial(self, reason: str) -> None:
+        """把已流出的台词作为最小历史提交，不发布完整回合事实。
+
+        只在提交点之前的中断使用；precommit 策略拒绝与提交失败保持原语义，
+        不绕过它们补写历史。提交失败只记录日志，中止事实仍然发布。
+        """
+        say = self._text
+        if not say or reason in {
+            "precommit_rejected",
+            "precommit_identity_changed",
+            "commit_failed",
+        }:
+            return
+        node = self._node
+        role_id = self._turn.role_id
+        if not node.roles.has(role_id):
+            return
+        entry = HistoryEntry(
+            "dialogue",
+            {"text": say},
+            source_id=role_id,
+            turn_id=self._turn.token.turn_id,
+        )
+        try:
+            patch = node.roles.apply(role_id, RolePatch.history_append(entry))
+        except Exception:
+            log.exception("[%s] 中断后的台词提交失败", role_id)
+            return
+        node.runtime._append_record(
+            "turn_partial",
+            {
+                "role_id": role_id,
+                "turn_id": self._turn.token.turn_id,
+                "reason": reason,
+                "say": say,
+                "patch": patch,
+            },
+        )
+        await node.events.emit(
+            PartialTurnCommitted(
+                role_id=role_id,
+                turn_id=self._turn.token.turn_id,
+                say=say,
+                reason=reason,
+                patch=patch,
+            )
+        )
+
+
 class Turn:
     """一个已获调度许可的回合，拥有 phase、中止、提交与 settle 状态。
 
@@ -109,6 +201,7 @@ class Turn:
         self.state = TurnState(current_token=ticket.token)
         self.knowledge_upto = 0
         self._committed = False
+        self._say_stream = _SayStream(self)
         self.result: TurnResult | None = None
         self.settled: asyncio.Future = asyncio.get_running_loop().create_future()
         self._task: asyncio.Task | None = None
@@ -156,6 +249,10 @@ class Turn:
             )
         self.raise_if_aborted()
 
+    async def say_delta(self, text: str) -> None:
+        """投影提交前的台词增量；实际流出由输出层能力与闸门决定。"""
+        await self._say_stream.say_delta(text)
+
     async def execute(self) -> TurnResult | None:
         """执行本回合，并在 settle 后返回结果；异常统一落为中止或补偿事实。"""
         self._task = asyncio.create_task(self._run())
@@ -190,6 +287,7 @@ class Turn:
             await self._finish_interrupted("error")
             return None
         finally:
+            await self._say_stream.close()
             completed = (
                 self.state.phase == TurnPhase.COMPLETED or self._committed
             )
@@ -202,6 +300,17 @@ class Turn:
                 self.state.advance_phase(TurnPhase.COMPLETED)
             if not self.settled.done():
                 self.settled.set_result(self.result)
+
+    def cancel(self, reason: str = "canceled") -> str:
+        """按 phase 取消；返回 canceled / too_late / settled。"""
+        if self.state.current_token is None:
+            return "settled"
+        if not self.state.is_precommit():
+            return "too_late"
+        self.state.request_abort(reason)
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        return "canceled"
 
     async def _finish_interrupted(
         self, reason: str, phase: TurnPhase | None = None
@@ -218,18 +327,8 @@ class Turn:
                 )
             )
         else:
+            await self._say_stream.commit_partial(reason)
             await self._emit_aborted(reason, phase)
-
-    def cancel(self, reason: str = "canceled") -> str:
-        """按 phase 取消；返回 canceled / too_late / settled。"""
-        if self.state.current_token is None:
-            return "settled"
-        if not self.state.is_precommit():
-            return "too_late"
-        self.state.request_abort(reason)
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-        return "canceled"
 
     async def _run(self) -> TurnResult | None:
         """编排一回合：生成 → 提交 → 交付；各相位 helper 可被 extension 覆盖。"""
@@ -257,14 +356,19 @@ class Turn:
         self, node: "RoleRuntime", token: TurnToken
     ) -> PreparedTurn:
         """BUILD + 模型生成 + S11 提交前审查；返回待提交回合。"""
-        trigger = node._trigger_for(self.ticket.trigger)
-        self.knowledge_upto = node.roles.last_seq(node.id)
+        trigger = node.runtime.enrich_trigger(
+            node.id, node._trigger_for(self.ticket.trigger)
+        )
+        view = node.roles.view(node.id)
+        self.knowledge_upto = view.last_seq if view is not None else 0
         outcome = await node.roles.run_turn(
             node.id,
             trigger,
             token,
             self,
             self.ticket.trigger.message_role,
+            history_exclude_seq=self.ticket.observation_seq,
+            say_stream=self if node.runtime._stream_say else None,
         )
         self.raise_if_token_invalid(token)
         prepared = PreparedTurn(
@@ -306,7 +410,7 @@ class Turn:
 
     async def _commit(
         self, node: "RoleRuntime", prepared: PreparedTurn
-    ) -> ResolvedTurnProduct:
+    ) -> RuntimeResolution:
         """提交点：READY 解析并观察，重新校验后才原子应用 RolePatch。
 
         ResponseParsed 仍可取消；通过 generation/abort 校验后进入 COMMITTING，
@@ -366,7 +470,7 @@ class Turn:
         self,
         node: "RoleRuntime",
         prepared: PreparedTurn,
-        resolved: ResolvedTurnProduct,
+        resolved: RuntimeResolution,
         turn_start: float,
     ) -> TurnResult:
         """交付：发送效果、组装结果、输出网关交付与指标。"""
@@ -406,7 +510,10 @@ class Turn:
             effects=delivered,
             knowledge_upto=self.knowledge_upto,
         )
-        await node.runtime._output_gateway.dispatch(TurnOutput(token, result))
+        say_already_streamed = self._say_stream.matches(response.say)
+        await node.runtime._output_gateway.dispatch(
+            TurnOutput(token, result, say_already_streamed=say_already_streamed)
+        )
         result.spoke = any(isinstance(action, Say) for action in result.executed)
         metrics["total_ms"] = round(
             (time.perf_counter() - turn_start) * 1000, 2

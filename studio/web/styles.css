@@ -225,6 +225,10 @@ h2 {
   color: var(--muted);
 }
 
+.badge[hidden] {
+  display: none;
+}
+
 .badge.offline {
   border-color: rgba(244, 201, 119, 0.25);
   background: rgba(244, 201, 119, 0.08);

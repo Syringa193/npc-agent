@@ -1,21 +1,25 @@
-"""边集：拓扑里的纯关系。
+"""边集：拓扑里的纯关系与方向策略。
 
-边只表示 source 可以把消息传给 target；target_id 可以是 "*"。
-边的增删由 EdgeSet 负责；权限、可见性、激活语义、改写与丢弃全部由
-graph/routing.py 的路由层处理，边本身不携带任何语义。
+边表示 source 可以把消息传给 target；target_id 可以是 "*"。方向策略与可选
+transform 只描述这条有向边如何处理经过的信息；权限/可见性/激活语义由
+graph/routing.py 解释，边本身不执行投递。
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True)
 class Edge:
-    """一条纯消息通道；target_id 可以是 "*" 表示任意目标。"""
+    """一条有向消息通道，携带本方向的策略与可选 transform。"""
 
     source_id: str
     target_id: str
+    policy: dict[str, Any] = field(default_factory=dict)
+    transform: Callable[[Any], Any] | None = None
 
     def snapshot(self) -> dict:
         """返回边的可观测快照。"""
@@ -24,7 +28,7 @@ class Edge:
 
 @dataclass
 class EdgeSet:
-    """边集：负责边增删与查询；不持有时间、权限或角色状态。"""
+    """边集：负责带方向策略的边增删与查询；不持有时间或角色状态。"""
 
     _edges: dict[tuple[str, str], Edge] = field(default_factory=dict)
 
@@ -33,7 +37,7 @@ class EdgeSet:
         self._edges[(edge.source_id, edge.target_id)] = edge
 
     def remove_edge(self, source_id: str, target_id: str) -> bool:
-        """输入层/剧本时间轴收权：删掉一条边。存在则删除并返回 True。"""
+        """删除一条边；存在则删除并返回 True。"""
         return self._edges.pop((source_id, target_id), None) is not None
 
     def edge(self, source_id: str, target_id: str) -> Edge | None:
@@ -46,6 +50,10 @@ class EdgeSet:
     def edges_from(self, source_id: str) -> list[Edge]:
         """返回某个源的全部出边（含通配边）。"""
         return [e for (s, _), e in self._edges.items() if s == source_id]
+
+    def all(self) -> list[Edge]:
+        """返回全部边；用于权限同步与观测。"""
+        return list(self._edges.values())
 
     def snapshot(self) -> list[dict]:
         """按源/目标排序返回全部边快照。"""

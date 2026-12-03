@@ -5,6 +5,11 @@ Runtime 已把模型输出解析为 GameResponse；本层只负责 fail-closed �
 """
 
 from .dispatcher import ActionDispatcher
-from .output_port import ActionResult, GameOutputPort
+from .output_port import ActionResult, GameOutputPort, StreamingGameOutputPort
 
-__all__ = ["ActionDispatcher", "ActionResult", "GameOutputPort"]
+__all__ = [
+    "ActionDispatcher",
+    "ActionResult",
+    "GameOutputPort",
+    "StreamingGameOutputPort",
+]

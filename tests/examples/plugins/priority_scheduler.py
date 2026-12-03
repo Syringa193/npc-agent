@@ -1,6 +1,6 @@
 """示例扩展：把调度顺序换成固定优先级。默认核心是 FIFO。"""
 
-from conversation.scheduler.priority import install_priority
+from conversation.scheduler import install_priority
 
 
 def setup(api) -> None:

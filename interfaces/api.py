@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from interfaces.boundary import BoundaryHooks
-from conversation.event_stream import EventStreamView
+from conversation.types import EventStreamView
 
 
 class InterfaceAPI:

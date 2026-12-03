@@ -6,7 +6,7 @@ import copy
 from typing import Any
 
 from conversation.actions import Action, Say
-from conversation.role.types import GameView
+from conversation.types import GameView
 from outbound.output_port import ActionResult
 from tests.support.text_game import TextGame
 
@@ -38,10 +38,6 @@ class TextGameAdapter:
         """返回调试用世界状态。"""
         return self._game.get_world_state()
 
-    def apply_state_update(self, updates: dict[str, Any]) -> None:
-        """应用廉价状态更新。"""
-        self._game.apply_state_update(updates)
-
     def export_state(self) -> dict[str, Any]:
         """导出控制台游戏的状态与角色视图。"""
         return {
@@ -63,7 +59,6 @@ class HeadlessGameAdapter:
         self.state: dict[str, Any] = {}
         self.role_views: dict[str, dict[str, Any]] = {}
         self.received: list[tuple[str, Action]] = []
-        self._revision = 0
         self.started = False
         self.stopped = False
 
@@ -87,16 +82,11 @@ class HeadlessGameAdapter:
         view = self.role_views.get(role_id)
         if view is None:
             return None
-        return GameView(role_id, str(self._revision), copy.deepcopy(view))
+        return GameView(role_id, copy.deepcopy(view))
 
     def get_world_state(self) -> dict[str, Any]:
         """返回世界状态副本。"""
         return copy.deepcopy(self.state)
-
-    def apply_state_update(self, updates: dict[str, Any]) -> None:
-        """合并廉价状态更新。"""
-        self.state.update(updates)
-        self._revision += 1
 
     def export_state(self) -> dict[str, Any]:
         """导出内存游戏的状态与角色视图。"""

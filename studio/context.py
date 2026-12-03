@@ -1,4 +1,4 @@
-"""Studio 的上下文装配：纯文本指令与统一事实台账。"""
+"""Studio 的上下文装配：纯文本指令与事实台账投影。"""
 
 from __future__ import annotations
 
@@ -8,20 +8,21 @@ from conversation.role.context.builder import ContextBuilder
 from conversation.role.protocols import ContextContributor, ContextRolePort
 from conversation.role.context.sources import (
     DialogueHistory,
-    GameStateContributor,
+    GameViewContributor,
     RoleGoals,
     RolePersona,
+    RoleStateContributor,
     WorldLore,
     dialogue_sources,
 )
-from conversation.role.context.state import RoleStateContributor
-from conversation.role.types import GameView, Message, StabilityTier
+from conversation.role.types import Message, StabilityTier
+from studio.ledger import FactLedger
 from studio.profiles import ProfileDefinition
-from studio.project import FactSpec, StudioProject
+from studio.project import StudioProject
 
 _SPEECH_INSTRUCTIONS = """你是互动叙事或游戏中的角色。根据角色卡、已知事实、对话历史和当前输入，
 保持角色一致，用自然语言回应。你不是旁白，不要替玩家做决定。
-只输出一个 JSON 对象，格式：{"version":1,"say":"角色说的话","actions":[],"effects":[],"tools":[]}。
+只输出一个 JSON 对象，格式：{"say":"角色说的话","actions":[],"effects":[],"tools":[]}。
 say 可以是字符串或 null；选择沉默时使用 null。actions、effects、tools 始终为空数组。
 当输入以"[本轮触发]"开头时，你可以回应，也可以保持沉默。"""
 
@@ -31,6 +32,7 @@ class StudioInstructions:
 
     source = "system_instructions"
     tier = StabilityTier.STATIC
+    order = 0
 
     def __init__(self, mode: str) -> None:
         """保存项目模式，用于调整叙述边界。"""
@@ -40,7 +42,6 @@ class StudioInstructions:
         self,
         role: ContextRolePort,
         trigger: dict[str, Any],
-        game_view: GameView | None,
     ) -> list[Message]:
         """渲染纯文本角色的系统指令。"""
         suffix = (
@@ -56,27 +57,22 @@ class KnowledgeContributor:
 
     source = "known_facts"
     tier = StabilityTier.VOLATILE
+    order = 10
 
-    def __init__(
-        self,
-        facts: dict[str, FactSpec],
-        known_by: dict[str, set[str]],
-    ) -> None:
-        """绑定事实定义与运行时知识持有关系。"""
-        self._facts = facts
-        self._known_by = known_by
+    def __init__(self, ledger: FactLedger) -> None:
+        """绑定运行时知识台账。"""
+        self._ledger = ledger
 
     def render(
         self,
         role: ContextRolePort,
         trigger: dict[str, Any],
-        game_view: GameView | None,
     ) -> list[Message]:
         """渲染当前角色已知事实；未揭示内容不会出现。"""
         lines = [
             f"- {fact.text}"
-            for fact_id, fact in sorted(self._facts.items())
-            if role.id in self._known_by.get(fact_id, set())
+            for fact in self._ledger.facts()
+            if self._ledger.knows(role.id, fact.id)
         ]
         if not lines:
             return []
@@ -86,8 +82,7 @@ class KnowledgeContributor:
 def build_context_builder(
     project: StudioProject,
     profile: ProfileDefinition,
-    facts: dict[str, FactSpec],
-    known_by: dict[str, set[str]],
+    ledger: FactLedger,
 ) -> ContextBuilder:
     """按策略模板装配全局上下文来源。"""
     builder = ContextBuilder()
@@ -99,14 +94,14 @@ def build_context_builder(
             [
                 RolePersona(),
                 RoleGoals(),
-                KnowledgeContributor(facts, known_by),
+                KnowledgeContributor(ledger),
                 DialogueHistory(),
-                GameStateContributor(),
+                GameViewContributor(),
             ]
         )
     else:
         contributors = list(dialogue_sources(project.lore))
-        contributors.append(KnowledgeContributor(facts, known_by))
+        contributors.append(KnowledgeContributor(ledger))
     contributors.append(RoleStateContributor())
     for contributor in contributors:
         builder.register(contributor)

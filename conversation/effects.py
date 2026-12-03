@@ -20,8 +20,12 @@ from conversation.types import (
     EffectHandler,
     EffectResult,
     EffectTarget,
+    parse_permission,
+    permission_for,
 )
 from conversation.turn_events import TurnAborted, TurnCompleted, TurnSettled
+
+UPDATE_CARD = "update_card"
 
 
 @dataclass(frozen=True)
@@ -158,14 +162,6 @@ class EffectRegistry:
 
         return remove
 
-    def kinds(self) -> tuple[str, ...]:
-        """返回排序后的全部已知效果 kind（观测用）。"""
-        return tuple(sorted(self._descriptions))
-
-    def declarable_kinds(self) -> tuple[str, ...]:
-        """返回允许 LLM 声明的效果 kind（提示词与解析器共用）。"""
-        return tuple(sorted(self._declarable))
-
     def parse_declarable(self, kind: str, item: dict[str, Any]) -> Effect:
         """用该 kind 的 codec 解析模型效果；未注册 codec 时用通用信封。"""
         if kind not in self._declarable:
@@ -175,13 +171,6 @@ class EffectRegistry:
         if effect.kind != kind:
             raise ValueError("效果 codec 返回了不一致的 kind")
         return effect
-
-    def schemas(self) -> dict[str, dict[str, Any]]:
-        """返回全部可声明效果的 JSON schema。"""
-        return {
-            kind: (self._codecs.get(kind) or GenericEffectCodec()).schema()
-            for kind in sorted(self._declarable)
-        }
 
     async def apply(
         self, node: EffectTarget, effect: Effect
@@ -195,10 +184,20 @@ class EffectRegistry:
             result = await result
         return result
 
+    def kinds(self) -> tuple[str, ...]:
+        """返回排序后的全部已知效果 kind（观测用）。"""
+        return tuple(sorted(self._descriptions))
 
-def default_effect_registry() -> EffectRegistry:
-    """核心空注册表；内置 kind 由 runtime 装配时注册，语义 kind 由插件注册。"""
-    return EffectRegistry()
+    def declarable_kinds(self) -> tuple[str, ...]:
+        """返回允许 LLM 声明的效果 kind（提示词与解析器共用）。"""
+        return tuple(sorted(self._declarable))
+
+    def schemas(self) -> dict[str, dict[str, Any]]:
+        """返回全部可声明效果的 JSON schema。"""
+        return {
+            kind: (self._codecs.get(kind) or GenericEffectCodec()).schema()
+            for kind in sorted(self._declarable)
+        }
 
 
 class EffectGuardPlugin:
@@ -209,7 +208,9 @@ class EffectGuardPlugin:
     """
 
     def __init__(self, *, permissions: dict[tuple[str, str], dict]) -> None:
-        """保存通道权限表与已使用配额。"""
+        """原地规范化通道权限表并保存已使用配额。"""
+        for key, value in list(permissions.items()):
+            permissions[key] = parse_permission(value)
         self._permissions = permissions
         self._used: dict[tuple[str, str, str], int] = {}
 
@@ -220,18 +221,14 @@ class EffectGuardPlugin:
         api.on_event(TurnAborted, self._release)
         api.on_event(TurnSettled, self._release)
 
-    def _permission(self, source: str, target: str) -> dict | None:
-        """取精确权限条目；不存在时回退到该源的通配权限。"""
-        return self._permissions.get((source, target)) or self._permissions.get(
-            (source, "*")
-        )
-
     def _route(self, effect: Effect) -> Effect | EffectDrop:
         """拒绝越权 kind 或超配额效果；可信效果直接放行。"""
         origin_turn_id = str(effect.meta.get("origin_turn_id", ""))
         if not origin_turn_id:
             return effect
-        permission = self._permission(effect.source_id, effect.target_id)
+        permission = permission_for(
+            self._permissions, effect.source_id, effect.target_id
+        )
         if permission is None or effect.kind not in permission["writes"]:
             return EffectDrop(effect, "effect_not_allowed")
         key = (effect.source_id, effect.target_id, origin_turn_id)
@@ -243,12 +240,13 @@ class EffectGuardPlugin:
 
     def _release(self, event: Any) -> None:
         """回合结束后释放该回合的来源效果配额。"""
-        turn_id = event.turn_id
+        turn_id = (
+            event.result.turn_id
+            if isinstance(event, TurnCompleted)
+            else event.turn_id
+        )
         for key in [key for key in self._used if key[2] == turn_id]:
             self._used.pop(key, None)
-
-
-UPDATE_CARD = "update_card"
 
 
 def install_card_updates(api: Any) -> None:
@@ -269,6 +267,5 @@ __all__ = [
     "EffectRegistry",
     "GenericEffectCodec",
     "UPDATE_CARD",
-    "default_effect_registry",
     "install_card_updates",
 ]

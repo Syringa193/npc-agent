@@ -1,4 +1,4 @@
-"""表层插件宿主：runtime 持有实例，插件目录仍在 conversation/plugins。
+"""表层插件宿主：runtime 持有实例，集中管理插件注册与固定相位执行。
 
 插件注册集中在这里，执行由 runtime 在固定相位调用；graph/scheduler/role
 不持有插件注册表，也不 import 本模块。所有依赖都必须由 runtime 显式注入，
@@ -12,21 +12,18 @@ import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from conversation.actions import ActionRegistry
 from conversation.effects import EffectRegistry
-from conversation.event_stream import EventStream
-from conversation.plugins.api import PluginAPI
-from conversation.plugins.policy_chains import (
-    BusyPolicyChain,
-    GateChain,
-    PrecommitChain,
-)
-from conversation.tool_registry import ToolRegistry
-from conversation.role.types import RoleUpdateRegistry
-from conversation.scheduler.rules import CompositeRule
-from conversation.types import Effect, EffectDrop
+from conversation.role.agent.tools import ToolRegistry
+from conversation.types import Effect, EffectDrop, EventStream
+
+from .api import PluginAPI
+from .precommit import PrecommitChain
+
+if TYPE_CHECKING:
+    from conversation.activation.binding import ActivationBindings
 
 log = logging.getLogger(__name__)
 
@@ -40,23 +37,19 @@ class PluginHost:
         events: EventStream,
         runtime: Any,
         tool_registry: ToolRegistry,
-        activation_gate: GateChain,
-        busy_policy: BusyPolicyChain,
+        activation: "ActivationBindings",
         precommit_policy: PrecommitChain,
         effects: EffectRegistry,
         action_registry: ActionRegistry,
-        role_updates: RoleUpdateRegistry,
     ) -> None:
         """保存 runtime 组件并初始化各类注册表。"""
         self.events = events
         self.runtime = runtime
         self.tool_registry = tool_registry
-        self.activation_gate = activation_gate
-        self.busy_policy = busy_policy
+        self.activation = activation
         self.precommit_policy = precommit_policy
         self.effects = effects
         self.action_registry = action_registry
-        self.role_updates = role_updates
         self._route_middlewares: list[tuple[str | None, str | None, Callable]] = []
         self._scheduler_orders: list[Callable] = []
         self._scheduler_readiness: list[Callable] = []
@@ -90,11 +83,18 @@ class PluginHost:
                 self._scheduler_restore = None
                 restore()
             return
-        rule = CompositeRule(self._scheduler_orders, self._scheduler_readiness)
         if self._scheduler_restore is None:
-            self._scheduler_restore = self.runtime.set_scheduler_rule(rule)
+            self._scheduler_restore = (
+                self.runtime.set_scheduler_plugin_components(
+                    orders=self._scheduler_orders,
+                    readiness=self._scheduler_readiness,
+                )
+            )
         else:
-            self.runtime.set_scheduler_rule(rule)
+            self.runtime.set_scheduler_plugin_components(
+                orders=self._scheduler_orders,
+                readiness=self._scheduler_readiness,
+            )
 
     def register_scheduler_order(self, order: Callable) -> Callable[[], None]:
         """注册一个稳定排序策略，返回撤销函数。"""
@@ -131,12 +131,10 @@ class PluginHost:
             events=self.events,
             views=self.runtime.plugin_views,
             tool_registry=self.tool_registry,
-            activation_gate=self.activation_gate,
-            busy_policy=self.busy_policy,
+            activation=self.activation,
             precommit_policy=self.precommit_policy,
             effect_registry=self.effects,
             action_registry=self.action_registry,
-            role_updates=self.role_updates,
             register_scheduler_order=self.register_scheduler_order,
             register_scheduler_readiness=self.register_scheduler_readiness,
             register_route_middleware=self.register_route_middleware,
@@ -145,11 +143,20 @@ class PluginHost:
         )
 
     # -- runtime 相位调用 ------------------------------------------------
+    def _background_done(self, task: asyncio.Future) -> None:
+        """清理后台任务，并记录被隔离的异常。"""
+        self._background_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error("插件后台任务异常（已隔离）", exc_info=exc)
+
     def spawn(self, awaitable: Awaitable[Any]) -> asyncio.Future:
         """跟踪一个插件后台协程；wait_idle 会等待它落地。"""
         task = asyncio.ensure_future(awaitable)
         self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        task.add_done_callback(self._background_done)
         return task
 
     async def route(self, effect: Effect) -> Effect | EffectDrop | None:
@@ -178,11 +185,12 @@ class PluginHost:
     def capabilities(self) -> dict:
         """返回当前插件能力与独占注册点的观测快照。"""
         return {
-            "scheduler_rule": type(self.runtime.scheduler.rule).__name__,
+            "scheduler_rule": self.runtime.scheduler_snapshot()["rule"],
             "scheduler_orders": len(self._scheduler_orders),
             "scheduler_readiness": len(self._scheduler_readiness),
-            "activation_policies": self.activation_gate.count,
-            "busy_policies": self.busy_policy.count,
+            "activation_policies": self.activation.global_policy_count,
+            "default_activation": self.activation.has_default_strategy,
+            "role_activation_overrides": self.activation.role_override_count,
             "precommit_policies": self.precommit_policy.count,
             "route_middlewares": len(self._route_middlewares),
             "effect_kinds": list(self.effects.kinds()),

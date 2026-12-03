@@ -1,50 +1,168 @@
-"""信息传递：真实交付后沿出边把台词作为 speech effect 投递给邻居。
+"""传播：从一个已提交回合生成 speech effects，并负责单条/批量分发。
 
-只负责“谁把哪句话传给谁”，不解释通道权限、定向受众或可见性；这些由
-routing.py 的路由层修改或过滤。传播深度只用于收口环路。
+本模块拥有传播深度、逐边分发、投递任务收尾与定向受众清理；逐边权限、
+可见性与信息修改委托给 routing。投递端口由 Graph 从 runtime 注入，避免
+传播层反向依赖执行机制。
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from conversation.actions import Say
-from conversation.turn_events import TurnAborted, TurnCompleted, TurnSettled
-from conversation.types import Activation, Effect, EffectResult, EffectTarget
 from conversation.role.types import HistoryEntry
+from conversation.turn_events import TurnCompleted
+from conversation.types import (
+    Activation,
+    Effect,
+    EffectResult,
+    EffectTarget,
+    effect_turn_id,
+)
+
+from .edges import Edge
+from .routing import ChannelRouting
 
 
 class SpeechPropagation:
-    """回合真实交付后沿拓扑出边传播 speech 的默认实现。"""
+    """把回合实际执行的 Say 投影成 speech effects，并负责分发。"""
 
-    def __init__(
-        self,
-        *,
-        max_depth: int = 8,
-        on_turn_delivered: Callable[[str], None] | None = None,
-    ) -> None:
-        """设置传播深度与可选的回合清理回调。"""
+    def __init__(self, *, max_depth: int = 8) -> None:
+        """设置最大传播深度；投递端口由 bind 注入。"""
         self._max_depth = max(1, int(max_depth))
-        self._on_turn_delivered = on_turn_delivered
-        self._api: Any = None
-        self._topology: Any = None
+        self._deliver_later: Callable[[Effect], Any] | None = None
+        self._spawn: Callable[[Any], Any] | None = None
         self._propagating: set[str] = set()
 
-    def install(self, api: Any) -> None:
-        """注册 speech 处理器与交付后扇出。"""
-        if self._api is not None:
-            raise RuntimeError("SpeechPropagation 已经安装")
-        self._api = api
-        self._topology = api.views.topology
-        api.register_effect("speech", self._receive_speech, "节点间话语")
-        api.on_event(TurnCompleted, self._on_completed)
-        api.on_event(TurnAborted, self._on_aborted)
-        api.on_event(TurnSettled, self._on_settled)
+    def bind(
+        self,
+        deliver_later: Callable[[Effect], Any] | None,
+        spawn: Callable[[Any], Any] | None,
+    ) -> None:
+        """绑定 runtime 提供的后台投递与任务跟踪端口。"""
+        self._deliver_later = deliver_later
+        self._spawn = spawn
+
+    # -- 分发 ------------------------------------------------------------
+    def transmit_turn(
+        self,
+        event: TurnCompleted,
+        edges: Iterable[Edge],
+        routing: ChannelRouting | None,
+    ) -> None:
+        """按出边批量分发一个回合的 speech；无目标时清理定向受众。"""
+        turn_id = event.result.turn_id
+        edge_list = list(edges)
+        effects = self.effects(
+            event, [edge.target_id for edge in edge_list]
+        )
+        if not effects:
+            self.finish_turn(turn_id, routing)
+            return
+        deliveries = []
+        for edge, effect in zip(edge_list, effects):
+            prepared = self._prepare(edge, effect, routing)
+            if prepared is None or self._deliver_later is None:
+                continue
+            delivery = self._deliver_later(prepared)
+            if delivery is not None:
+                deliveries.append(delivery)
+        if not deliveries:
+            self.finish_turn(turn_id, routing)
+            return
+        self._propagating.add(turn_id)
+        spawn = self._spawn or asyncio.ensure_future
+        spawn(self._after_delivery(turn_id, deliveries, routing))
+
+    def transmit(
+        self,
+        edge: Edge,
+        effect: Effect,
+        routing: ChannelRouting | None = None,
+    ) -> bool:
+        """按单条边分发一个 effect，返回是否已交给投递端口。"""
+        if self._deliver_later is None:
+            return False
+        prepared = self._prepare(edge, effect, routing)
+        if prepared is None:
+            return False
+        return self._deliver_later(prepared) is not None
+
+    def finish_turn(
+        self, turn_id: str, routing: ChannelRouting | None = None
+    ) -> None:
+        """传播任务落地后清理该回合的定向受众。"""
+        if turn_id in self._propagating:
+            return
+        if routing is not None:
+            routing.clear(turn_id)
+
+    async def _after_delivery(
+        self,
+        turn_id: str,
+        deliveries: list,
+        routing: ChannelRouting | None,
+    ) -> None:
+        """等待本回合分发落地，再释放定向受众标记。"""
+        try:
+            await asyncio.gather(*deliveries, return_exceptions=True)
+        finally:
+            self._propagating.discard(turn_id)
+            self.finish_turn(turn_id, routing)
 
     @staticmethod
-    def _receive_speech(node: EffectTarget, effect: Effect) -> EffectResult:
+    def _prepare(
+        edge: Edge,
+        effect: Effect,
+        routing: ChannelRouting | None,
+    ) -> Effect | None:
+        """交给 routing 做逐边修改；丢弃或无效结果返回 None。"""
+        if routing is None:
+            return effect
+        prepared = routing.prepare(edge, effect)
+        return prepared if isinstance(prepared, Effect) else None
+
+    # -- 生成 ------------------------------------------------------------
+    def effects(
+        self, event: TurnCompleted, targets: Iterable[str]
+    ) -> list[Effect]:
+        """按回合结果生成 speech effects；会议、空台词或超深回合返回空。"""
+        if event.trigger.meta.get("meeting_id"):
+            return []
+        lines = [
+            action.text
+            for action in event.result.executed
+            if isinstance(action, Say) and action.text
+        ]
+        if not lines:
+            return []
+        try:
+            depth = int(event.trigger.meta.get("depth", 0))
+        except (TypeError, ValueError, OverflowError):
+            return []
+        if depth < 0 or depth >= self._max_depth:
+            return []
+        text = "\n".join(lines)
+        return [
+            Effect(
+                source_id=event.role_id,
+                target_id=target_id,
+                kind="speech",
+                data={"text": text},
+                message_role="user",
+                activation=Activation.AUTO,
+                meta={
+                    "turn_id": event.result.turn_id,
+                    "depth": depth + 1,
+                },
+            )
+            for target_id in targets
+        ]
+
+    @staticmethod
+    def receive_speech(node: EffectTarget, effect: Effect) -> EffectResult:
         """目标节点收到话语：记录观察，并按 effect.activation 决定开工。"""
         visible = effect.meta.get("visible") is not False
         source = effect.source_id or None
@@ -60,103 +178,13 @@ class SpeechPropagation:
                 {"kind": "heard_speech", "text": description},
                 source_id=source if visible else None,
                 message_role="user",
-                turn_id=str(
-                    effect.meta.get("turn_id", effect.meta.get("origin_turn_id", ""))
-                ),
+                turn_id=effect_turn_id(effect),
             )
         )
         return EffectResult(
             request_work=effect.activation is not Activation.NEVER,
             reason="speech",
         )
-
-    def _on_completed(self, event: TurnCompleted) -> None:
-        """从真实执行结果提取台词并沿出边扇出。"""
-        if event.trigger.meta.get("meeting_id"):
-            self._finish(event.turn_id)
-            return
-        lines = [
-            action.text
-            for action in event.result.executed
-            if isinstance(action, Say) and action.text
-        ]
-        if not lines:
-            self._finish(event.turn_id)
-            return
-        try:
-            depth = int(event.trigger.meta.get("depth", 0))
-        except (TypeError, ValueError, OverflowError):
-            self._finish(event.turn_id)
-            return
-        if depth < 0 or depth >= self._max_depth:
-            self._finish(event.turn_id)
-            return
-        text = "\n".join(lines)
-        deliveries = [
-            self._api.deliver_effect_later(
-                Effect(
-                    source_id=event.role_id,
-                    target_id=target_id,
-                    kind="speech",
-                    data={"text": text},
-                    message_role="user",
-                    activation=Activation.AUTO,
-                    meta={
-                        "turn_id": event.turn_id,
-                        "depth": depth + 1,
-                    },
-                )
-            )
-            for target_id in self._targets_of(event.role_id)
-        ]
-        if deliveries and self._on_turn_delivered is not None:
-            self._propagating.add(event.turn_id)
-            self._api.spawn(self._after_delivery(event.turn_id, deliveries))
-        elif not deliveries:
-            self._finish(event.turn_id)
-
-    def _on_aborted(self, event: TurnAborted) -> None:
-        """中止回合释放可选清理回调；待传播任务仍由投递任务收尾。"""
-        if event.turn_id not in self._propagating:
-            self._finish(event.turn_id)
-
-    def _on_settled(self, event: TurnSettled) -> None:
-        """无待传播任务时清理；有任务时由 _after_delivery 收尾。"""
-        if event.turn_id not in self._propagating:
-            self._finish(event.turn_id)
-
-    async def _after_delivery(self, turn_id: str, deliveries: list) -> None:
-        """等待本回合传播落地后通知清理；取消时也要释放受众标记。"""
-        try:
-            await asyncio.gather(*deliveries, return_exceptions=True)
-        finally:
-            self._propagating.discard(turn_id)
-            self._finish(turn_id)
-
-    def _finish(self, turn_id: str) -> None:
-        """调用可选的回合清理回调。"""
-        if self._on_turn_delivered is not None:
-            self._on_turn_delivered(turn_id)
-
-    def _targets_of(self, source_id: str) -> list[str]:
-        """返回出边的在场目标；通配边展开并跳过来源与未知成员。"""
-        members = set(self._topology.members())
-        targets: list[str] = []
-        seen: set[str] = set()
-        for edge in self._topology.out_edges(source_id):
-            target = edge.target_id
-            if target == "*":
-                candidates = members
-            elif target in members:
-                candidates = (target,)
-            else:
-                continue
-            for candidate in candidates:
-                if candidate == source_id or candidate in seen:
-                    continue
-                seen.add(candidate)
-                targets.append(candidate)
-        return targets
 
 
 __all__ = ["SpeechPropagation"]

@@ -1,7 +1,7 @@
-"""角色内部钩子：角色级增量与全局 parent 的链式执行。
+"""角色内部钩子：全角色共享一条链式总线。
 
-每个 Role 持有自己的 RoleHooks，可挂全局默认 parent。transform 支持链式
-改写，tool gate 全部通过才放行；HookBus 负责隔离回调异常。
+transform 支持链式改写，tool gate 全部通过才放行；HookBus 负责隔离回调异常。
+钩子只接收回合令牌，不感知角色级实例或节点状态。
 """
 
 from __future__ import annotations
@@ -10,9 +10,8 @@ import inspect
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from conversation.role.hooks.hook_bus import HookBus
 from conversation.role.types import (
-    ContextBuild,
+    AssembledContext,
     LLMRequestOptions,
     ModelResponse,
     RoleHookContext,
@@ -21,6 +20,8 @@ from conversation.role.types import (
     ToolLoopState,
 )
 
+from .hook_bus import HookBus
+
 if TYPE_CHECKING:
     from conversation.role.protocols import (
         AfterContextBuild,
@@ -28,22 +29,20 @@ if TYPE_CHECKING:
         AfterToolCall,
         BeforeLLMRequest,
         BeforeToolCall,
-        RoleHooksStack,
         ToolLoopContinue,
     )
 
 
 class RoleHooks:
-    """角色级钩子总线，本角色增量先于 parent 全局默认执行。
+    """全角色共享的钩子总线。
 
     transform 可链式改写；gate 必须全部返回 bool True 才放行。解析与结果路由由
     装配期能力注入，不属于角色 hooks。
     """
 
-    def __init__(self, parent: "RoleHooksStack | None" = None) -> None:
-        """创建空总线，并可挂一个全局 parent。"""
+    def __init__(self) -> None:
+        """创建空总线。"""
         self._bus = HookBus()
-        self._parent = parent
 
     @staticmethod
     def _adapt_transform(fn: Callable) -> Callable:
@@ -84,16 +83,14 @@ class RoleHooks:
         return self._bus.on_transform("after_context_build", self._adapt_transform(fn))
 
     async def after_context_build(
-        self, context: RoleHookContext, build: "ContextBuild"
-    ) -> "ContextBuild":
-        """依次执行本角色与 parent 的上下文变换。"""
+        self, context: RoleHookContext, build: "AssembledContext"
+    ) -> "AssembledContext":
+        """依次执行上下文变换。"""
         _, build = await self._bus.transform(
             "after_context_build", (context, build)
         )
-        if self._parent is not None:
-            build = await self._parent.after_context_build(context, build)
-        if not isinstance(build, ContextBuild):
-            raise TypeError("after_context_build 必须返回 ContextBuild")
+        if not isinstance(build, AssembledContext):
+            raise TypeError("after_context_build 必须返回 AssembledContext")
         return build
 
     def on_before_llm_request(
@@ -105,12 +102,10 @@ class RoleHooks:
     async def before_llm_request(
         self, context: RoleHookContext, options: LLMRequestOptions
     ) -> LLMRequestOptions:
-        """依次执行本角色与 parent 的请求参数变换。"""
+        """依次执行请求参数变换。"""
         _, options = await self._bus.transform(
             "before_llm_request", (context, options)
         )
-        if self._parent is not None:
-            options = await self._parent.before_llm_request(context, options)
         if not isinstance(options, LLMRequestOptions):
             raise TypeError("before_llm_request 必须返回 LLMRequestOptions")
         return options
@@ -124,12 +119,10 @@ class RoleHooks:
     async def after_parse(
         self, context: RoleHookContext, response: "ModelResponse"
     ) -> "ModelResponse":
-        """依次执行本角色与 parent 的响应变换。"""
+        """依次执行响应变换。"""
         _, response = await self._bus.transform(
             "after_parse", (context, response)
         )
-        if self._parent is not None:
-            response = await self._parent.after_parse(context, response)
         if not isinstance(response, ModelResponse):
             raise TypeError("after_parse 必须返回 ModelResponse")
         return response
@@ -146,11 +139,9 @@ class RoleHooks:
         self, context: RoleHookContext, call_context: ToolCallContext
     ) -> bool:
         """所有放行钩子通过才允许调用工具。"""
-        if not await self._bus.gate("before_tool_call", (context, call_context)):
-            return False
-        if self._parent is not None:
-            return await self._parent.before_tool_call(context, call_context)
-        return True
+        return await self._bus.gate(
+            "before_tool_call", (context, call_context)
+        )
 
     def on_after_tool_call(
         self, fn: "AfterToolCall"
@@ -161,12 +152,10 @@ class RoleHooks:
     async def after_tool_call(
         self, context: RoleHookContext, exchange: ToolExchange
     ) -> ToolExchange:
-        """依次执行本角色与 parent 的工具结果变换。"""
+        """依次执行工具结果变换。"""
         _, exchange = await self._bus.transform(
             "after_tool_call", (context, exchange)
         )
-        if self._parent is not None:
-            exchange = await self._parent.after_tool_call(context, exchange)
         if not isinstance(exchange, ToolExchange):
             raise TypeError("after_tool_call 必须返回 ToolExchange")
         return exchange
@@ -181,8 +170,4 @@ class RoleHooks:
         self, context: RoleHookContext, state: ToolLoopState
     ) -> bool:
         """所有继续闸门通过才请求下一次模型。"""
-        if not await self._bus.gate("tool_loop_continue", (context, state)):
-            return False
-        if self._parent is not None:
-            return await self._parent.tool_loop_continue(context, state)
-        return True
+        return await self._bus.gate("tool_loop_continue", (context, state))

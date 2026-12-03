@@ -1,146 +1,276 @@
-"""角色运行期服务：可替换能力的组合与回合执行协调。
+"""Role 写侧实现：字段事务、快照与历史投影。
 
-RoleServices 是 Role 与具体实现之间的唯一适配层：context/compaction、
-provider、records、hooks、events、schema 来源、工具、parser/router 与
-role updates 都由这里持有并适配；记忆策略由装配期 contributor 安装，
-不在这里保存。Role 只调用稳定方法，不感知实现类型。
-
-服务不保存角色状态：history、seq、card 与派生策略仍只属于 Role。
+Role 仍是直属字段、公共入口与不变量的唯一所有者；本模块只承接这些操作的
+实现，不持有状态、不引入新门面。所有函数都接收活 Role，公开方法只做薄委托。
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import copy
+import time
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from conversation.role.agent.response_parse import DefaultResponseParse
-from conversation.role.agent.result_router import DefaultResultRouter
-from conversation.role.agent.role_agent import RoleAgent
-from conversation.role.protocols import (
-    AgentTurnHost,
-    ContextPipeline,
-    EventSink,
-    GameViewProvider,
-    LLMProvider,
-    ResponseParse,
-    ResultRouter,
-    RoleHooksPort,
-    SchemaSource,
-    ToolGateway,
-    ToolSchemaProvider,
-)
-from conversation.role.types import (
-    AgentTurnOutcome,
-    Record,
-    RecordStore,
-    RoleUpdateRegistry,
-    TurnToken,
-    default_role_update_registry,
+from .types import (
+    ContextPolicy,
+    HistoryEntry,
+    RoleCard,
+    RolePatch,
+    RoleUpdate,
+    RoleUpdateError,
+    ToolPolicy,
 )
 
 if TYPE_CHECKING:
     from conversation.role.role import Role
-    from conversation.role.types import RoleUpdate
+
+_WRITABLE_FIELDS = frozenset({"card", "history", "configs"})
 
 
-class RoleServices:
-    """单角色能力组合器；持有可替换实现并暴露稳定执行/适配方法。"""
+@dataclass(frozen=True)
+class _RoleSnapshot:
+    """一次写入前的角色现场，用于失败时整体回滚。"""
 
-    def __init__(
-        self,
-        *,
-        context: ContextPipeline,
-        provider: LLMProvider,
-        records: RecordStore,
-        hooks: RoleHooksPort,
-        events: EventSink,
-        game_view_provider: GameViewProvider,
-        effects: SchemaSource,
-        actions: SchemaSource,
-        tool_gateway: ToolGateway | None = None,
-        tool_schema_provider: ToolSchemaProvider | None = None,
-        llm_timeout_seconds: float | None = 20.0,
-        response_parse: ResponseParse | None = None,
-        result_router: ResultRouter | None = None,
-        role_updates: RoleUpdateRegistry | None = None,
-    ) -> None:
-        """保存共享能力与默认实现；服务之间不互相持有状态。"""
-        self._context = context
-        self._provider = provider
-        self._records = records
-        self._hooks = hooks
-        self._events = events
-        self._game_view_provider = game_view_provider
-        self._effects = effects
-        self._actions = actions
-        self._tool_gateway = tool_gateway
-        self._tool_schema_provider = tool_schema_provider
-        self._llm_timeout_seconds = llm_timeout_seconds
-        self._response_parse = response_parse or DefaultResponseParse()
-        self._result_router = result_router or DefaultResultRouter()
-        self._role_updates = role_updates or default_role_update_registry()
-        self._agent: RoleAgent | None = None
+    card: RoleCard
+    configs: dict[str, Any]
+    history: list[HistoryEntry]
+    seq: int
+    local_seq: int
 
-    async def execute_turn(
-        self,
-        role: "Role",
-        trigger: dict,
-        token: TurnToken,
-        role_runtime: AgentTurnHost,
-        message_role: str = "system",
-    ) -> AgentTurnOutcome:
-        """通过惰性装配的 RoleAgent 执行一个回合。"""
-        return await self._agent_instance().run(
-            role, trigger, token, role_runtime, message_role
-        )
 
-    def _agent_instance(self) -> RoleAgent:
-        """返回本角色复用的 RoleAgent，并完成首次依赖装配。"""
-        if self._agent is None:
-            self._agent = RoleAgent(
-                context_builder=self._context,
-                llm_provider=self._provider,
-                role_hooks=self._hooks,
-                events=self._events,
-                records=self._records,
-                game_view_provider=self._game_view_provider,
-                tool_gateway=self._tool_gateway,
-                tool_schema_provider=self._tool_schema_provider,
-                llm_timeout_seconds=self._llm_timeout_seconds,
-                response_parse=self._response_parse,
-                result_router=self._result_router,
+def _validate_config_values(configs: dict[str, Any]) -> None:
+    """校验已知配置键；未知键是开放配置，不解释也不拒绝。"""
+    if not isinstance(configs, dict):
+        raise RoleUpdateError("configs 必须是字典")
+    try:
+        context = configs.get("context", {})
+        tool = configs.get("tool", {})
+        if not isinstance(context, dict):
+            raise TypeError("configs.context 必须是字典")
+        if not isinstance(tool, dict):
+            raise TypeError("configs.tool 必须是字典")
+        ContextPolicy.from_dict(context)
+        ToolPolicy.from_dict(tool)
+    except (TypeError, ValueError) as exc:
+        raise RoleUpdateError(f"角色配置非法: {exc}") from exc
+
+
+def validate_configs(role: "Role") -> None:
+    """校验角色当前的已知配置键。"""
+    _validate_config_values(role._configs)
+
+
+def _capture_state(role: "Role") -> _RoleSnapshot:
+    """复制当前直属状态，供写事务失败时恢复。"""
+    return _RoleSnapshot(
+        card=copy.deepcopy(role._card),
+        configs=copy.deepcopy(role._configs),
+        history=copy.deepcopy(role._history),
+        seq=role._seq,
+        local_seq=role._local_seq,
+    )
+
+
+def _restore_state(role: "Role", state: _RoleSnapshot) -> None:
+    """把角色直属状态恢复到写入前的现场。"""
+    role._card = state.card
+    role._configs = state.configs
+    role._history = state.history
+    role._seq = state.seq
+    role._local_seq = state.local_seq
+
+
+def apply_patch(role: "Role", patch: RolePatch) -> RolePatch:
+    """原子应用字段更新与历史追加，并一次性提交角色记录。
+
+    `card` 支持 RoleCard 或直接字段映射；configs 按键合并，已知的 context/tool
+    配置在提交前校验，未知键原样保存；`history` 只做追加。角色状态先在本事务
+    内修改，再由 RoleStore 一次提交记录，失败回滚全部状态。返回值仍是 RolePatch：
+    已提交的历史以一条 `RoleUpdate("history", 已提交历史)` 表示。
+    """
+    if not patch.updates:
+        return RolePatch()
+
+    previous = _capture_state(role)
+    audit_updates: list[RoleUpdate] = []
+    pending_history: list[HistoryEntry] = []
+    state_changed = False
+    _begin_write(role)
+    try:
+        for update in patch.updates:
+            if update.field not in _WRITABLE_FIELDS:
+                raise RoleUpdateError(f"未知角色字段: {update.field}")
+            if update.field == "history":
+                _append_update_history(role, update.value, pending_history)
+                continue
+            _apply_field_update(role, update)
+            state_changed = True
+            audit_updates.append(copy.deepcopy(update))
+
+        if state_changed:
+            validate_configs(role)
+
+        committed: tuple[HistoryEntry, ...] = ()
+        if audit_updates or pending_history:
+            committed = role._role_store.save(
+                role.id,
+                card=role._card,
+                configs=role._configs,
+                updates=tuple(audit_updates),
+                history=tuple(pending_history),
             )
-        return self._agent
+            _commit_history_seqs(role, pending_history, committed)
+            for entry in committed:
+                role._seq = max(role._seq, entry.seq)
+            committed = tuple(copy.deepcopy(committed))
+    except Exception:
+        _restore_state(role, previous)
+        raise
+    finally:
+        _end_write(role)
+    applied = list(audit_updates)
+    if committed:
+        applied.append(RoleUpdate("history", committed))
+    return RolePatch(updates=tuple(applied))
 
-    def response_schema(self, role: "Role") -> dict:
-        """按当前 parser、动作/效果 schema 与工具白名单组装输出协议。"""
-        parser = self._response_parse
-        tools = []
-        if (
-            self._tool_gateway is not None
-            and self._tool_schema_provider is not None
-        ):
-            tools = self._tool_schema_provider.schemas(
-                role.tool_policy.allowed
-            ) or []
-        update_kinds = self._role_updates.declarable_kinds()
-        if hasattr(parser, "set_allowed_update_kinds"):
-            parser.set_allowed_update_kinds(update_kinds)
-        return parser.schema(
-            self._actions.schemas(),
-            self._effects.schemas(),
-            self._role_updates.schemas(),
-            tools,
+
+def _apply_field_update(role: "Role", update: RoleUpdate) -> None:
+    """把一条非历史字段更新写入当前角色。"""
+    if update.field == "card":
+        _merge_card(role, update.value)
+        return
+    if update.field == "configs":
+        if not isinstance(update.value, dict):
+            raise RoleUpdateError("configs 必须是字典")
+        role._configs.update(copy.deepcopy(update.value))
+        return
+    raise RoleUpdateError(f"未知角色字段: {update.field}")
+
+
+def _merge_card(role: "Role", value: Any) -> None:
+    """把 RoleCard 或直接字段映射合并进当前卡。"""
+    if isinstance(value, RoleCard):
+        if value.id != role.id:
+            raise RoleUpdateError("角色卡 id 不可变")
+        role._card = copy.deepcopy(value)
+        return
+    if not isinstance(value, dict):
+        raise RoleUpdateError("card 字段必须是 RoleCard 或字典")
+    applied: dict[str, Any] = {}
+    for key, item in value.items():
+        if key not in RoleCard.CONTENT_FIELDS:
+            raise RoleUpdateError(f"未知角色卡字段: {key}")
+        applied[key] = (
+            tuple(item)
+            if key in RoleCard.TUPLE_FIELDS
+            else copy.deepcopy(item)
         )
+    if applied:
+        role._card = replace(role._card, **applied)
 
-    def apply_updates(
-        self, role: "Role", updates: tuple["RoleUpdate", ...]
-    ) -> None:
-        """把声明式角色更新交给当前注册表分发。"""
-        self._role_updates.apply_all(role, updates)
 
-    def append_records(
-        self, items: Sequence[tuple[str, Any]]
-    ) -> list[Record]:
-        """把角色变更作为有序记录原子追加。"""
-        return self._records.append_many(items)
+def _next_local_seq(role: "Role") -> int:
+    """分配只在当前进程有效的负数历史序号。"""
+    role._local_seq -= 1
+    return role._local_seq
+
+
+def _append_history_entry(
+    role: "Role",
+    entry: HistoryEntry,
+    pending: list[HistoryEntry],
+) -> None:
+    """在事务内追加一条历史并登记待提交条目。"""
+    entry = replace(
+        copy.deepcopy(entry),
+        recorded_at=entry.recorded_at or time.time(),
+        seq=_next_local_seq(role),
+    )
+    role._history.append(entry)
+    pending.append(entry)
+
+
+def _append_update_history(
+    role: "Role",
+    value: Any,
+    pending: list[HistoryEntry],
+) -> None:
+    """把 history 字段更新解析为一条或多条追加。"""
+    if isinstance(value, HistoryEntry):
+        entries = (value,)
+    elif isinstance(value, (list, tuple)):
+        entries = tuple(value)
+    else:
+        raise RoleUpdateError("history 字段只接受 HistoryEntry 或列表")
+    if not all(isinstance(entry, HistoryEntry) for entry in entries):
+        raise RoleUpdateError("history 字段只能包含 HistoryEntry")
+    for entry in entries:
+        _append_history_entry(role, entry, pending)
+
+
+def _history_index_or_none(role: "Role", seq: int) -> int | None:
+    """按序号定位历史条目；不存在时返回 None。"""
+    for index, entry in enumerate(role._history):
+        if entry.seq == seq:
+            return index
+    return None
+
+
+def _commit_history_seqs(
+    role: "Role",
+    pending: list[HistoryEntry],
+    committed: tuple[HistoryEntry, ...],
+) -> None:
+    """把已提交历史条目的真实 store 序号写回活角色投影。"""
+    for temporary, final in zip(pending, committed):
+        index = _history_index_or_none(role, temporary.seq)
+        if index is not None:
+            role._history[index] = copy.deepcopy(final)
+
+
+def _begin_write(role: "Role") -> None:
+    """进入单角色写入临界区。"""
+    if role._applying:
+        raise RuntimeError(f"角色 {role.id} 正在提交修改，不能重入")
+    role._applying = True
+
+
+def _end_write(role: "Role") -> None:
+    """退出单角色写入临界区。"""
+    role._applying = False
+
+
+def restore_history(
+    role: "Role",
+    entries: tuple[HistoryEntry, ...] | list[HistoryEntry],
+    *,
+    last_seq: int | None = None,
+) -> tuple[HistoryEntry, ...]:
+    """按记录重建历史投影；只允许抬高水位，不写 Store。
+
+    这是重放/重建入口，不是外部历史修改命令。删除、裁剪与临时序号都只在
+    当前投影中；重开角色会回到记录流定义的 canonical history。
+    """
+    if any(not isinstance(entry, HistoryEntry) for entry in entries):
+        raise TypeError("history 只能包含 HistoryEntry")
+    role._history = [copy.deepcopy(entry) for entry in entries]
+    if last_seq is not None:
+        role._seq = max(role._seq, int(last_seq))
+    role._seq = max(
+        role._seq,
+        max((max(0, entry.seq) for entry in role._history), default=0),
+    )
+    return history_snapshot(role)
+
+
+def history_snapshot(
+    role: "Role", limit: int | None = None
+) -> tuple[HistoryEntry, ...]:
+    """返回与活角色独立的历史快照，并支持 limit。"""
+    if limit is None:
+        entries = tuple(role._history)
+    elif limit <= 0:
+        return ()
+    else:
+        entries = tuple(role._history[-limit:])
+    return copy.deepcopy(entries)

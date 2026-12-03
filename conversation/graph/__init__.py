@@ -1,21 +1,10 @@
-"""graph：静态拓扑、边信息修改、speech 传播与会话私有子图。
+"""graph：全局拓扑、有向边策略、路由、speech 传播与会话私有子图。
 
-边增删只归 edges，权限/可见性/受众修改只归 routing，提交后传递只归 propagation；
-单角色默认不启用路由与传播，节点不持有拓扑或调度状态。
+对外只有一个统一门面 Graph；GraphScope 只服务于 meeting，表示会议期间的全连接图。
+Graph 决定能否发送、沿哪些边发送以及每条边的修改，Pipeline 不直接接触实现类。
 """
 
-from .edges import Edge, EdgeSet
-from .propagation import SpeechPropagation
-from .routing import ChannelRouting, parse_permission
+from .graph import Graph
 from .subgraph import GraphScope
-from .topology import GraphTopology
 
-__all__ = [
-    "ChannelRouting",
-    "Edge",
-    "EdgeSet",
-    "GraphScope",
-    "GraphTopology",
-    "SpeechPropagation",
-    "parse_permission",
-]
+__all__ = ["Graph", "GraphScope"]

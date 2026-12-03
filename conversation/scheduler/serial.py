@@ -29,9 +29,4 @@ class SerialRule:
         return not self._view.snapshot().get("inflight")
 
 
-def install_serial(api: Any) -> None:
-    """安装全局单飞就绪规则。"""
-    api.register_scheduler_readiness(SerialRule(api.views.scheduler).is_ready)
-
-
-__all__ = ["SerialRule", "install_serial"]
+__all__ = ["SerialRule"]

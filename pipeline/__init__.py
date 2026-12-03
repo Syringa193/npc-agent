@@ -6,7 +6,7 @@ Pipeline 负责共享能力装配与薄转发，GameSession 面向游戏隐藏�
 
 from .adapter import AdapterLifecycle, GameAdapter, GameStatePort
 from .assembly import build_game_session
-from .channels import ChannelPlan
+from .channels import ChannelPlan, apply_channel_plan
 from .core import Pipeline
 from .loader import PluginLoader
 from .presets import PresetStack, install_preset
@@ -21,6 +21,7 @@ __all__ = [
     "Pipeline",
     "PluginLoader",
     "PresetStack",
+    "apply_channel_plan",
     "build_game_session",
     "install_preset",
 ]

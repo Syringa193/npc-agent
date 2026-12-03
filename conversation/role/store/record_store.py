@@ -35,10 +35,6 @@ class MemoryRecordStore:
         self._records.extend(records)
         return copy.deepcopy(records)
 
-    def clear(self) -> None:
-        """清空内存记录流。"""
-        self._records.clear()
-
     def read(
         self,
         *,
@@ -57,6 +53,10 @@ class MemoryRecordStore:
         if limit is not None:
             records = records[:limit]
         return copy.deepcopy(records)
+
+    def clear(self) -> None:
+        """清空内存记录流。"""
+        self._records.clear()
 
 
 class JsonRecordStore:
@@ -84,11 +84,6 @@ class JsonRecordStore:
         ]
         self._write(records + appended)
         return copy.deepcopy(appended)
-
-    def clear(self) -> None:
-        """删除记录文件；不存在时跳过。"""
-        if self._path.exists():
-            self._path.unlink()
 
     def read(
         self,
@@ -140,6 +135,11 @@ class JsonRecordStore:
         if limit is not None:
             selected = selected[:limit]
         return copy.deepcopy(selected)
+
+    def clear(self) -> None:
+        """删除记录文件；不存在时跳过。"""
+        if self._path.exists():
+            self._path.unlink()
 
     def _write(self, records: Sequence[Record]) -> None:
         """原子替换记录文件。"""

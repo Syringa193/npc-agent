@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from conversation.runtime.activation import ActivationPolicy
+from conversation.activation import ActivationSettings
 from studio.project import StudioProject, load_project, save_project
 from studio.templates import make_template
 
@@ -30,7 +30,7 @@ class ProjectTests(unittest.TestCase):
         data = make_template("game")
         for role in data["roles"]:
             config = role["plugin_config"]["activation"]
-            policy = ActivationPolicy.from_dict(config)
+            policy = ActivationSettings.from_dict(config)
             self.assertEqual(policy.threshold, config["threshold"])
             self.assertNotIn("salience_threshold", config)
 

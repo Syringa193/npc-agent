@@ -4,7 +4,7 @@
 对外 frozen DTO 的嵌套动作仍依赖深拷贝隔离，不能把冻结外壳误当成深不可变。
 """
 
-from .types import (
+from .meeting_types import (
     MeetingAct,
     MeetingActCommitted,
     MeetingDecision,
@@ -14,13 +14,14 @@ from .types import (
     MeetingLimits,
     MeetingMemberJoined,
     MeetingMemberLeft,
-    MeetingPolicy,
     MeetingRequest,
     MeetingSnapshot,
     MeetingStarted,
     MeetingTurn,
     MeetingTurnStarted,
 )
+from .meeting_policy import MeetingPolicy
+from .meeting_record import MeetingRecorder
 from .meeting_runtime import MeetingRuntime
 
 __all__ = [
@@ -35,6 +36,7 @@ __all__ = [
     "MeetingMemberLeft",
     "MeetingPolicy",
     "MeetingRequest",
+    "MeetingRecorder",
     "MeetingRuntime",
     "MeetingSnapshot",
     "MeetingStarted",

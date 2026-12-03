@@ -33,7 +33,6 @@ PROFILES = {
             ("activation", True),
             ("propagation", False),
             ("audience", False),
-            ("memory", False),
             ("causal", False),
             ("priority", False),
             ("edge_permissions", False),
@@ -44,7 +43,7 @@ PROFILES = {
     "reactive": ProfileDefinition(
         name="reactive",
         label="反应式 NPC",
-        description="标准默认栈：感知、激活、传播、受众过滤与记忆。",
+        description="标准默认栈：感知、激活、传播与受众过滤。",
         preset="standard",
     ),
     "causal": ProfileDefinition(

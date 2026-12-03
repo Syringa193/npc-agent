@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from conversation.role.hooks.api import RoleHookAPI
 from conversation.role.protocols import ContextContributor
 
 from .service import MemoryService
@@ -16,7 +15,7 @@ from .store import MemoryStore
 
 
 def install(
-    api: RoleHookAPI,
+    register: Callable[[ContextContributor], Callable[[], None]],
     store: MemoryStore | None = None,
     *,
     contributor: ContextContributor | None = None,
@@ -27,10 +26,10 @@ def install(
 ) -> MemoryService | None:
     """注册记忆 contributor；自定义来源直接注入，默认路径返回服务。"""
     if contributor is not None:
-        api.register_contributor(contributor)
+        register(contributor)
         return None
     service = MemoryService(store)
-    api.register_contributor(
+    register(
         service.contributor(
             max_records=max_records,
             max_chars=max_memory_chars,

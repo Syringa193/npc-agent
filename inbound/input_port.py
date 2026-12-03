@@ -2,7 +2,7 @@
 
 from typing import Any, Protocol
 
-from conversation.role.types import GameView
+from conversation.types import GameView
 
 
 class GameInputPort(Protocol):
@@ -10,14 +10,6 @@ class GameInputPort(Protocol):
 
     def get_role_view(self, role_id: str) -> GameView | None:
         """返回角色已知视图；未知角色或无需视图时允许返回 None。"""
-        ...
-
-
-class StateUpdatePort(Protocol):
-    """可选的廉价状态更新能力，由 StateUpdate 信号触发。"""
-
-    def apply_state_update(self, updates: dict[str, Any]) -> None:
-        """应用游戏侧状态变化。"""
         ...
 
 

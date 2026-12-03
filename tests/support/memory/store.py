@@ -14,8 +14,6 @@ from conversation.role.store.json_file import atomic_write_json, read_json
 
 from .records import MemoryRecord
 
-MEMORY_STORE_VERSION = 2
-
 
 class MemoryStore:
     """内存存储；支持独立记录读取与 JSON save/load。"""
@@ -27,17 +25,7 @@ class MemoryStore:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "MemoryStore":
-        """从当前版本存档字典恢复记忆、同步游标与已见事件。"""
-        version = data.get("version")
-        if (
-            isinstance(version, bool)
-            or not isinstance(version, int)
-            or version != MEMORY_STORE_VERSION
-        ):
-            raise ValueError(
-                f"不支持记忆存档版本 {version!r}，"
-                f"当前版本为 {MEMORY_STORE_VERSION}"
-            )
+        """从存档字典恢复记忆、同步游标与已见事件。"""
         records = data.get("records", {})
         if not isinstance(records, dict):
             raise ValueError("记忆存档 records 必须是对象")
@@ -85,9 +73,8 @@ class MemoryStore:
         return copy.deepcopy(self._records.get(role_id, ()))
 
     def to_dict(self) -> dict[str, Any]:
-        """序列化为带版本号的存档字典。"""
+        """序列化为存档字典。"""
         return {
-            "version": MEMORY_STORE_VERSION,
             "records": {
                 role_id: [record.to_dict() for record in records]
                 for role_id, records in self._records.items()
@@ -101,11 +88,11 @@ class MemoryStore:
 
     @classmethod
     def load(cls, path: str | Path) -> "MemoryStore":
-        """读取当前版本 JSON 存档；旧版或新版均拒绝。"""
+        """读取 JSON 存档并校验基本形状。"""
         data = read_json(path, {})
         if not isinstance(data, dict):
             raise ValueError(f"记忆存档格式错误: {path}")
         return cls.from_dict(data)
 
 
-__all__ = ["MEMORY_STORE_VERSION", "MemoryStore"]
+__all__ = ["MemoryStore"]

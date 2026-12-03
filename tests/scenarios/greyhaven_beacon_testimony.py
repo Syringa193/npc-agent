@@ -99,8 +99,8 @@ class StoryProvider:
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """把当前上下文映射为一场戏中的一句台词。"""
         content = "\n".join(message.content for message in request.messages)
-        topic_match = re.search(r"会议主题：([^\n]+)", content)
-        topic = topic_match.group(1) if topic_match else ""
+        topics = re.findall(r"会议主题：([^\n]+)", content)
+        topic = topics[-1] if topics else ""
         payload = self._line_for(topic, content)
         return LLMResponse(text=json.dumps(payload, ensure_ascii=False))
 
@@ -130,7 +130,7 @@ class StoryProvider:
             say = f"格伦，我只告诉你：{PRIVATE_WITNESS}。求你别说是我说的。"
         elif role_id == "garen":
             if PRIVATE_WITNESS not in content:
-                return {"version": 1, "say": "没有真凭实据，我不替任何人定罪。", "actions": []}
+                return {"say": "没有真凭实据，我不替任何人定罪。", "actions": []}
             say = f"那我得认：{PUBLIC_FORGED_KEY}；新刮痕配得上我打的齿。"
         elif role_id == "mara":
             say = "格伦开口了。把城门日志原封不动拿来；改过一行的人单独交代。"
@@ -138,13 +138,13 @@ class StoryProvider:
             say = f"玛拉，请向众人展示：{GATE_LOG}，还让我抹去他的印章。"
         else:
             raise ValueError(f"钥匙会审没有安排 {role_id} 的台词")
-        return {"version": 1, "say": say, "actions": []}
+        return {"say": say, "actions": []}
 
     def _dawn_line(self, role_id: str, content: str) -> dict:
         """演出黎明公议：私有信息被公开，镇长必须作答。"""
         if role_id == "mara":
             if GATE_LOG not in content:
-                return {"version": 1, "say": "没有日志原件，这场公议什么也证明不了。", "actions": []}
+                return {"say": "没有日志原件，这场公议什么也证明不了。", "actions": []}
             say = f"{PUBLIC_EVIDENCE}：镇长开了门。现在全城必须知道谁能守住塔。"
         elif role_id == "eileen":
             say = f"我不再隐瞒：{PRIVATE_WITNESS}。艾琳愿意在塔前作证。"
@@ -154,11 +154,11 @@ class StoryProvider:
             say = "日志原件交给玛拉。我有罪，但这一次我不再替任何人改字。"
         elif role_id == "aldric":
             if PUBLIC_EVIDENCE not in content or PRIVATE_WITNESS not in content:
-                return {"version": 1, "say": "几句传闻不能定镇长的罪。", "actions": []}
+                return {"say": "几句传闻不能定镇长的罪。", "actions": []}
             say = "你们赢了。火种是我卖的；先救莉亚，再让我接受审判。"
         else:
             raise ValueError(f"黎明公议没有安排 {role_id} 的台词")
-        return {"version": 1, "say": say, "actions": []}
+        return {"say": say, "actions": []}
 
     def _boat_line(self, role_id: str) -> dict:
         """演出被高优先级听证压后的酒馆撤退争执。"""
@@ -168,7 +168,7 @@ class StoryProvider:
             say = "我离开岗位，是因为有人拿了镇长的令。让我作证，我就上船。"
         else:
             raise ValueError(f"撤退船没有安排 {role_id} 的台词")
-        return {"version": 1, "say": say, "actions": []}
+        return {"say": say, "actions": []}
 
 
 def _history_texts(pipeline, role_id: str) -> str:

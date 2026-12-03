@@ -1,6 +1,6 @@
-"""离线规则 provider：无需密钥即可生成对话与只读工具信封。
+"""测试用离线规则 provider：无需密钥即可生成对话与只读工具信封。
 
-规则只服务测试和演示，不代表真实模型能力。固定剧情场景应自备 ScriptedProvider；
+只服务 tests 与离线 demo，不是框架能力。固定剧情场景应自备 ScriptedProvider；
 看到文本工具结果后 MockProvider 返回最终台词。
 """
 
@@ -40,7 +40,7 @@ class MockProvider:
             )
             say, actions = self._reply(reply_text)
         envelope = json.dumps(
-            {"version": 1, "say": say, "actions": actions}, ensure_ascii=False
+            {"say": say, "actions": actions}, ensure_ascii=False
         )
         return LLMResponse(text=envelope, model="mock")
 
@@ -49,7 +49,6 @@ class MockProvider:
         """生成一个工具调用信封。"""
         envelope = json.dumps(
             {
-                "version": 1,
                 "say": None,
                 "actions": [],
                 "tools": [{"name": name, "arguments": {}}],
@@ -76,7 +75,7 @@ class MockProvider:
             pass
         return LLMResponse(
             text=json.dumps(
-                {"version": 1, "say": say, "actions": []}, ensure_ascii=False
+                {"say": say, "actions": []}, ensure_ascii=False
             ),
             model="mock",
         )

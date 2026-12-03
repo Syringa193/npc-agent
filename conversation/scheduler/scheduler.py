@@ -15,14 +15,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 
-from conversation.scheduler.rules import CompositeRule, FifoRule, SchedulerRule
-from conversation.turn_events import TicketQueued, TurnAborted
 from conversation.role.types import TurnAbortedError, TurnPhase
-from conversation.event_stream import EventStream
-from conversation.types import AdmissionTicket, TurnResult
+from conversation.turn_events import TicketQueued, TurnAborted
+from conversation.types import AdmissionTicket, EventStream, TurnResult
+
+from .rules import (
+    CompositeRule,
+    FifoRule,
+    SchedulerOrder,
+    SchedulerReadiness,
+    SchedulerRule,
+)
 
 log = logging.getLogger(__name__)
 
@@ -30,7 +36,7 @@ TicketExecutor = Callable[[AdmissionTicket], Awaitable["TurnResult | None"]]
 
 
 @dataclass
-class _Queued:
+class _QueuedTicket:
     """调度器内部的一张排队票。"""
 
     ticket: AdmissionTicket
@@ -44,6 +50,8 @@ class Scheduler:
 
     不知道角色准入，也不创建 Turn；按 ORDER 取第一个 READY 票，N 槽并行。
     被 READY 持留的票仍在队列但不算 idle 的“可派发忙”，撤销只影响未叫号票。
+    基础规则与插件规则都可用 ORDER/READY 组件交给本类组合，调用方不需要
+    自行构造 CompositeRule。
     """
 
     def __init__(
@@ -56,13 +64,12 @@ class Scheduler:
         """初始化队列、槽上限与可选基础规则。"""
         self._events = events
         self._limit = max(1, int(max_concurrent_turns))
-        self._queue: list[_Queued] = []
+        self._queue: list[_QueuedTicket] = []
         self._inflight: set[str] = set()
         self._tasks: set[asyncio.Task] = set()
         self._base_rule: SchedulerRule = base_rule or FifoRule()
         self._plugin_rule: SchedulerRule | None = None
         self._rule: SchedulerRule = self._base_rule
-        self._changed = asyncio.Event()
         self._closed = False
 
     # -- 规则 ------------------------------------------------------------
@@ -71,6 +78,22 @@ class Scheduler:
         self._base_rule = rule or FifoRule()
         self._refresh_rule()
         self.wake()
+
+    def set_base_components(
+        self,
+        *,
+        orders: Iterable[SchedulerOrder] = (),
+        readiness: Iterable[SchedulerReadiness] = (),
+    ) -> None:
+        """用 ORDER/READY 组件替换基础规则；空组件恢复 FIFO。"""
+        orders = tuple(orders)
+        readiness = tuple(readiness)
+        if not orders and not readiness:
+            self.set_base_rule(None)
+            return
+        self.set_base_rule(
+            CompositeRule(orders=orders, readiness=readiness)
+        )
 
     def set_rule(self, rule: SchedulerRule | None) -> Callable[[], None]:
         """叠加插件规则；None 撤销叠加。返回恢复上一插件规则的句柄。"""
@@ -84,6 +107,22 @@ class Scheduler:
             self.set_rule(previous)
 
         return restore
+
+    def set_plugin_components(
+        self,
+        *,
+        orders: Iterable[SchedulerOrder] = (),
+        readiness: Iterable[SchedulerReadiness] = (),
+    ) -> Callable[[], None]:
+        """叠加插件 ORDER/READY 组件；空组件撤销叠加并返回恢复句柄。"""
+        orders = tuple(orders)
+        readiness = tuple(readiness)
+        rule = (
+            CompositeRule(orders=orders, readiness=readiness)
+            if orders or readiness
+            else None
+        )
+        return self.set_rule(rule)
 
     def _refresh_rule(self) -> None:
         """把基础规则与插件规则组合成当前有效规则。"""
@@ -118,13 +157,12 @@ class Scheduler:
         ):
             raise ValueError(f"取餐票已在调度器中: {ticket_id}")
         loop = asyncio.get_running_loop()
-        entry = _Queued(
+        entry = _QueuedTicket(
             ticket=ticket,
             executor=executor,
             future=loop.create_future(),
         )
         self._queue.append(entry)
-        self._changed.set()
         try:
             await self._events.emit(
                 TicketQueued(ticket.role_id, ticket.ticket_id)
@@ -135,7 +173,6 @@ class Scheduler:
             if entry in self._queue:
                 self._queue.remove(entry)
                 entry.cancelled = True
-                self._changed.set()
             if not entry.future.done():
                 entry.future.set_result(None)
             raise
@@ -155,7 +192,7 @@ class Scheduler:
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
-    def _pick_ready(self) -> _Queued | None:
+    def _pick_ready(self) -> _QueuedTicket | None:
         """按规则顺序取第一个就绪且未撤销的票；规则故障安全降级。"""
         alive = [e for e in self._queue if not e.cancelled]
         if not alive:
@@ -190,7 +227,7 @@ class Scheduler:
                 return entry
         return None
 
-    async def _run(self, entry: _Queued) -> None:
+    async def _run(self, entry: _QueuedTicket) -> None:
         """叫号并执行一张票，落定 future 后触发下一次派发。"""
         ticket_id = entry.ticket.ticket_id
         result: TurnResult | None = None
@@ -213,7 +250,6 @@ class Scheduler:
             self._inflight.discard(ticket_id)
             if not entry.future.done():
                 entry.future.set_result(result)
-            self._changed.set()
             self._try_dispatch()
 
     async def _abort(
@@ -233,8 +269,15 @@ class Scheduler:
     # -- 取消与查询 ------------------------------------------------------
     def wake(self) -> None:
         """就绪条件可能变化：重扫队列。排序/就绪插件调用。"""
-        self._changed.set()
         self._try_dispatch()
+
+    def _cancel_entries(self, entries: list[_QueuedTicket]) -> None:
+        """撤销给定排队项并落定等待中的 schedule 调用。"""
+        for entry in entries:
+            self._queue.remove(entry)
+            entry.cancelled = True
+            if not entry.future.done():
+                entry.future.set_result(None)
 
     def cancel_queued(self, role_id: str) -> list[str]:
         """撤回角色全部排队票（不涉及活跃 Turn）；返回被撤销票号。"""
@@ -243,21 +286,12 @@ class Scheduler:
             for e in self._queue
             if e.ticket.role_id == role_id and not e.cancelled
         ]
-        for entry in removed:
-            self._queue.remove(entry)
-            entry.cancelled = True
-            if not entry.future.done():
-                entry.future.set_result(None)
-        self._changed.set()
+        self._cancel_entries(removed)
         return [e.ticket.ticket_id for e in removed]
 
     def cancel_queued_all(self) -> None:
         """撤回全部排队票（关闭时用）。"""
-        for entry in list(self._queue):
-            self._queue.remove(entry)
-            entry.cancelled = True
-            if not entry.future.done():
-                entry.future.set_result(None)
+        self._cancel_entries(list(self._queue))
 
     def queued_tickets(self, role_id: str) -> list[AdmissionTicket]:
         """返回角色当前排队票。"""
@@ -277,14 +311,6 @@ class Scheduler:
         if self._inflight:
             return False
         return self._pick_ready() is None
-
-    async def wait_idle(self) -> None:
-        """等待系统进入静止（无在途、无可派发票）。"""
-        while not self.idle:
-            self._changed.clear()
-            if self.idle:
-                return
-            await self._changed.wait()
 
     # -- 观测与收尾 ------------------------------------------------------
     def snapshot(self) -> dict:
@@ -312,6 +338,5 @@ class Scheduler:
         tasks = [task for task in self._tasks if task is not current]
         for task in tasks:
             task.cancel()
-        self._changed.set()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)

@@ -1,12 +1,18 @@
 """输入侧组/区域索引：把组名展开成角色 id。
 
-GroupRouter 只维护静态成员索引并把组名展开为收件人；broadcast 仅调用工厂生成
-结果，不负责投递、激活或角色状态。单角色或无组织概念的游戏可以不用，它是
-输入层工具而非插件组件。
+GroupRouter 是唯一的组成员索引，支持装配期静态构造与运行期 join/leave；
+adapters.group_resolver 是它的静态便捷包装。索引只展开收件人，不投递、不激活，
+也不推断运行时世界状态。单角色或无组织概念的游戏可以不用，它是输入层工具。
 """
 
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, TypeVar
+from typing import TYPE_CHECKING, TypeVar
+
+if TYPE_CHECKING:
+    from inbound.adapters import EngineEvent
 
 T = TypeVar("T")
 
@@ -60,3 +66,22 @@ class GroupRouter:
     def broadcast(self, target: str, factory: Callable[[str], T]) -> list[T]:
         """把组展开后对每个成员调用工厂，返回结果列表。"""
         return [factory(role_id) for role_id in self.expand(target)]
+
+    def resolver(
+        self, default: Iterable[str] | None = None
+    ) -> Callable[[EngineEvent], list[str]]:
+        """导出按本索引解析受众的 AudienceResolver。
+
+        audience 为空时使用 default（排序去重），未知 audience 视为单个角色 id；
+        解析始终反映当前成员，运行期 join/leave 立即生效。
+        """
+        fallback = sorted(set(default)) if default is not None else []
+
+        def resolve(event: EngineEvent) -> list[str]:
+            """把 audience 解释为稳定的收件人列表。"""
+            audience = event.audience
+            if audience is None:
+                return list(fallback)
+            return self.expand(audience)
+
+        return resolve

@@ -10,9 +10,10 @@ import asyncio
 import copy
 import inspect
 import logging
+from collections.abc import AsyncIterator
 
-from conversation.role.protocols import LLMProvider
-from conversation.role.types import LLMRequest, LLMResponse
+from conversation.role.protocols import ProviderProtocol
+from conversation.role.types import LLMRequest, LLMResponse, LLMStreamChunk
 
 log = logging.getLogger(__name__)
 
@@ -44,19 +45,41 @@ RETRYABLE_NAMES = (
     "serviceunavailable",
     "apierror",
 )
+RETRYABLE_MESSAGE_HINTS = (
+    "timeout",
+    "timed out",
+    "connection",
+    "temporarily",
+    "rate limit",
+    "overloaded",
+    "unavailable",
+    "server error",
+)
 
 
 def _status_of(exc: Exception) -> int | None:
-    """从异常对象上读取 HTTP 状态码。"""
+    """从异常对象或其 response 上读取 HTTP 状态码。"""
     for attr in ("status_code", "status", "http_status"):
         value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+    response = getattr(exc, "response", None)
+    for attr in ("status_code", "status"):
+        value = getattr(response, attr, None)
         if isinstance(value, int):
             return value
     return None
 
 
 def is_retryable(exc: Exception) -> bool:
-    """不可重试表优先；其次可重试表；未知瞬时错误默认可重试（有次数上限）。"""
+    """按异常显式标记、状态码、类名与消息文本判断是否值得重试。
+
+    未知异常默认不重试，避免把编程错误当成瞬时故障；provider 可通过异常上的
+    `retryable` 布尔属性覆盖判断。
+    """
+    explicit = getattr(exc, "retryable", None)
+    if isinstance(explicit, bool):
+        return explicit
     if isinstance(exc, asyncio.TimeoutError):
         return True
     status = _status_of(exc)
@@ -70,19 +93,20 @@ def is_retryable(exc: Exception) -> bool:
         return False
     if any(token in name for token in RETRYABLE_NAMES):
         return True
-    # 配额耗尽常以消息文本表达，无状态码时兜底识别
     message = str(exc).lower()
-    if "quota" in message or "billing" in message or "insufficient" in message:
+    if any(token in message for token in ("quota", "billing", "insufficient")):
         return False
-    return True
+    if any(token in message for token in RETRYABLE_MESSAGE_HINTS):
+        return True
+    return False
 
 
 class RetryingProvider:
-    """给任意 LLMProvider 套上分类重试；指数退避，可中断。"""
+    """给任意 ProviderProtocol 套上分类重试；指数退避，可中断。"""
 
     def __init__(
         self,
-        provider: LLMProvider,
+        provider: ProviderProtocol,
         *,
         max_retries: int = 2,
         base_delay: float = 0.2,
@@ -136,6 +160,15 @@ class RetryingProvider:
                 await asyncio.sleep(delay)
                 attempt += 1
 
+    async def stream(self, request: LLMRequest) -> AsyncIterator[LLMStreamChunk]:
+        """转发内层流；流式一旦开始就不再重试，未支持时退化为完整请求。"""
+        stream = getattr(self._provider, "stream", None)
+        if callable(stream):
+            async for chunk in stream(copy.deepcopy(request)):
+                yield chunk
+            return
+        yield LLMStreamChunk(response=await self.complete(request))
+
     async def close(self) -> None:
         """关闭内层 provider；没有生命周期方法时忽略。"""
         close = getattr(self._provider, "close", None)
@@ -144,3 +177,6 @@ class RetryingProvider:
         result = close()
         if inspect.isawaitable(result):
             await result
+
+
+__all__ = ["RetryingProvider", "is_retryable"]

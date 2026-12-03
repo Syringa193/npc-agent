@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -115,49 +114,9 @@ class MeetingSnapshot:
 
 @dataclass(frozen=True)
 class MeetingDecision:
-    """策略可见的不可变会议视图与当前候选。"""
+    """策略可见的不可变会议视图。"""
 
     snapshot: MeetingSnapshot
-    candidates: tuple[str, ...] = ()
-
-
-EligibilityPolicy = Callable[[MeetingDecision, str], bool]
-FloorPolicy = Callable[[MeetingDecision, tuple[str, ...]], MeetingTurn | None]
-TerminationPolicy = Callable[[MeetingDecision], str | None]
-
-
-def _default_eligibility(view: MeetingDecision, role_id: str) -> bool:
-    """默认允许所有候选角色回应。"""
-    return True
-
-
-def _default_floor(
-    view: MeetingDecision, candidates: tuple[str, ...]
-) -> MeetingTurn | None:
-    """默认选择第一位候选，并向全体成员公开发言。"""
-    if not candidates:
-        return None
-    requested = set(view.snapshot.requested)
-    speaker = next(
-        (role_id for role_id in candidates if role_id in requested),
-        candidates[0],
-    )
-    members = view.snapshot.members
-    return MeetingTurn(speaker, members, members)
-
-
-def _default_termination(view: MeetingDecision) -> str | None:
-    """默认不提前终止，由 runtime 执行结构化限制。"""
-    return None
-
-
-@dataclass(frozen=True)
-class MeetingPolicy:
-    """会议策略组合：资格、话轮与提前终止。"""
-
-    eligibility: EligibilityPolicy = _default_eligibility
-    floor: FloorPolicy = _default_floor
-    termination: TerminationPolicy = _default_termination
 
 
 @dataclass(frozen=True)

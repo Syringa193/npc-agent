@@ -1,37 +1,38 @@
-"""角色域公共入口：共享合同、角色管理器与更新注册表。
+"""角色域公共入口：共享合同、字段级 RoleUpdate、管理器与类型。
 
-Role 只拥有卡、历史与写入不变量；可替换能力由 RoleServices 在组合根装配。
-实现类从对应子模块显式导入，不作为角色域公共入口导出。
+Role 直接持有 card、history、开放 configs 与运行依赖。实现类从对应子模块
+显式导入，不作为角色域公共入口导出。
 """
 
 from .manager import RoleManager
+from .protocols import RoleStoreProtocol, StoreProtocol
 from .types import (
     ContextPolicy,
-    GameView,
     HistoryEntry,
     Record,
-    RecordStore,
     RoleCard,
     RolePatch,
+    RoleState,
     RoleUpdate,
-    RoleUpdateRegistry,
+    RoleUpdateError,
     RoleView,
+    RoleViewOptions,
     ToolPolicy,
-    default_role_update_registry,
 )
 
 __all__ = [
     "ContextPolicy",
-    "GameView",
     "HistoryEntry",
     "Record",
-    "RecordStore",
     "RoleCard",
     "RoleManager",
     "RolePatch",
+    "RoleState",
+    "RoleStoreProtocol",
     "RoleUpdate",
-    "RoleUpdateRegistry",
+    "RoleUpdateError",
     "RoleView",
+    "RoleViewOptions",
+    "StoreProtocol",
     "ToolPolicy",
-    "default_role_update_registry",
 ]

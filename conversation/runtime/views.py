@@ -1,9 +1,9 @@
 """PluginViews：跨域只读端口的组合与角色/运行时只读投影。
 
 它只保存端口引用，不复制 role/topology/role runtime/scheduler 的状态；插件
-读到的永远是各域当前实现。游戏视图返回深拷贝快照，写操作不在这里暴露，
-由 runtime 命令相位执行。角色读取统一返回 RoleView 快照，运行时可观测状态
-返回只读视图；任何写入口（deliver_effect/cancel）都不在投影里。
+读到的永远是各域当前实现。游戏视图返回深拷贝快照；角色读取统一返回 RoleView
+快照，运行时可观测状态返回只读视图。记录接口是显式插件写入端口，其它写操作
+（deliver_effect/cancel）仍走 runtime 门面。
 """
 
 from __future__ import annotations
@@ -12,15 +12,15 @@ import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
-from conversation.event_stream import EventStream
-from conversation.role.types import GameView
+from conversation.role.types import RoleViewOptions
+from conversation.types import GameView
 
 if TYPE_CHECKING:
     from conversation.role.manager import RoleManager
+    from conversation.role.protocols import StoreProtocol
     from conversation.role.types import (
         HistoryEntry,
         Record,
-        RecordStore,
         RoleView,
         TurnPhase,
     )
@@ -30,30 +30,32 @@ if TYPE_CHECKING:
 
 
 class RoleReadPort(Protocol):
-    """角色管理的只读端口。"""
+    """角色目录的只读端口；与 RoleViews 的快照读取面一致。"""
 
-    def get(self, role_id: str) -> Any | None:
-        """按 id 取角色视图。"""
+    def get(self, role_id: str) -> "RoleView | None":
+        """按 id 返回角色快照；不存在时返回 None。"""
         ...
 
-    def all(self) -> list[Any]:
-        """取全部角色视图。"""
+    def all(self) -> list["RoleView"]:
+        """返回全部角色快照。"""
         ...
 
-    def history(self, role_id: str, limit: int | None = None) -> tuple[Any, ...] | None:
-        """取角色历史快照。"""
+    def history(
+        self, role_id: str, limit: int | None = None
+    ) -> tuple["HistoryEntry", ...] | None:
+        """返回角色历史快照；不存在时返回 None。"""
         ...
 
 
 class RoleRuntimeReadPort(Protocol):
     """角色运行时的只读端口。"""
 
-    def get(self, role_id: str) -> Any | None:
-        """按 id 取角色运行时。"""
+    def get(self, role_id: str) -> "RoleRuntimeView | None":
+        """按 id 取角色运行时只读投影。"""
         ...
 
-    def all(self) -> list[Any]:
-        """取全部角色运行时。"""
+    def all(self) -> list["RoleRuntimeView"]:
+        """取全部角色运行时只读投影。"""
         ...
 
 
@@ -92,7 +94,7 @@ class SchedulerReadPort(Protocol):
 class GameReadPort(Protocol):
     """游戏侧角色已知视图的只读端口。"""
 
-    def role_view(self, role_id: str) -> dict[str, Any] | None:
+    def role_view(self, role_id: str) -> GameView | None:
         """返回角色实际可知的游戏视图，不暴露世界全量状态。"""
         ...
 
@@ -110,16 +112,21 @@ class RoleViews:
 
     def all(self) -> list["RoleView"]:
         """返回全部角色快照。"""
-        return self._roles.views()
+        views = (self._roles.view(role_id) for role_id in self._roles.ids())
+        return [view for view in views if view is not None]
 
     def history(
         self, role_id: str, limit: int | None = None
     ) -> tuple["HistoryEntry", ...] | None:
         """返回角色历史快照；不存在时返回 None。"""
-        return self._roles.history(role_id, limit)
+        view = self._roles.view(
+            role_id,
+            RoleViewOptions(include_history=True, history_limit=limit),
+        )
+        return view.history if view is not None else None
 
 
-class ReadOnlyRoleRuntime:
+class RoleRuntimeView:
     """角色运行时的只读投影：没有 deliver_effect/cancel。"""
 
     __slots__ = ("_role_runtime",)
@@ -155,7 +162,7 @@ class ReadOnlyRoleRuntime:
 
     @property
     def generation(self) -> int:
-        """当前节点生成版本号。"""
+        """当前节点准入代号。"""
         return self._role_runtime.generation
 
     @property
@@ -168,28 +175,47 @@ class ReadOnlyRoleRuntime:
         return self._role_runtime.snapshot()
 
 
-class ReadOnlyRoleRuntimes:
+class RoleRuntimeViews:
     """角色运行时目录的只读投影。"""
 
     def __init__(self, runtime: "SingleRuntime") -> None:
         """保存对话运行时。"""
         self._runtime = runtime
 
-    def get(self, role_id: str) -> ReadOnlyRoleRuntime | None:
+    def get(self, role_id: str) -> RoleRuntimeView | None:
         """按 id 取只读运行时投影。"""
         role_runtime = self._runtime.get_role_runtime(role_id)
         return (
-            ReadOnlyRoleRuntime(role_runtime)
+            RoleRuntimeView(role_runtime)
             if role_runtime is not None
             else None
         )
 
-    def all(self) -> list[ReadOnlyRoleRuntime]:
+    def all(self) -> list[RoleRuntimeView]:
         """返回全部只读运行时投影。"""
         return [
-            ReadOnlyRoleRuntime(role_runtime)
+            RoleRuntimeView(role_runtime)
             for role_runtime in self._runtime.list_role_runtimes()
         ]
+
+
+def read_role_game_view(game_input: Any, role_id: str) -> GameView | None:
+    """从游戏输入端口读取并校验角色已知视图。
+
+    端口缺少读取能力或返回 None 时安静跳过；返回类型或 role_id 不符属于
+    适配器违约，直接抛错。trigger 投影与插件视图共用这一份边界校验。
+    """
+    get_view = getattr(game_input, "get_role_view", None)
+    if not callable(get_view):
+        return None
+    view = get_view(role_id)
+    if view is None:
+        return None
+    if not isinstance(view, GameView):
+        raise TypeError("GameInputPort 必须返回 GameView 或 None")
+    if view.role_id != role_id:
+        raise ValueError("GameView.role_id 与请求角色不匹配")
+    return view
 
 
 class PluginGameView:
@@ -200,19 +226,13 @@ class PluginGameView:
         self._game_input = game_input
 
     def role_view(self, role_id: str) -> GameView | None:
-        """读取角色已知视图。"""
-        if self._game_input is None:
-            return None
-        view = copy.deepcopy(self._game_input.get_role_view(role_id))
-        if view is not None and not isinstance(view, GameView):
-            raise TypeError("GameInputPort 必须返回 GameView 或 None")
-        if view is not None and view.role_id != role_id:
-            raise ValueError("GameView.role_id 与请求角色不匹配")
-        return view
+        """读取角色已知视图的深拷贝快照。"""
+        view = read_role_game_view(self._game_input, role_id)
+        return copy.deepcopy(view) if view is not None else None
 
 
 class TopologyView:
-    """拓扑只读视图；增删边走 runtime 门面 / PluginAPI。"""
+    """拓扑只读视图；增删边只走 runtime 门面。"""
 
     def __init__(self, topology: Any) -> None:
         """绑定真实拓扑。"""
@@ -232,7 +252,7 @@ class TopologyView:
 
     def snapshot(self) -> dict:
         """返回拓扑快照。"""
-        return self._topology.snapshot()
+        return self._topology.topology_snapshot()
 
 
 class SchedulerView:
@@ -256,9 +276,9 @@ class SchedulerView:
 
 
 class PluginRecords:
-    """插件记录接口：顺序读取与追加自定义记录。"""
+    """插件记录接口：只暴露顺序读取与追加，不暴露 clear/save 等管理操作。"""
 
-    def __init__(self, store: "RecordStore") -> None:
+    def __init__(self, store: "StoreProtocol") -> None:
         """绑定记录存储。"""
         self._store = store
 
@@ -283,12 +303,11 @@ class PluginRecords:
 
 @dataclass(frozen=True)
 class PluginViews:
-    """插件可依赖的只读视图组合。"""
+    """插件可依赖的只读视图组合；records 是唯一的显式写入端口。"""
 
     roles: RoleReadPort
     topology: TopologyReadPort
     runtimes: RoleRuntimeReadPort
     scheduler: SchedulerReadPort
     game: GameReadPort
-    events: EventStream
     records: PluginRecords

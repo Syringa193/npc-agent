@@ -10,5 +10,3 @@ __all__ = [
     "open_runtime",
     "save_project",
 ]
-
-__version__ = "0.2.0"

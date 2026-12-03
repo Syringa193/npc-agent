@@ -1,28 +1,33 @@
 """表层插件 API：固定相位注册点，由 runtime 全权调度。
 
-每个插件独占一个 API；所有注册返回撤销句柄，close() 时逆序撤销。接缝先于
-核心默认动作触发（闸门先于激活、ORDER/READY 先于派发、提交前策略先于写历史、
-路由中间件先于投递），因此插件可以拦截默认行为。边变更只走 runtime.update_edge，
-API 不提供绕过门面对账的加删边入口。
+每个插件独占一个 API；注册由 API 账本统一记录，close() 时逆序撤销；事件订阅
+额外返回退订句柄。接缝先于核心默认动作触发（闸门先于激活、ORDER/READY 先于
+派发、提交前策略先于写历史、路由中间件先于投递），因此插件可以拦截默认行为。
+边变更只走 runtime.update_edge，API 不提供绕过门面对账的加删边入口。
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from conversation.actions import ActionCodec, ActionRegistry
 from conversation.effects import EffectRegistry
-from conversation.event_stream import EventStream
-from conversation.plugins.policy_chains import (
-    BusyPolicyChain,
-    GateChain,
-    PrecommitChain,
+from conversation.role.agent.tools import ToolRegistry
+from conversation.types import (
+    ActivationStrategy,
+    Effect,
+    EffectCodec,
+    EffectDrop,
+    EffectReceipt,
+    EventStream,
 )
-from conversation.tool_registry import ToolRegistry
-from conversation.role.types import RoleUpdateRegistry
-from conversation.types import Effect, EffectCodec, EffectDrop, EffectReceipt
+
+from .precommit import PrecommitChain
+
+if TYPE_CHECKING:
+    from conversation.activation.binding import ActivationBindings
 
 
 class PluginAPI:
@@ -34,12 +39,10 @@ class PluginAPI:
         events: EventStream,
         views: Any,
         tool_registry: ToolRegistry,
-        activation_gate: GateChain,
-        busy_policy: BusyPolicyChain,
+        activation: "ActivationBindings",
         precommit_policy: PrecommitChain,
         effect_registry: EffectRegistry,
         action_registry: ActionRegistry,
-        role_updates: RoleUpdateRegistry,
         register_scheduler_order: Callable,
         register_scheduler_readiness: Callable,
         register_route_middleware: Callable,
@@ -50,12 +53,10 @@ class PluginAPI:
         self._events = events
         self._views = views
         self._tool_registry = tool_registry
-        self._activation_gate = activation_gate
-        self._busy_policy = busy_policy
+        self._activation = activation
         self._precommit_policy = precommit_policy
         self._effect_registry = effect_registry
         self._action_registry = action_registry
-        self._role_updates = role_updates
         self._register_scheduler_order = register_scheduler_order
         self._register_scheduler_readiness = register_scheduler_readiness
         self._register_route_middleware = register_route_middleware
@@ -63,11 +64,6 @@ class PluginAPI:
         self._spawn = spawn
         self._subscriptions: list[Callable[[], None]] = []
         self._registrations: list[Callable[[], None]] = []
-
-    @property
-    def records(self) -> Any:
-        """返回插件可读写的有序记录接口。"""
-        return self._views.records
 
     # -- 只读事件流 ------------------------------------------------------
     def on_event(self, event_cls: type, fn: Callable) -> Callable[[], None]:
@@ -106,13 +102,27 @@ class PluginAPI:
             )
         )
 
-    def register_activation_policy(self, policy: Callable) -> None:
-        """注册统一激活策略（S1，先于 AUTO 激活）；必须返回 Activation。"""
-        self._track(self._activation_gate.register(policy))
+    def register_activation_policy(self, policy: ActivationStrategy) -> None:
+        """注册全局激活策略（S1，所有角色共享）；策略返回 activate/replace 决策。"""
+        self._track(self._activation.register_global_policy(policy))
 
-    def register_busy_policy(self, policy: Callable) -> None:
-        """注册忙时准入策略（S10，返回 replace/defer）。"""
-        self._track(self._busy_policy.register(policy))
+    def set_default_activation_strategy(
+        self, strategy: ActivationStrategy | None
+    ) -> None:
+        """设置未覆盖角色使用的默认激活策略；None 表示不设默认。"""
+        previous = self._activation.set_default_strategy(strategy)
+        self._track(
+            lambda: self._activation.set_default_strategy(previous)
+        )
+
+    def set_role_activation_strategy(
+        self, role_id: str, strategy: ActivationStrategy | None
+    ) -> None:
+        """为单个角色绑定激活策略；None 清除覆盖并回退默认。"""
+        previous = self._activation.set_role_strategy(role_id, strategy)
+        self._track(
+            lambda: self._activation.set_role_strategy(role_id, previous)
+        )
 
     def register_precommit_policy(self, policy: Callable) -> None:
         """注册提交前策略；返回 PreparedTurn 改写，None 拒绝。"""
@@ -156,24 +166,6 @@ class PluginAPI:
         """注册一种 LLM 可输出动作的解析 codec 与 schema。"""
         self._track(self._action_registry.register(name, codec))
 
-    def register_role_update(
-        self,
-        kind: str,
-        handler: Callable,
-        *,
-        schema: dict | None = None,
-        declarable: bool = False,
-    ) -> None:
-        """注册角色更新处理器与可选模型声明元数据。"""
-        self._track(
-            self._role_updates.register(
-                kind,
-                handler,
-                schema=schema,
-                declarable=declarable,
-            )
-        )
-
     def register_scheduler_order(
         self, order: Callable[[list], list]
     ) -> None:
@@ -200,7 +192,7 @@ class PluginAPI:
     # -- 只读视图 --------------------------------------------------------
     @property
     def views(self) -> Any:
-        """PluginViews：roles/topology/runtimes/scheduler/events 只读端口。"""
+        """PluginViews：roles/topology/runtimes/scheduler/game/records 只读端口。"""
         return self._views
 
     def close(self) -> None:

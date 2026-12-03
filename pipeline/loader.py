@@ -6,10 +6,12 @@
 - "surface"：表层（对话层 runtime 管）→ PluginAPI（节点/边/调度/能力）；
 - "role"：角色钩子（role 域管）→ RoleHookAPI（agent 循环内部钩子）。
 
-第一阶段只导入模块；第二阶段按路径排序依次 setup；单个失败只跳过该插件。
-每个插件独占一个 api，其注册被记录；close() 逆序 teardown 并撤销注册。
-热重载、依赖声明和沙箱暂不做：当前是 demo 级加载器。
+第一阶段只导入模块；第二阶段按输入顺序依次 setup（load_directory 先按文件名
+排序）；单个失败只跳过该插件。每个插件独占一个 api，其注册被记录；close() 逆序
+teardown 并撤销注册。热重载、依赖声明和沙箱暂不做：当前是 demo 级加载器。
 """
+
+from __future__ import annotations
 
 import importlib.util
 import logging
@@ -20,6 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from conversation.plugins.api import PluginAPI
+from conversation.role.hooks.api import RoleHookAPI
+from interfaces.api import InterfaceAPI
 
 log = logging.getLogger(__name__)
 
@@ -36,8 +40,8 @@ class PluginLoader:
         self,
         *,
         api_factory: Callable[[], PluginAPI],
-        role_api_factory: Callable[[], object] | None = None,
-        interface_api_factory: Callable[[], object] | None = None,
+        role_api_factory: Callable[[], RoleHookAPI] | None = None,
+        interface_api_factory: Callable[[], InterfaceAPI] | None = None,
     ) -> None:
         """保存三层 API 工厂并初始化已加载模块账本。"""
         self._api_factory = api_factory

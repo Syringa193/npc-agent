@@ -1,16 +1,18 @@
 """按请求模型名路由 provider；未匹配或空模型使用默认 provider。
 
 路由只发生在单次模型请求边界，不改变角色、历史或回合状态。before_llm_request
-可以选择廉价模型处理摘要/判断，实际模型仍由 provider 响应如实报告。
+可以选择廉价模型处理摘要/判断，实际模型仍由 provider 响应如实报告。后续接入
+其它模型提供商时，只需把模型名映射到对应 provider，不改 Role 或 Agent 流程。
 """
 
 from __future__ import annotations
 
 import inspect
+from collections.abc import AsyncIterator
 from dataclasses import replace
 
-from conversation.role.protocols import LLMProvider
-from conversation.role.types import LLMRequest, LLMResponse
+from conversation.role.protocols import ProviderProtocol
+from conversation.role.types import LLMRequest, LLMResponse, LLMStreamChunk
 
 
 class RoutingProvider:
@@ -18,8 +20,8 @@ class RoutingProvider:
 
     def __init__(
         self,
-        default: LLMProvider,
-        routes: dict[str, LLMProvider] | None = None,
+        default: ProviderProtocol,
+        routes: dict[str, ProviderProtocol] | None = None,
         *,
         default_model: str | None = None,
     ) -> None:
@@ -28,14 +30,31 @@ class RoutingProvider:
         self._routes = dict(routes or {})
         self._default_model = default_model
 
+    def _select(
+        self, request: LLMRequest
+    ) -> tuple[ProviderProtocol, LLMRequest]:
+        """选择 provider，并在需要时把空/未匹配模型归一化为默认模型。"""
+        provider = self._routes.get(request.model)
+        if provider is not None:
+            return provider, request
+        if self._default_model is not None:
+            request = replace(request, model=self._default_model)
+        return self._default, request
+
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """选择 provider；未匹配模型可归一化为默认模型后转发。"""
-        provider = self._routes.get(request.model)
-        if provider is None:
-            provider = self._default
-            if self._default_model is not None:
-                request = replace(request, model=self._default_model)
-        return await provider.complete(request)
+        provider, selected = self._select(request)
+        return await provider.complete(selected)
+
+    async def stream(self, request: LLMRequest) -> AsyncIterator[LLMStreamChunk]:
+        """按选定 provider 转发流；内层不支持流式时退化为单个完整块。"""
+        provider, selected = self._select(request)
+        stream = getattr(provider, "stream", None)
+        if callable(stream):
+            async for chunk in stream(selected):
+                yield chunk
+            return
+        yield LLMStreamChunk(response=await provider.complete(selected))
 
     async def close(self) -> None:
         """关闭默认与路由中的 provider；同一实例只关闭一次。"""
