@@ -1,7 +1,9 @@
-"""因果调度：依赖就绪、提交唤醒与依赖环防护。
+"""因果调度：依赖就绪、完成唤醒与依赖环防护。
 
-只解释工作元数据 `meta.depends_on`，不解释角色关系或剧情。单角色运行时不
-创建本策略；多角色运行时把它作为调度基础规则的一部分显式启用。
+只解释工作元数据 `meta.depends_on`，不解释角色关系或剧情。依赖回合正常完成
+（TurnCompleted）才满足；部分提交不满足依赖，中止的依赖保持持留并拒绝新
+依赖工作。单角色运行时不创建本策略；多角色运行时把它作为调度基础规则的
+一部分显式启用。
 """
 
 from __future__ import annotations
@@ -9,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from conversation.turn_events import HistoryCommitted, TurnAborted
+from conversation.turn_events import TurnAborted, TurnCompleted
 from conversation.types import Effect, EffectDrop, EventStream
 
 if TYPE_CHECKING:
@@ -21,7 +23,7 @@ class CausalRule:
     """依赖就绪规则；排序保持到达顺序。"""
 
     def __init__(self, committed: set[str]) -> None:
-        """绑定已提交 turn_id 集合（由调用方维护）。"""
+        """绑定已完成 turn_id 集合（由调用方维护）。"""
         self._committed = committed
 
     def order(
@@ -31,7 +33,7 @@ class CausalRule:
         return sorted(tickets, key=lambda r: r.token.turn_seq)
 
     def is_ready(self, ticket: "AdmissionTicket") -> bool:
-        """依赖的 turn_id 全部提交后才就绪；非法依赖形状保持持留。"""
+        """依赖的回合全部正常完成后才就绪；非法依赖形状保持持留。"""
         try:
             dependencies = _dependencies(ticket.meta)
         except ValueError:
@@ -98,12 +100,12 @@ class CausalGuard:
 
 
 class CausalPolicy:
-    """因果策略的状态组合：就绪规则、环防护与提交/中止订阅。"""
+    """因果策略的状态组合：就绪规则、环防护与完成/中止订阅。"""
 
     def __init__(
         self, *, wake: Callable[[], None] | None = None
     ) -> None:
-        """创建未提交集合、规则与防护。"""
+        """创建未完成集合、规则与防护。"""
         self._committed: set[str] = set()
         self._rule = CausalRule(self._committed)
         self._guard = CausalGuard()
@@ -113,13 +115,13 @@ class CausalPolicy:
 
     # -- 生命周期 --------------------------------------------------------
     def attach(self, scheduler: Scheduler, events: EventStream) -> None:
-        """订阅提交/中止事实，并在提交后唤醒调度器。"""
+        """订阅回合终态事实，并在完成后唤醒调度器。"""
         if self._scheduler is not None:
             raise RuntimeError("CausalPolicy 已经 attach")
         self._scheduler = scheduler
         self._wake = scheduler.wake
         self._unsubscribers = [
-            events.on_event(HistoryCommitted, self.on_history_committed),
+            events.on_event(TurnCompleted, self.on_turn_completed),
             events.on_event(TurnAborted, self.on_turn_aborted),
         ]
 
@@ -132,24 +134,32 @@ class CausalPolicy:
 
     # -- 调度规则 --------------------------------------------------------
     def is_ready(self, ticket: "AdmissionTicket") -> bool:
-        """依赖的 turn_id 全部提交后才就绪。"""
+        """依赖的回合全部正常完成后才就绪。"""
         return self._rule.is_ready(ticket)
 
     def route(self, effect: Effect) -> Effect | EffectDrop:
         """执行依赖环与失败依赖检查。"""
         return self._guard.route(effect)
 
-    def on_history_committed(self, event: HistoryCommitted) -> None:
-        """记录已提交回合并唤醒被依赖的排队票。"""
-        if event.turn_id:
-            self._committed.add(event.turn_id)
-            self._guard.commit(event.turn_id)
+    def on_turn_completed(self, event: TurnCompleted) -> None:
+        """记录已完成回合并唤醒被依赖的排队票。
+
+        只认整回合正常终态：多 step 回合的中间提交与中断保留的部分提交
+        都不满足依赖，依赖方不会插进依赖回合的两次发言之间。
+        """
+        turn_id = event.result.turn_id
+        if turn_id:
+            self._committed.add(turn_id)
+            self._guard.commit(turn_id)
         if self._wake is not None:
             self._wake()
 
     def on_turn_aborted(self, event: TurnAborted) -> None:
-        """记录中止依赖，阻止新的依赖工作被错误放行。"""
+        """中止的依赖不满足就绪：移除完成标记并拒绝新的依赖工作。"""
+        self._committed.discard(event.turn_id)
         self._guard.abort(event.turn_id)
+        if self._wake is not None:
+            self._wake()
 
     def snapshot(self) -> dict[str, Any]:
         """返回因果策略的观测快照。"""

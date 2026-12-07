@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from conversation.role.store.record_store import MemoryRecordStore
@@ -78,6 +79,35 @@ class StudioRecorderTests(unittest.TestCase):
         self.assertEqual(total, EVENT_WINDOW + 5)
         self.assertEqual(len(events), EVENT_WINDOW)
         self.assertEqual(events[-1]["data"]["index"], EVENT_WINDOW + 4)
+
+    def test_events_redact_secrets_across_the_window(self) -> None:
+        """同一窗口中的秘密字段和后续引用都不会出现在事件投影。"""
+        store = MemoryRecordStore()
+        store.append("role_snapshot", {"card": {"secrets": ["塔钥匙"]}})
+        store.append(
+            "model_request",
+            {"messages": [{"content": "塔钥匙在钟楼"}]},
+        )
+        events, _ = StudioRecorder(store).events()
+        serialized = json.dumps(events, ensure_ascii=False)
+        self.assertNotIn("塔钥匙", serialized)
+        self.assertEqual(events[0]["data"]["card"]["secrets"], "[redacted]")
+
+    def test_events_redact_secrets_learned_before_the_window(self) -> None:
+        """窗口起点之前学到的秘密值仍会用于当前事件脱敏。"""
+        store = MemoryRecordStore()
+        secret = store.append(
+            "role_snapshot", {"card": {"secrets": ["塔钥匙"]}}
+        )
+        store.append(
+            "model_response",
+            {"response": {"text": "塔钥匙在钟楼"}},
+        )
+        events, total = StudioRecorder(store).events(after_seq=secret.seq)
+        self.assertEqual(total, 1)
+        serialized = json.dumps(events, ensure_ascii=False)
+        self.assertNotIn("塔钥匙", serialized)
+        self.assertIn("[redacted]", serialized)
 
 
 if __name__ == "__main__":

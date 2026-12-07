@@ -27,28 +27,33 @@ def history_record(
     role_id: str, seq: int, entry: HistoryEntry, view: dict
 ) -> MemoryRecord:
     """把一条投影历史转成可检索记忆记录。"""
-    content = entry.payload.get("text") or entry.payload.get("say")
-    if content is None:
+    content = entry.text
+    if not content:
         content = json.dumps(
             entry.payload, ensure_ascii=False, sort_keys=True, default=str
         )
-    if entry.kind == "observation":
-        text = f"你感知到：{content}"
-        kind = "perception"
-    elif entry.kind == "dialogue":
-        if entry.source_id == role_id:
-            speaker = "你"
-        elif entry.source_id in {None, "player"}:
+    if entry.lane == "assistant" and entry.source_id in {None, role_id}:
+        text = f"你：{content}"
+        kind = "dialogue"
+    elif entry.lane in {"assistant", "user"}:
+        if entry.source_id in {None, "player"}:
             speaker = "玩家"
         else:
             speaker = entry.source_id
         text = f"{speaker}：{content}"
         kind = "dialogue"
     else:
-        text = str(content)
-        kind = str(entry.kind)
+        text = f"你感知到：{content}"
+        kind = "perception"
     raw = json.dumps(
-        [seq, entry.kind, entry.source_id, entry.payload],
+        [
+            seq,
+            entry.kind,
+            entry.lane,
+            entry.relation,
+            entry.source_id,
+            entry.text,
+        ],
         ensure_ascii=False,
         sort_keys=True,
         default=str,

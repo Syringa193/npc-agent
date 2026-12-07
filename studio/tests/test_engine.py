@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import tempfile
 import unittest
@@ -11,9 +12,10 @@ from unittest import mock
 
 from conversation.role.store.record_store import MemoryRecordStore
 from conversation.role.types import LLMRequest, LLMResponse, to_jsonable
+from conversation.types import Activation
 from studio.engine import StudioRuntime, open_runtime
 from studio.game import StudioAdapter
-from studio.project import StudioProject, load_project
+from studio.project import StudioProject, load_project, save_project
 from studio.providers import ConfiguredProvider
 from studio.records import EVENT_WINDOW
 from studio.templates import make_template
@@ -112,6 +114,19 @@ class ConfiguredProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(inner.requests[0].temperature, 0.2)
 
 
+class StudioRedactionTests(unittest.TestCase):
+    """Studio 快照不把敏感字段与秘密文本带给 UI。"""
+
+    def test_snapshot_redacts_project_secrets(self) -> None:
+        """角色 data 中的 secrets 字段不会出现在快照字符串中。"""
+        data = make_template("game")
+        data["roles"][0]["data"] = {"secrets": ["塔钥匙"]}
+        runtime = StudioRuntime(StudioProject.from_dict(data))
+        serialized = json.dumps(runtime.snapshot(), ensure_ascii=False)
+        self.assertNotIn("塔钥匙", serialized)
+        self.assertIn("[redacted]", serialized)
+
+
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     """验证装配、提交、事实揭示、策略切换与状态导出。"""
 
@@ -125,6 +140,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["submission"]["status"], "completed")
             self.assertEqual(len(snapshot["outputs"]), 1)
             self.assertEqual(snapshot["outputs"][0]["action_type"], "Say")
+            self.assertEqual(len(snapshot["steps"]), 1)
+            self.assertEqual(snapshot["steps"][0]["role_id"], "lin")
+            self.assertEqual(snapshot["steps"][0]["step_index"], 0)
+            self.assertEqual(
+                snapshot["steps"][0]["say"],
+                "你终于来了。我一直担心那封信根本到不了你手上。",
+            )
             event_names = {event["name"] for event in result["events"]}
             self.assertIn("turn_completed", event_names)
             self.assertIn("action_result", event_names)
@@ -135,6 +157,151 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snapshot["submissions"][0]["status"], "completed")
         finally:
             await runtime.stop()
+
+    async def test_project_skills_keep_role_scopes_separate(self) -> None:
+        """一个角色省略 names 不会把其他角色的受限技能集合并集化。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("negotiation", "lorekeeping"):
+                path = root / name
+                path.mkdir()
+                (path / "SKILL.md").write_text(
+                    "---\n"
+                    f"name: {name}\n"
+                    f"description: {name}\n"
+                    "---\n"
+                    f"{name} 正文\n",
+                    encoding="utf-8",
+                )
+            data = make_template("game")
+            data["roles"][0]["plugin_config"]["skills"] = {
+                "roots": [str(root)],
+                "names": "negotiation",
+            }
+            data["roles"][1]["plugin_config"]["skills"] = {
+                "roots": [str(root)],
+            }
+            runtime = StudioRuntime(StudioProject.from_dict(data))
+            await runtime.start()
+            try:
+                skills = runtime._skills
+                self.assertIsNotNone(skills)
+                assert skills is not None
+                self.assertEqual(
+                    [meta.name for meta in skills.runtime.available("blacksmith")],
+                    ["negotiation"],
+                )
+                self.assertEqual(
+                    [meta.name for meta in skills.runtime.available("elder")],
+                    ["lorekeeping", "negotiation"],
+                )
+            finally:
+                await runtime.stop()
+
+    async def test_relative_skill_root_uses_project_directory(self) -> None:
+        """项目中的相对技能目录以项目文件所在目录为基准。"""
+        with tempfile.TemporaryDirectory() as directory:
+            project_dir = Path(directory)
+            skill_dir = project_dir / "skills" / "negotiation"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                "---\n"
+                "name: negotiation\n"
+                "description: 谈判技巧\n"
+                "---\n"
+                "先听后说。\n",
+                encoding="utf-8",
+            )
+            data = make_template("game")
+            data["roles"][0]["plugin_config"]["skills"] = {
+                "roots": ["skills"],
+                "names": ["negotiation"],
+            }
+            path = project_dir / "project.json"
+            save_project(StudioProject.from_dict(data), path)
+            runtime = open_runtime(path)
+            await runtime.start()
+            try:
+                skills = runtime._skills
+                self.assertIsNotNone(skills)
+                assert skills is not None
+                self.assertEqual(
+                    skills.catalog.roots[0],
+                    (project_dir / "skills").resolve(),
+                )
+                self.assertEqual(
+                    skills.runtime.available("blacksmith")[0].name,
+                    "negotiation",
+                )
+            finally:
+                await runtime.stop()
+
+    async def test_project_skills_load_body_on_demand(self) -> None:
+        """角色配置里的技能在调用 read_skill 后进入下一请求。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            skill = root / "negotiation"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text(
+                "---\n"
+                "name: negotiation\n"
+                "description: 谈判技巧\n"
+                "allowed-tools: [read_skill]\n"
+                "---\n"
+                "先让对方说出底线。\n",
+                encoding="utf-8",
+            )
+            data = make_template("game")
+            data["provider"] = {
+                "kind": "scripted",
+                "responses": [
+                    json.dumps(
+                        {
+                            "say": None,
+                            "actions": [],
+                            "tools": [
+                                {
+                                    "name": "read_skill",
+                                    "arguments": {"name": "negotiation"},
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {"say": "好，我们谈谈。", "actions": []},
+                        ensure_ascii=False,
+                    ),
+                ],
+            }
+            role = data["roles"][0]
+            role["tools"] = {"allowed": ["read_skill"]}
+            role["plugin_config"]["skills"] = {
+                "roots": [str(root)],
+                "names": ["negotiation"],
+            }
+            runtime = StudioRuntime(StudioProject.from_dict(data))
+            await runtime.start()
+            try:
+                result = await runtime.submit(
+                    "blacksmith",
+                    "帮我谈判",
+                    activation=Activation.FORCE,
+                )
+                requests = list(runtime.provider.requests)
+            finally:
+                await runtime.stop()
+            self.assertEqual(result["submission"]["status"], "completed")
+            self.assertGreaterEqual(len(requests), 2)
+            first = "\n".join(
+                message.content for message in requests[0].messages
+            )
+            second = "\n".join(
+                message.content for message in requests[1].messages
+            )
+            self.assertNotIn("[技能说明：negotiation]", first)
+            self.assertIn("[技能说明：negotiation]", second)
+            self.assertIn("先让对方说出底线", second)
 
     async def test_scene_reveals_fact_before_context(self) -> None:
         """场景揭示应在生成上下文前更新知识持有者。"""
@@ -274,6 +441,56 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await runtime.stop()
 
+    async def test_unknown_reveal_does_not_partially_apply_other_facts(self) -> None:
+        """一次提交包含未知事实时，已知事实也不会被提前写入台账。"""
+        runtime = open_runtime(EXAMPLES / "story.json")
+        await runtime.start()
+        try:
+            before = next(
+                fact
+                for fact in runtime.snapshot()["facts"]
+                if fact["id"] == "cut_wire"
+            )["holders"]
+            with self.assertRaisesRegex(ValueError, "事实不存在"):
+                await runtime.submit(
+                    "lin",
+                    "hello",
+                    reveals=["cut_wire", "missing"],
+                )
+            after = next(
+                fact
+                for fact in runtime.snapshot()["facts"]
+                if fact["id"] == "cut_wire"
+            )["holders"]
+            self.assertEqual(after, before)
+        finally:
+            await runtime.stop()
+
+    async def test_submit_results_and_events_redact_project_secrets(self) -> None:
+        """提交返回值中的结果与事件不泄露项目 secrets 值。"""
+        data = make_template("game")
+        data["provider"] = {
+            "kind": "scripted",
+            "responses": [
+                json.dumps(
+                    {"say": "塔钥匙在钟楼", "actions": []},
+                    ensure_ascii=False,
+                )
+            ],
+        }
+        data["roles"][0]["data"] = {"secrets": ["塔钥匙"]}
+        runtime = StudioRuntime(StudioProject.from_dict(data))
+        await runtime.start()
+        try:
+            result = await runtime.submit(
+                "blacksmith", "给我一个提示", activation=Activation.FORCE
+            )
+        finally:
+            await runtime.stop()
+        serialized = json.dumps(result, ensure_ascii=False)
+        self.assertNotIn("塔钥匙", serialized)
+        self.assertIn("[redacted]", serialized)
+
 
 class FactReplayTests(unittest.IsolatedAsyncioTestCase):
     """事实揭示在实时与重启重放之间保持一致。"""
@@ -319,6 +536,27 @@ class MutationLockTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["submission"]["status"], "completed")
             self.assertEqual(runtime.project.profile, "reactive")
             self.assertIsNot(runtime._session, session)
+        finally:
+            gate.release.set()
+            await runtime.stop()
+
+    async def test_locked_snapshot_waits_for_running_submission(self) -> None:
+        """跨线程读取快照必须等待在途提交，避免读到半更新状态。"""
+        gate = GatedProvider()
+        runtime = open_runtime(EXAMPLES / "story.json")
+        with mock.patch("studio.assembly.build_provider", return_value=gate):
+            await runtime.start()
+        try:
+            submit_task = asyncio.create_task(runtime.submit("lin", "hello"))
+            await asyncio.wait_for(gate.started.wait(), timeout=5)
+            snapshot_task = asyncio.create_task(runtime.snapshot_locked())
+            await asyncio.sleep(0.05)
+            self.assertFalse(snapshot_task.done())
+            gate.release.set()
+            await asyncio.wait_for(submit_task, timeout=5)
+            snapshot = await asyncio.wait_for(snapshot_task, timeout=5)
+            self.assertEqual(snapshot["submissions_total"], 1)
+            self.assertEqual(snapshot["submissions"][0]["status"], "completed")
         finally:
             gate.release.set()
             await runtime.stop()

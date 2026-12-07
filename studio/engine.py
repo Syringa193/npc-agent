@@ -15,6 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from conversation.redaction import Redactor
 from conversation.role.store.record_store import JsonRecordStore, MemoryRecordStore
 from conversation.role.types import to_jsonable
 from conversation.types import Activation
@@ -61,9 +62,10 @@ class StudioRuntime:
         self._initial_project = project
         self._project = project
         self._profile: ProfileDefinition = get_profile(project.profile)
+        self._save_dir = Path(save_dir) if save_dir is not None else None
         self._store = (
-            JsonRecordStore(Path(save_dir) / "records.jsonl")
-            if save_dir is not None
+            JsonRecordStore(self._save_dir / "records.jsonl")
+            if self._save_dir is not None
             else MemoryRecordStore()
         )
         self._recorder = StudioRecorder(self._store)
@@ -74,6 +76,7 @@ class StudioRuntime:
         self._session: GameSession | None = None
         self._adapter: StudioAdapter | None = None
         self._provider: Any = None
+        self._skills: Any = None
         self._replay()
 
     @property
@@ -117,20 +120,39 @@ class StudioRuntime:
             self._ledger,
             self._store,
             previous_state=previous_state,
+            recovery_cache_path=(
+                self._save_dir / "recovery-cache.json"
+                if self._save_dir is not None
+                else None
+            ),
+            base_dir=(
+                self._project_path.parent
+                if self._project_path is not None
+                else None
+            ),
         )
         self._adapter = assembly.adapter
         self._provider = assembly.provider
         self._session = assembly.session
+        self._skills = assembly.skills
 
     async def _stop_unlocked(self) -> None:
-        """停止当前会话；调用方必须持有 mutation 锁。"""
+        """停止当前会话并先关闭可选技能插件；调用方必须持有 mutation 锁。"""
         session = self._session
+        skills = self._skills
+        self._skills = None
         if session is None:
+            if skills is not None:
+                skills.close()
             return
         try:
-            await session.stop()
+            if skills is not None:
+                skills.close()
         finally:
-            self._session = None
+            try:
+                await session.stop()
+            finally:
+                self._session = None
 
     async def reset(self) -> None:
         """恢复初始世界与知识状态，并清空追踪和输出。"""
@@ -210,6 +232,12 @@ class StudioRuntime:
             raise ValueError("message_role 必须是 user 或 system")
         if not source_id:
             raise ValueError("source_id 不能为空")
+        facts = self._project.fact_map()
+        unknown = [fact_id for fact_id in reveals if fact_id not in facts]
+        if unknown:
+            raise ValueError(
+                f"事实不存在: {', '.join(sorted(set(unknown)))}"
+            )
         start_sequence = self._recorder.latest_seq()
         for fact_id in reveals:
             added = self._ledger.reveal(fact_id)
@@ -254,11 +282,13 @@ class StudioRuntime:
             created_at=created_at,
         )
         self._recorder.submission_completed(record)
-        return {
-            "submission": record.to_dict(),
-            "results": to_jsonable(results),
-            "events": observed,
-        }
+        return self._redactor().redact(
+            {
+                "submission": record.to_dict(),
+                "results": to_jsonable(results),
+                "events": observed,
+            }
+        )
 
     @staticmethod
     def _submission_status(
@@ -403,6 +433,19 @@ class StudioRuntime:
             save_project(self._project, self._project_path)
             self._dirty = False
 
+    def _redactor(self) -> Redactor:
+        """构造覆盖项目配置与全部已知记录的脱敏器。"""
+        redactor = Redactor()
+        redactor.learn(self._project.to_dict())
+        for record in self._store.read():
+            redactor.learn(record.data)
+        return redactor
+
+    async def snapshot_locked(self) -> dict[str, Any]:
+        """在 mutation 锁内返回一致性快照；跨线程读取必须使用此入口。"""
+        async with self._lock:
+            return self.snapshot()
+
     def snapshot(self) -> dict[str, Any]:
         """返回 UI 所需的项目、运行、知识与有界事件快照。"""
         session_snapshot = (
@@ -411,7 +454,9 @@ class StudioRuntime:
         outputs = self._adapter.outputs if self._adapter is not None else []
         submissions = self._recorder.submissions
         events, event_window_total = self._recorder.events()
-        return {
+        steps, steps_total = self._recorder.steps()
+        redactor = self._redactor()
+        return redactor.redact({
             "project": self._project.to_dict(),
             "project_dirty": self._dirty,
             "profile": {
@@ -433,6 +478,8 @@ class StudioRuntime:
             "submissions_total": len(submissions),
             "events": events,
             "events_total": event_window_total,
+            "steps": steps,
+            "steps_total": steps_total,
             "facts": [
                 {
                     **fact.to_dict(),
@@ -440,7 +487,7 @@ class StudioRuntime:
                 }
                 for fact in self._project.facts
             ],
-        }
+        })
 
     async def export_state(self) -> dict[str, Any]:
         """在空闲点导出项目、游戏状态、历史与知识台账。"""

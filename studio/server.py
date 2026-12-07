@@ -36,7 +36,7 @@ class StudioService:
 
     async def snapshot(self) -> dict[str, Any]:
         """返回工作台状态。"""
-        return self._runtime.snapshot()
+        return await self._runtime.snapshot_locked()
 
     async def submit(self, data: dict[str, Any]) -> dict[str, Any]:
         """提交玩家或世界输入。"""
@@ -74,7 +74,7 @@ class StudioService:
     async def set_profile(self, data: dict[str, Any]) -> dict[str, Any]:
         """切换策略模板。"""
         await self._runtime.set_profile(str(data.get("profile", "")))
-        return self._runtime.snapshot()
+        return await self._runtime.snapshot_locked()
 
     async def update_role(self, data: dict[str, Any]) -> dict[str, Any]:
         """更新角色内容。"""
@@ -82,7 +82,7 @@ class StudioService:
         if not isinstance(updates, dict):
             raise ValueError("updates 必须是对象")
         await self._runtime.update_role(str(data.get("role_id", "")), updates)
-        return self._runtime.snapshot()
+        return await self._runtime.snapshot_locked()
 
     async def save_scene(self, data: dict[str, Any]) -> dict[str, Any]:
         """新增或覆盖场景。"""
@@ -90,17 +90,17 @@ class StudioService:
         if not isinstance(scene, dict):
             raise ValueError("scene 必须是对象")
         await self._runtime.save_scene(scene)
-        return self._runtime.snapshot()
+        return await self._runtime.snapshot_locked()
 
     async def save(self) -> dict[str, Any]:
         """保存项目文件。"""
-        self._runtime.save()
+        await self._runtime.save()
         return {"ok": True}
 
     async def reset(self) -> dict[str, Any]:
         """重置当前运行。"""
         await self._runtime.reset()
-        return self._runtime.snapshot()
+        return await self._runtime.snapshot_locked()
 
     async def export(self) -> dict[str, Any]:
         """导出空闲点状态。"""
@@ -133,6 +133,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         """返回 API 状态或静态资源。"""
         path = urlsplit(self.path).path
+        if not self._host_allowed():
+            self._send_json(403, {"error": "forbidden host"})
+            return
         try:
             if path == "/api/state":
                 self._send_json(200, self._call(self.server.service.snapshot()))
@@ -158,6 +161,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         """执行工作台命令并返回最新状态。"""
         path = urlsplit(self.path).path
+        if not self._host_allowed():
+            self._send_json(403, {"error": "forbidden host"})
+            return
         try:
             data = self._read_json()
             if path == "/api/submit":
@@ -186,8 +192,26 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self.log_error("POST %s failed: %s", path, exc)
             self._send_json(500, {"error": "internal server error"})
 
+    def _host_allowed(self) -> bool:
+        """本机绑定时只接受本机 Host，降低 DNS rebinding 攻击面。"""
+        bound = str(self.server.server_address[0])
+        if bound not in {"127.0.0.1", "::1", "localhost"}:
+            return True
+        host = urlsplit("//" + self.headers.get("Host", "")).hostname
+        return host in {"127.0.0.1", "::1", "localhost"}
+
     def _read_json(self) -> dict[str, Any]:
-        """读取有大小限制的 JSON 对象。"""
+        """读取有大小限制且必须声明 JSON 类型的请求体。"""
+        content_type = (
+            self.headers.get("Content-Type", "")
+            .split(";", 1)[0]
+            .strip()
+            .lower()
+        )
+        if content_type != "application/json" and not content_type.endswith(
+            "+json"
+        ):
+            raise ValueError("Content-Type 必须是 application/json")
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:

@@ -62,12 +62,12 @@ async def run() -> dict:
             aldric_texts = [
                 entry.payload.get("text", "")
                 for entry in h.pipeline.get_role_history("aldric")
-                if entry.kind == "observation"
+                if entry.kind in {"speech", "action", "silence"}
             ]
             eileen_texts = [
                 entry.payload.get("text", "")
                 for entry in h.pipeline.get_role_history("eileen")
-                if entry.kind == "observation"
+                if entry.kind in {"speech", "action", "silence"}
             ]
             assert not any("发言2" in text for text in aldric_texts)
             assert not any("发言3" in text for text in aldric_texts)

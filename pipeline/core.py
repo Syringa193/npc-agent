@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable, Iterable
+from pathlib import Path
 
 from conversation.actions import ActionRegistry
 from conversation.effects import EffectRegistry
 from conversation.plugins.api import PluginAPI
 from conversation.response_parse import DefaultResponseParser, DefaultResultRouter
 from conversation.role.agent.tools import ToolRegistry
+from conversation.role.history import HistoryRenderers
 from conversation.role.hooks import RoleHookAPI
 from conversation.role.manager import RoleManager
 from conversation.role.protocols import (
@@ -33,6 +35,7 @@ from conversation.role.role import Role
 from conversation.role.store.role_store import RoleStore
 from conversation.role.types import (
     HistoryEntry,
+    HistoryObservation,
     Record,
     RoleCard,
     RoleView,
@@ -41,10 +44,14 @@ from conversation.runtime import SingleRuntime
 from conversation.types import (
     Activation,
     ActivationStrategy,
+    ActivationStrength,
     Effect,
     EffectReceipt,
     EventStream,
     EventStreamView,
+    RecoveryPolicy,
+    RecoveryReport,
+    TurnAbortOutcome,
     TurnResult,
 )
 from inbound.input_port import GameInputPort
@@ -76,6 +83,14 @@ class Pipeline:
         runtime_cls: type[SingleRuntime] = SingleRuntime,
         response_parser: ResponseParser | None = None,
         result_router: ResultRouter | None = None,
+        recovery_policy: RecoveryPolicy | None = None,
+        recovery_cache_path: str | Path | None = None,
+        turn_timeout_seconds: float | None = None,
+        usage_pricer=None,
+        max_queued_turns: int | None = None,
+        queue_policy: str = "discard",
+        queue_timeout_seconds: float | None = None,
+        async_checkpoints: bool = False,
     ) -> None:
         """创建共享注册表、角色管理器、边界钩子与对话层 runtime。
 
@@ -102,7 +117,18 @@ class Pipeline:
         gateway = tool_gateway if tool_gateway is not None else self._tools
         turn_parser = response_parser or DefaultResponseParser()
         turn_router = result_router or DefaultResultRouter()
-        role_store = RoleStore(record_store)
+        checkpoint_dir = (
+            Path(recovery_cache_path).parent / "role-checkpoints"
+            if recovery_cache_path is not None
+            else None
+        )
+        role_store = RoleStore(
+            record_store,
+            checkpoint_dir=checkpoint_dir,
+            async_checkpoints=async_checkpoints,
+        )
+        self._role_store = role_store
+        self._history_renderers = HistoryRenderers()
         self.roles = RoleManager(
             role_store,
             role_factory=lambda state, hooks: Role(
@@ -117,6 +143,7 @@ class Pipeline:
                 hooks=hooks,
                 events=self.events,
                 tool_gateway=gateway,
+                history_renderer=self._history_renderers,
                 llm_timeout_seconds=llm_timeout_seconds,
                 response_parser=turn_parser,
                 result_router=turn_router,
@@ -136,7 +163,65 @@ class Pipeline:
             stream_say=stream_say,
             inbound_gate=self._boundary.event_received,
             inbound_middleware=self._boundary.inbound,
+            recovery_policy=recovery_policy,
+            recovery_cache_path=recovery_cache_path,
+            turn_timeout_seconds=turn_timeout_seconds,
+            usage_pricer=usage_pricer,
+            max_queued_turns=max_queued_turns,
+            queue_policy=queue_policy,
+            queue_timeout_seconds=queue_timeout_seconds,
         )
+
+    @property
+    def recovery_report(self) -> RecoveryReport:
+        """返回本次启动对账报告；未启动过对账时为空。"""
+        return self.runtime.recovery_report
+
+    async def abort_turn(
+        self,
+        role_id: str,
+        reason: str = "aborted",
+        *,
+        timeout: float | None = None,
+    ) -> TurnAbortOutcome:
+        """主动关闭目标节点的排队票与活跃 Turn；不主动丢弃 pending。"""
+        return await self.runtime.abort_turn(
+            role_id, reason, timeout=timeout
+        )
+
+    def resolve_action(
+        self,
+        role_id: str,
+        turn_id: str,
+        action_id: str,
+        *,
+        ok: bool,
+        reason: str = "resolved",
+    ) -> None:
+        """标记启动对账发现的未落地动作已处理。"""
+        self.runtime.resolve_action(
+            role_id, turn_id, action_id, ok=ok, reason=reason
+        )
+
+    def resolve_effect(
+        self,
+        idempotency_key: str,
+        *,
+        delivered: bool,
+        reason: str = "resolved",
+    ) -> bool:
+        """标记启动对账发现的未落地 effect 已处理，不自动重放。"""
+        return self.runtime.resolve_effect(
+            idempotency_key, delivered=delivered, reason=reason
+        )
+
+    def usage_snapshot(self) -> dict:
+        """返回按回合、角色与会话的 token/缓存/成本合计。"""
+        return self.runtime.usage_snapshot()
+
+    def trace_records(self, trace_id: str) -> list[Record]:
+        """返回同一 trace 关联的记录事实。"""
+        return self.runtime.trace_records(trace_id)
 
     # -- 插件装配 --------------------------------------------------------
     def make_api(self) -> PluginAPI:
@@ -155,6 +240,18 @@ class Pipeline:
         if not callable(register):
             raise TypeError("context_builder 不支持长期来源注册")
         return register(contributor)
+
+    def register_history_renderer(
+        self,
+        event_kind: str,
+        renderer: Callable[[HistoryObservation], HistoryEntry],
+        *,
+        modality: str = "*",
+    ) -> None:
+        """为角色历史注册一个事件/感官渲染器；未知组合仍走 fallback。"""
+        self._history_renderers.register(
+            event_kind, renderer, modality=modality
+        )
 
     def interface_api(self) -> InterfaceAPI:
         """创建接口层插件注册 API。"""
@@ -189,7 +286,9 @@ class Pipeline:
         source_id: str | None = None,
         message_role: str = "system",
         activation: Activation = Activation.AUTO,
+        strength: ActivationStrength = ActivationStrength.DEFER,
         meta: dict | None = None,
+        idempotency_key: str = "",
     ) -> TurnResult | None:
         """把开放感知载荷交给角色。"""
         return await self.runtime.perceive_role(
@@ -198,7 +297,9 @@ class Pipeline:
             source_id=source_id,
             message_role=message_role,
             activation=activation,
+            strength=strength,
             meta=meta,
+            idempotency_key=idempotency_key,
         )
 
     def set_default_activation_strategy(
@@ -335,10 +436,13 @@ class Pipeline:
         try:
             await self.runtime.close(reason)
         finally:
-            if not self._provider_closed:
-                close = getattr(self._llm_provider, "close", None)
-                if close is not None:
-                    result = close()
-                    if inspect.isawaitable(result):
-                        await result
-                self._provider_closed = True
+            try:
+                self._role_store.close_checkpoints()
+            finally:
+                if not self._provider_closed:
+                    close = getattr(self._llm_provider, "close", None)
+                    if close is not None:
+                        result = close()
+                        if inspect.isawaitable(result):
+                            await result
+                    self._provider_closed = True

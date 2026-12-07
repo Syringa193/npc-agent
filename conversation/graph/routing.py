@@ -76,12 +76,42 @@ class ChannelRouting:
     def set_permission(
         self, source_id: str, target_id: str, data: dict | None
     ) -> None:
-        """显式设置一条通道权限；None 解析为默认拒绝条目。"""
+        """显式设置一条通道权限；None 解析为默认拒绝条目。
+
+        与改边对账对称：撤权后失去激活权限的目标，其排队/在途工作由
+        跟踪任务投递内部 cancel 清理，wait_idle 会等待这些任务。
+        """
         self._permissions[(source_id, target_id)] = parse_permission(data)
+        self._reconcile_permission_loss(source_id, target_id)
 
     def remove_permission(self, source_id: str, target_id: str) -> None:
-        """删除一条通道权限。"""
+        """删除一条通道权限，并同样触发撤权对账。"""
         self._permissions.pop((source_id, target_id), None)
+        self._reconcile_permission_loss(source_id, target_id)
+
+    def _reconcile_permission_loss(self, source: str, target: str) -> None:
+        """对失去激活权限的目标派发跟踪的内部取消（同步入口用）。"""
+        if self._api is None:
+            return
+        for target_id in self._permission_loss_targets(source, target):
+            self._api.deliver_effect_later(
+                internal_cancel(target_id, f"permission_changed:{source}")
+            )
+
+    def _permission_loss_targets(self, source: str, target: str) -> list[str]:
+        """返回改权后不再拥有激活权限的目标成员。"""
+        members = (
+            self._api.views.topology.members() if target == "*" else (target,)
+        )
+        lost: list[str] = []
+        for target_id in members:
+            if target_id == source:
+                continue
+            permission = permission_for(self._permissions, source, target_id)
+            if permission is not None and permission["can_activate"]:
+                continue
+            lost.append(target_id)
+        return lost
 
     @property
     def permissions(self) -> dict[tuple[str, str], dict]:
@@ -137,6 +167,8 @@ class ChannelRouting:
             if not isinstance(effect, Effect):
                 return EffectDrop(effect, "edge_transform_invalid")
         meta = {**effect.meta, GRAPH_ROUTED: True}
+        if allowed is not None:
+            meta["relation"] = "direct"
         if not visible:
             meta["visible"] = False
         return replace(effect, meta=meta)
@@ -162,9 +194,12 @@ class ChannelRouting:
                 return EffectDrop(effect, "channel_denied")
             if not permission["visible"]:
                 visible = False
+        meta = dict(effect.meta)
+        if allowed is not None:
+            meta["relation"] = "direct"
         if not visible:
-            return replace(effect, meta={**effect.meta, "visible": False})
-        return effect
+            meta["visible"] = False
+        return replace(effect, meta=meta)
 
     async def _activation_policy(
         self, context: ActivationContext
@@ -196,15 +231,7 @@ class ChannelRouting:
             self._permissions.pop((source, target), None)
         else:
             self._permissions[(source, target)] = parse_permission(event.config)
-        members = (
-            self._api.views.topology.members() if target == "*" else (target,)
-        )
-        for target_id in members:
-            if target_id == source:
-                continue
-            permission = permission_for(self._permissions, source, target_id)
-            if permission is not None and permission["can_activate"]:
-                continue
+        for target_id in self._permission_loss_targets(source, target):
             await self._api.deliver_effect(
                 internal_cancel(
                     target_id,

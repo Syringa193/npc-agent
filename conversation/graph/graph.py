@@ -12,9 +12,9 @@ from typing import Any
 
 from conversation.turn_events import EdgeChanged, TurnCompleted
 from conversation.types import (
-    Effect,
     EventStream,
     parse_permission,
+    permission_for,
 )
 
 from .edges import Edge, EdgeSet
@@ -53,14 +53,18 @@ class Graph:
         return self._topology.edge(source_id, target_id)
 
     def out_edges(self, source_id: str) -> list[Edge]:
-        """返回展开后的出边，并用精确权限覆盖通配边的目标策略。"""
+        """返回展开后的出边，并在读取时解析生效权限。
+
+        精确权限条目优先、源通配条目回退，与激活闸门/路由同一语义；
+        不依赖烘焙在边上的旧策略，通配权限变化立即对所有精确边生效。
+        """
         edges = self._topology.out_edges(source_id)
         if self._routing is None:
             return edges
         permissions = self._routing.permissions
         resolved: list[Edge] = []
         for edge in edges:
-            policy = permissions.get((source_id, edge.target_id))
+            policy = permission_for(permissions, source_id, edge.target_id)
             if policy is not None:
                 edge = Edge(
                     edge.source_id,
@@ -209,28 +213,6 @@ class Graph:
         self._propagation.transmit_turn(
             event, self.out_edges(event.role_id), self._routing
         )
-
-    def transmit(self, effect: Effect) -> bool:
-        """沿 source→target 的有向边分发一条显式 effect。"""
-        if self._propagation is None:
-            return False
-        if not self._topology.has_member(effect.target_id):
-            return False
-        edge = self._topology.edge(effect.source_id, effect.target_id)
-        if edge is None:
-            return False
-        if self._routing is not None:
-            policy = self._routing.permissions.get(
-                (effect.source_id, effect.target_id)
-            )
-            if policy is not None:
-                edge = Edge(
-                    effect.source_id,
-                    effect.target_id,
-                    policy=policy,
-                    transform=edge.transform,
-                )
-        return self._propagation.transmit(edge, effect, self._routing)
 
     def finish_turn(self, turn_id: str) -> None:
         """传播任务落地后清理该回合的定向受众。"""

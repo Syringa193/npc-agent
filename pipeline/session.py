@@ -13,6 +13,7 @@ from conversation.role.hooks import RoleHookAPI
 from conversation.role.protocols import ContextContributor, StoreProtocol
 from conversation.role.types import (
     HistoryEntry,
+    HistoryObservation,
     Record,
     RoleCard,
     RoleView,
@@ -20,9 +21,12 @@ from conversation.role.types import (
 from conversation.types import (
     Activation,
     ActivationStrategy,
+    ActivationStrength,
     Effect,
     EffectReceipt,
     EventStreamView,
+    RecoveryReport,
+    TurnAbortOutcome,
     TurnResult,
 )
 from inbound.adapters import EngineEvent, InputAdapter
@@ -60,6 +64,57 @@ class GameSession:
     def events(self) -> EventStreamView:
         """返回会话只读事件订阅投影。"""
         return self._events
+
+    @property
+    def recovery_report(self) -> RecoveryReport:
+        """返回启动对账报告；未启动过对账时为空。"""
+        return self._pipeline.recovery_report
+
+    async def abort_turn(
+        self,
+        role_id: str,
+        reason: str = "aborted",
+        *,
+        timeout: float | None = None,
+    ) -> TurnAbortOutcome:
+        """主动关闭目标节点的排队票与活跃 Turn；不主动丢弃 pending。"""
+        return await self._pipeline.abort_turn(
+            role_id, reason, timeout=timeout
+        )
+
+    def resolve_action(
+        self,
+        role_id: str,
+        turn_id: str,
+        action_id: str,
+        *,
+        ok: bool,
+        reason: str = "resolved",
+    ) -> None:
+        """标记启动对账发现的未落地动作已处理。"""
+        self._pipeline.resolve_action(
+            role_id, turn_id, action_id, ok=ok, reason=reason
+        )
+
+    def resolve_effect(
+        self,
+        idempotency_key: str,
+        *,
+        delivered: bool,
+        reason: str = "resolved",
+    ) -> bool:
+        """标记启动对账发现的未落地 effect 已处理，不自动重放。"""
+        return self._pipeline.resolve_effect(
+            idempotency_key, delivered=delivered, reason=reason
+        )
+
+    def usage_snapshot(self) -> dict:
+        """返回按回合、角色与会话的 token/缓存/成本合计。"""
+        return self._pipeline.usage_snapshot()
+
+    def trace_records(self, trace_id: str) -> list[Record]:
+        """返回同一 trace 关联的记录事实。"""
+        return self._pipeline.trace_records(trace_id)
 
     async def start(self) -> None:
         """启动可选游戏适配器。"""
@@ -103,6 +158,18 @@ class GameSession:
     ) -> Callable[[], None]:
         """注册开发者拥有的长期上下文来源，返回撤销函数。"""
         return self._pipeline.register_context_source(contributor)
+
+    def register_history_renderer(
+        self,
+        event_kind: str,
+        renderer: Callable[[HistoryObservation], HistoryEntry],
+        *,
+        modality: str = "*",
+    ) -> None:
+        """为角色历史注册一个事件/感官渲染器。"""
+        self._pipeline.register_history_renderer(
+            event_kind, renderer, modality=modality
+        )
 
     def register_inbound_handler(
         self, event_type: type, handler: Callable
@@ -150,7 +217,9 @@ class GameSession:
         source_id: str | None = None,
         message_role: str = "system",
         activation: Activation = Activation.AUTO,
+        strength: ActivationStrength = ActivationStrength.DEFER,
         meta: dict | None = None,
+        idempotency_key: str = "",
     ) -> TurnResult | None:
         """把开放感知载荷直接交给角色，默认经过廉价激活闸门。"""
         return await self._pipeline.perceive_role(
@@ -159,7 +228,9 @@ class GameSession:
             source_id=source_id,
             message_role=message_role,
             activation=activation,
+            strength=strength,
             meta=meta,
+            idempotency_key=idempotency_key,
         )
 
     def set_default_activation_strategy(

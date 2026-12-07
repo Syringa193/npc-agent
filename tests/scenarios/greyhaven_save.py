@@ -1,4 +1,4 @@
-"""灰港组合存档示例：游戏状态 + 角色历史/卡更新 + MemoryStore 一起存取。
+"""灰港组合存档示例：游戏状态 + 角色历史/卡更新 + Lorebook 记忆一起存取。
 
 这是集成层示例，不要求框架内置组合存档：
 - game.snapshot() 保存世界真相、位置、关系、秘密、证据、分支；
@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from tests.support.memory import MemoryStore
+from examples.lorebook import MemoryStore
 from conversation.role.store.record_store import JsonRecordStore
 from conversation.role.types import RolePatch, RoleUpdate
 

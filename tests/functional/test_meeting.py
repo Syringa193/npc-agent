@@ -24,12 +24,20 @@ from conversation.extension.meeting import (
     MeetingRuntime,
     MeetingStarted,
     MeetingTurn,
+    MeetingTurnStarted,
 )
+from conversation.role.context.builder import ContextBuilder
 from conversation.role.types import LLMRequest, LLMResponse
-from conversation.turn_events import CancelRequested, HistoryCommitted
+from conversation.turn_events import (
+    CancelRequested,
+    CompensationNeeded,
+    HistoryCommitted,
+)
 from conversation.types import Activation, Effect, SlotState
 from outbound.output_port import ActionResult
+from pipeline import Pipeline
 from tests.support.harness import build
+from tests.support.roles import make_card
 
 
 class NumberedProvider:
@@ -45,6 +53,27 @@ class NumberedProvider:
         return LLMResponse(
             text=f'{{"say": "发言{self.calls}", "actions": []}}'
         )
+
+
+class ToolRoundProvider:
+    """每个角色先发起一次工具调用，再给出最终发言。"""
+
+    def __init__(self) -> None:
+        """初始化全局调用计数。"""
+        self.calls = 0
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """奇数调用返回工具请求，偶数调用返回最终发言。"""
+        self.calls += 1
+        if self.calls % 2 == 1:
+            payload = {
+                "say": f"check{self.calls}",
+                "actions": [],
+                "tools": [{"name": "look", "arguments": {}}],
+            }
+        else:
+            payload = {"say": f"final{self.calls}", "actions": []}
+        return LLMResponse(text=json.dumps(payload, ensure_ascii=False))
 
 
 class BlockingProvider:
@@ -134,9 +163,94 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             elder_texts = [
                 entry.payload.get("text", "")
                 for entry in h.pipeline.get_role_history("elder")
-                if entry.kind == "observation"
+                if entry.lane == "user"
             ]
             self.assertFalse(any("blocked" in text for text in elder_texts))
+
+    async def test_cancel_finished_meeting_returns_isolated_snapshot(self):
+        """对已终态会议幂等取消返回深拷贝，调用方修改不污染终态缓存。"""
+        class ActionProvider:
+            """每步附带一个动作，制造可变嵌套载荷。"""
+
+            async def complete(self, request):
+                """返回带 emote 动作的台词。"""
+                return LLMResponse(
+                    text='{"say": "话", "actions": [{"type": "emote", "name": "wave"}]}'
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            h = await self._build(directory, ActionProvider())
+            result = await h.pipeline.submit(
+                MeetingRequest(("blacksmith", "elder"), "终态", "meeting:1")
+            )
+            self.assertEqual(result.status, "completed")
+            snapshot = await h.pipeline.runtime.cancel_meeting("meeting:1")
+            self.assertTrue(snapshot.acts[0].actions)
+            snapshot.acts[0].actions[0]["name"] = "hacked"
+            again = h.pipeline.runtime.meeting_snapshot("meeting:1")
+            self.assertEqual(again.acts[0].actions[0]["name"], "wave")
+
+    async def test_cut_edge_blocks_anonymous_projection(self):
+        """剪边后不可见 Act 的匿名投影也不得进入目标历史。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = BlockingProvider()
+            h = await self._build(directory, provider)
+
+            def private_floor(view, candidates):
+                """只对发言者本人可见，其他成员收匿名投影。"""
+                if not candidates:
+                    return None
+                speaker = candidates[0]
+                return MeetingTurn(
+                    speaker, view.snapshot.members, (speaker,)
+                )
+
+            h.pipeline.runtime.register_meeting_policy(
+                "private", MeetingPolicy(floor=private_floor)
+            )
+            task = asyncio.create_task(
+                h.pipeline.submit(
+                    MeetingRequest(
+                        ("blacksmith", "elder"),
+                        "匿名",
+                        "meeting:1",
+                        policy="private",
+                    )
+                )
+            )
+            await asyncio.wait_for(provider.started.get(), 1)
+            await h.pipeline.runtime.cut_meeting_edge(
+                "meeting:1", "blacksmith", "elder"
+            )
+            provider.release.set()
+            result = await task
+            self.assertEqual(result.status, "completed")
+            elder_texts = [
+                entry.payload.get("text", "")
+                for entry in h.pipeline.get_role_history("elder")
+                if entry.lane == "user"
+            ]
+            self.assertFalse(any("blocked" in text for text in elder_texts))
+            self.assertFalse(any("有人" in text for text in elder_texts))
+
+    async def test_wait_idle_inside_owner_observer_does_not_livelock(self):
+        """会议 owner 任务内的观察者调用 wait_idle 不自等活锁。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await self._build(directory)
+            runtime = h.pipeline.runtime
+
+            async def observer(event):
+                """在 owner 任务内等待空闲。"""
+                await asyncio.wait_for(runtime.wait_idle(), 2)
+
+            h.events.on_event(MeetingTurnStarted, observer)
+            result = await asyncio.wait_for(
+                h.pipeline.submit(
+                    MeetingRequest(("blacksmith", "elder"), "自等", "meeting:1")
+                ),
+                5,
+            )
+            self.assertEqual(result.status, "completed")
 
     async def test_route_middleware_cannot_rewrite_effect_outside_session(self):
         """插件改写目标后仍要过会话边界，不能借middleware越界。"""
@@ -258,7 +372,7 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             elder_texts = [
                 entry.payload.get("text", "")
                 for entry in h.pipeline.get_role_history("elder")
-                if entry.kind == "observation"
+                if entry.lane == "user"
             ]
             self.assertIn("private", elder_texts)
 
@@ -705,7 +819,7 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             elder_texts = [
                 entry.payload.get("text", "")
                 for entry in h.pipeline.get_role_history("elder")
-                if entry.kind == "observation"
+                if entry.kind == "action"
             ]
             self.assertTrue(any("alert" in text for text in elder_texts))
             self.assertFalse(any("这句不应被听见" in text for text in elder_texts))
@@ -770,9 +884,55 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             elder_texts = [
                 entry.payload.get("text", "")
                 for entry in h.pipeline.get_role_history("elder")
-                if entry.kind == "observation"
+                if entry.lane == "user"
             ]
             self.assertTrue(any("blocked" in text for text in elder_texts))
+
+    async def test_each_step_is_a_meeting_act(self):
+        """多 step 回合按 step 记录会议行为，工具轮台词也进入转录。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await self._build(directory, ToolRoundProvider())
+            for role_id in ("blacksmith", "elder"):
+                h.pipeline.update_role_card(
+                    role_id,
+                    {
+                        "configs": {
+                            "tool": {
+                                "allowed": ["look"],
+                                "max_rounds": 2,
+                            }
+                        }
+                    },
+                )
+            result = await h.pipeline.submit(
+                MeetingRequest(
+                    ("blacksmith", "elder"), "多步发言", "meeting:1"
+                )
+            )
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(
+                [act.step_index for act in result.acts], [0, 1, 0, 1]
+            )
+            self.assertEqual(
+                [act.kind for act in result.acts],
+                ["speech", "speech", "speech", "speech"],
+            )
+            self.assertEqual(
+                [act.say for act in result.acts],
+                ["check1", "final2", "check3", "final4"],
+            )
+            self.assertEqual(
+                len(
+                    [
+                        record
+                        for record in h.pipeline.runtime.meeting_records(
+                            "meeting:1"
+                        )
+                        if record.kind == "meeting_act"
+                    ]
+                ),
+                4,
+            )
 
     async def test_act_limit_and_no_eligible_speaker_are_explicit(self):
         """行为上限与无候选都产生明确终态，不静默继续。"""
@@ -874,6 +1034,132 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
                 [act.say for act in replay.acts],
                 [act.say for act in result.acts],
             )
+
+    async def test_unfinished_meeting_is_compensated_once(self):
+        """只有 opened 没有 finished 的会议启动时补偿一次并落对账标记。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await self._build(directory)
+            await h.pipeline.close()
+            h.store.append(
+                "meeting_opened",
+                {
+                    "meeting_id": "m-unfinished",
+                    "topic": "中断的会议",
+                    "members": ["blacksmith", "elder"],
+                    "limits": {},
+                    "priority": 0,
+                },
+            )
+            pipeline = Pipeline(
+                llm_provider=NumberedProvider(),
+                context_builder=ContextBuilder(),
+                record_store=h.store,
+                game_input=h.game,
+                game_output=h.game,
+                runtime_cls=MeetingRuntime,
+            )
+            compensations = []
+            pipeline.events.on_event(
+                CompensationNeeded, compensations.append
+            )
+            await pipeline.open_role(make_card("blacksmith"))
+            await asyncio.wait_for(pipeline.wait_idle(), timeout=2.0)
+            self.assertEqual(
+                [
+                    (item.kind, item.payload.get("meeting_id"))
+                    for item in compensations
+                ],
+                [("meeting_interrupted", "m-unfinished")],
+            )
+            self.assertEqual(
+                [
+                    record.data.get("meeting_id")
+                    for record in h.store.read(kind="meeting_recovered")
+                ],
+                ["m-unfinished"],
+            )
+            await pipeline.close()
+
+            again = Pipeline(
+                llm_provider=NumberedProvider(),
+                context_builder=ContextBuilder(),
+                record_store=h.store,
+                game_input=h.game,
+                game_output=h.game,
+                runtime_cls=MeetingRuntime,
+            )
+            repeated = []
+            again.events.on_event(CompensationNeeded, repeated.append)
+            await again.open_role(make_card("blacksmith"))
+            await asyncio.wait_for(again.wait_idle(), timeout=2.0)
+            self.assertEqual(repeated, [])
+            self.assertEqual(
+                len(h.store.read(kind="meeting_recovered")), 1
+            )
+            await again.close()
+
+    async def test_meeting_turn_reports_interruption_once(self):
+        """悬空会议回合只发回合级补偿，会议对账标记避免二次上报。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await self._build(directory)
+            await h.pipeline.close()
+            h.store.append(
+                "meeting_opened",
+                {
+                    "meeting_id": "m-turn",
+                    "topic": "回合中断",
+                    "members": ["blacksmith"],
+                    "limits": {},
+                    "priority": 0,
+                },
+            )
+            h.store.append(
+                "turn_started",
+                {
+                    "role_id": "blacksmith",
+                    "turn_id": "blacksmith:meeting",
+                    "turn_seq": 999,
+                    "trigger": {
+                        "source_id": "game",
+                        "target_id": "blacksmith",
+                        "kind": "perceive",
+                        "data": {"text": "meeting"},
+                        "message_role": "system",
+                        "activation": "auto",
+                        "strength": "defer",
+                        "reason": "",
+                        "meta": {"meeting_id": "m-turn"},
+                        "idempotency_key": "",
+                    },
+                    "observation_seq": 0,
+                    "strength": "defer",
+                    "meta": {"meeting_id": "m-turn"},
+                },
+            )
+            pipeline = Pipeline(
+                llm_provider=NumberedProvider(),
+                context_builder=ContextBuilder(),
+                record_store=h.store,
+                game_input=h.game,
+                game_output=h.game,
+                runtime_cls=MeetingRuntime,
+            )
+            compensations = []
+            pipeline.events.on_event(
+                CompensationNeeded, compensations.append
+            )
+            await pipeline.open_role(make_card("blacksmith"))
+            await asyncio.wait_for(pipeline.wait_idle(), timeout=2.0)
+            self.assertEqual(
+                [item.kind for item in compensations],
+                ["meeting_interrupted"],
+            )
+            self.assertEqual(
+                [record.data.get("meeting_id")
+                 for record in h.store.read(kind="meeting_recovered")],
+                ["m-turn"],
+            )
+            await pipeline.close()
 
     async def test_meeting_edge_change_is_recorded_and_replayed(self):
         """外界剪边落记录，重放快照只排除该方向。"""

@@ -35,6 +35,16 @@ log = logging.getLogger(__name__)
 TicketExecutor = Callable[[AdmissionTicket], Awaitable["TurnResult | None"]]
 
 
+class QueueFullError(RuntimeError):
+    """排队票超过上限时由调度器抛出，调用方负责记录丢弃事实。"""
+
+    def __init__(self, reason: str, limit: int | None = None) -> None:
+        """保存稳定原因与上限，供上层记录和观测。"""
+        super().__init__(reason)
+        self.reason = reason
+        self.limit = limit
+
+
 @dataclass
 class _QueuedTicket:
     """调度器内部的一张排队票。"""
@@ -60,8 +70,13 @@ class Scheduler:
         *,
         max_concurrent_turns: int = 4,
         base_rule: SchedulerRule | None = None,
+        max_queued: int | None = None,
+        queue_policy: str = "discard",
+        queue_timeout_seconds: float | None = None,
     ) -> None:
-        """初始化队列、槽上限与可选基础规则。"""
+        """初始化队列、槽上限、可选基础规则与背压策略。"""
+        if queue_policy not in {"discard", "stall"}:
+            raise ValueError("queue_policy 必须是 discard/stall")
         self._events = events
         self._limit = max(1, int(max_concurrent_turns))
         self._queue: list[_QueuedTicket] = []
@@ -70,6 +85,18 @@ class Scheduler:
         self._base_rule: SchedulerRule = base_rule or FifoRule()
         self._plugin_rule: SchedulerRule | None = None
         self._rule: SchedulerRule = self._base_rule
+        self._max_queued = (
+            max(0, int(max_queued)) if max_queued is not None else None
+        )
+        self._queue_policy = queue_policy
+        self._queue_timeout = (
+            max(0.0, float(queue_timeout_seconds))
+            if queue_timeout_seconds is not None
+            else None
+        )
+        self._capacity = asyncio.Event()
+        self._capacity.set()
+        self._queue_dropped = 0
         self._closed = False
 
     # -- 规则 ------------------------------------------------------------
@@ -156,6 +183,7 @@ class Scheduler:
             entry.ticket.ticket_id == ticket_id for entry in self._queue
         ):
             raise ValueError(f"取餐票已在调度器中: {ticket_id}")
+        await self._ensure_capacity()
         loop = asyncio.get_running_loop()
         entry = _QueuedTicket(
             ticket=ticket,
@@ -163,6 +191,7 @@ class Scheduler:
             future=loop.create_future(),
         )
         self._queue.append(entry)
+        self._refresh_capacity()
         try:
             await self._events.emit(
                 TicketQueued(ticket.role_id, ticket.ticket_id)
@@ -173,9 +202,48 @@ class Scheduler:
             if entry in self._queue:
                 self._queue.remove(entry)
                 entry.cancelled = True
+            self._refresh_capacity()
             if not entry.future.done():
                 entry.future.set_result(None)
             raise
+
+    def _queued_count(self) -> int:
+        """返回仍可派发的排队票数量；已撤销票不计入上限。"""
+        return sum(1 for entry in self._queue if not entry.cancelled)
+
+    def _refresh_capacity(self) -> None:
+        """队列长度变化后唤醒等待容量的调用方。"""
+        if self._max_queued is None or self._queued_count() < self._max_queued:
+            self._capacity.set()
+        else:
+            self._capacity.clear()
+
+    async def _ensure_capacity(self) -> None:
+        """按 discard/stall 策略处理排队上限。"""
+        limit = self._max_queued
+        if limit is None or self._queued_count() < limit:
+            return
+        if self._queue_policy == "discard":
+            self._queue_dropped += 1
+            raise QueueFullError("queue_full", limit)
+        while self._queued_count() >= limit:
+            if self._closed:
+                raise QueueFullError("scheduler_closed", limit)
+            self._capacity.clear()
+            if self._queued_count() < limit:
+                break
+            try:
+                if self._queue_timeout is None:
+                    await self._capacity.wait()
+                else:
+                    await asyncio.wait_for(
+                        self._capacity.wait(), self._queue_timeout
+                    )
+            except asyncio.TimeoutError as exc:
+                self._queue_dropped += 1
+                raise QueueFullError("queue_timeout", limit) from exc
+        if self._closed:
+            raise QueueFullError("scheduler_closed", limit)
 
     def _try_dispatch(self) -> None:
         """在有空槽时派发第一个就绪票；持留的跳过。"""
@@ -186,6 +254,7 @@ class Scheduler:
             if entry is None:
                 break
             self._queue.remove(entry)
+            self._refresh_capacity()
             ticket_id = entry.ticket.ticket_id
             self._inflight.add(ticket_id)
             task = asyncio.create_task(self._run(entry))
@@ -278,6 +347,8 @@ class Scheduler:
             entry.cancelled = True
             if not entry.future.done():
                 entry.future.set_result(None)
+        if entries:
+            self._refresh_capacity()
 
     def cancel_queued(self, role_id: str) -> list[str]:
         """撤回角色全部排队票（不涉及活跃 Turn）；返回被撤销票号。"""
@@ -318,6 +389,9 @@ class Scheduler:
         return {
             "limit": self._limit,
             "inflight": sorted(self._inflight),
+            "max_queued": self._max_queued,
+            "queue_policy": self._queue_policy,
+            "queue_dropped": self._queue_dropped,
             "queued": [
                 {
                     "role_id": e.ticket.role_id,
@@ -334,6 +408,7 @@ class Scheduler:
         """关闭调度器：取消排队与在途任务，并等待执行器真正退出。"""
         self._closed = True
         self.cancel_queued_all()
+        self._capacity.set()
         current = asyncio.current_task()
         tasks = [task for task in self._tasks if task is not current]
         for task in tasks:

@@ -52,11 +52,13 @@ class MeetingScope:
     requested: list[str] = field(default_factory=list)
     graph: GraphScope = field(init=False)
     current_speaker: str | None = None
-    current_turn_id: str | None = None
     current_act_id: str = ""
     current_audience: tuple[str, ...] = ()
     current_visible_to: tuple[str, ...] = ()
     current_actions: tuple[dict[str, Any], ...] = ()
+    current_actions_step: int = -1
+    current_has_tools: bool = False
+    current_tools_step: int = -1
     owner_task: asyncio.Task | None = None
 
     def __post_init__(self) -> None:
@@ -90,6 +92,7 @@ class MeetingScope:
             current_audience=self.current_audience,
             current_visible_to=self.current_visible_to,
             edges=self.graph.edges(),
+            priority=self.priority,
         )
 
     def request_candidate(self, role_id: str) -> None:
@@ -127,15 +130,20 @@ class MeetingScope:
         self.current_audience = turn.audience
         self.current_visible_to = turn.visible_to
         self.current_actions = ()
+        self.current_actions_step = -1
+        self.current_has_tools = False
+        self.current_tools_step = -1
 
     def end_act(self) -> None:
         """清除当前话轮上下文。"""
         self.current_speaker = None
-        self.current_turn_id = None
         self.current_act_id = ""
         self.current_audience = ()
         self.current_visible_to = ()
         self.current_actions = ()
+        self.current_actions_step = -1
+        self.current_has_tools = False
+        self.current_tools_step = -1
 
     def append_act(self, act: MeetingAct) -> bool:
         """按 act_id 去重追加已提交行为。"""

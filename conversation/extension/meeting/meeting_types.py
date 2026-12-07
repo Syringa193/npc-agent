@@ -21,7 +21,11 @@ class MeetingError(Exception):
 
 @dataclass(frozen=True)
 class MeetingLimits:
-    """一次会议的资源与终止边界。"""
+    """一次会议的资源与终止边界。
+
+    max_acts 按已提交 step 计数；检查发生在话轮之间，因此单个多 step 回合
+    可以越过上限，但会议会在该回合结束后以 act_limit 终止。
+    """
 
     max_members: int = 16
     max_rounds: int = 1
@@ -84,6 +88,7 @@ class MeetingAct:
     audience: tuple[str, ...]
     visible_to: tuple[str, ...]
     actions: tuple[dict[str, Any], ...] = ()
+    step_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -110,6 +115,7 @@ class MeetingSnapshot:
     current_audience: tuple[str, ...] = ()
     current_visible_to: tuple[str, ...] = ()
     edges: tuple[tuple[str, str], ...] = ()
+    priority: int = 0
 
 
 @dataclass(frozen=True)

@@ -108,7 +108,9 @@ function render(data) {
   renderScenes(data.project.scenes || []);
   renderReveals(data.project.facts || []);
   renderOutputs(data.outputs || [], data.outputs_total);
+  renderSteps(data.steps || [], data.steps_total);
   renderEvents(data.events || [], data.events_total);
+  renderUsage(data.session?.usage || {});
   renderSubmissions(data.submissions || []);
 
   if (!state.roleDirty) fillRoleEditor();
@@ -213,6 +215,99 @@ function renderOutputs(outputs, total) {
     if (output.action_type !== "Say" || Object.keys(output.data || {}).length > 1) {
       card.append(element("pre", "output-data", JSON.stringify(output.data, null, 2)));
     }
+    list.append(card);
+  }
+}
+
+function renderSteps(steps, total) {
+  const list = byId("step-list");
+  list.replaceChildren();
+  byId("step-count").textContent = String(total ?? steps.length);
+  if (!steps.length) {
+    list.append(element("div", "empty", "每次模型响应会显示为一个 step。"));
+    return;
+  }
+  for (const step of [...steps].reverse()) {
+    const card = element("article", "output-card");
+    const meta = element("div", "output-meta");
+    meta.append(element("span", "", step.role_id));
+    meta.append(
+      element(
+        "span",
+        "",
+        `${step.turn_id} · step ${step.step_index}${step.aborted ? " · 中止" : ""}`,
+      ),
+    );
+    card.append(meta);
+    card.append(
+      element(
+        "p",
+        "output-text",
+        step.say || (step.partial ? `（部分：${step.partial}）` : "（无台词）"),
+      ),
+    );
+    const details = [];
+    if (step.action_count) details.push(`${step.action_count} 个动作`);
+    if (step.effect_count) details.push(`${step.effect_count} 个效果`);
+    const tokens = step.usage?.total_tokens;
+    if (tokens) details.push(`${tokens} tokens`);
+    const cost = Number(step.usage?.cost || 0);
+    if (cost > 0) details.push(formatCost(cost));
+    if (step.model) details.push(step.model);
+    if (step.trace_id) details.push(step.trace_id);
+    if (details.length) card.append(element("small", "hint", details.join(" · ")));
+    list.append(card);
+  }
+}
+
+function formatTokens(value) {
+  const number = Number(value || 0);
+  if (number >= 1_000_000) return `${(number / 1_000_000).toFixed(2)}M`;
+  if (number >= 1_000) return `${(number / 1_000).toFixed(1)}k`;
+  return String(number);
+}
+
+function formatCost(value) {
+  const number = Number(value || 0);
+  return number > 0 ? `$${number.toFixed(4)}` : "$0";
+}
+
+function renderUsage(usage) {
+  const summary = byId("usage-summary");
+  const list = byId("usage-list");
+  summary.replaceChildren();
+  list.replaceChildren();
+  const session = usage.session || {};
+  const cached = Number(session.cache_read_tokens || 0);
+  const ratio = Number(session.cache_hit_ratio || 0);
+  byId("usage-cost").textContent = formatCost(session.cost);
+  const facts = [
+    ["Tokens", formatTokens(session.total_tokens)],
+    ["输入 / 输出", `${formatTokens(session.prompt_tokens)} / ${formatTokens(session.completion_tokens)}`],
+    ["缓存读取", `${formatTokens(cached)} · ${(ratio * 100).toFixed(1)}%`],
+    ["回合 / 步骤", `${session.turns || 0} / ${session.steps || 0}`],
+  ];
+  for (const [label, value] of facts) {
+    const row = element("div", "usage-fact");
+    row.append(element("span", "hint", label), element("strong", "", value));
+    summary.append(row);
+  }
+  const roles = Object.entries(usage.roles || {}).sort(
+    ([, a], [, b]) => Number(b.total_tokens || 0) - Number(a.total_tokens || 0),
+  );
+  for (const [roleId, role] of roles) {
+    const card = element("div", "usage-role");
+    const meta = element("div", "output-meta");
+    meta.append(element("span", "", roleId));
+    meta.append(element("span", "", formatCost(role.cost)));
+    card.append(meta);
+    card.append(
+      element(
+        "small",
+        "hint",
+        `${formatTokens(role.prompt_tokens)} 输入 · ${formatTokens(role.completion_tokens)} 输出 · 缓存 ${(Number(role.cache_hit_ratio || 0) * 100).toFixed(1)}%`,
+      ),
+    );
     list.append(card);
   }
 }

@@ -27,8 +27,10 @@ from conversation.role.hooks.hook_bus import HookBus
 from conversation.role.types import (
     ContextBlock,
     HistoryEntry,
+    HistoryObservation,
     TurnProduct,
     TurnToken,
+    set_frozen_fields,
 )
 
 if TYPE_CHECKING:
@@ -79,11 +81,11 @@ class EventStreamView:
 
 
 class Activation(str, Enum):
-    """输入激活三态：NEVER 只记录、AUTO 过闸门、FORCE 强制顶替开工。
+    """输入激活三态：NEVER 只记录、AUTO 过闸门、FORCE 强制开工。
 
-    NEVER 不调模型；AUTO 先过全局硬闸门，再执行角色级策略；FORCE 跳过激活策略，
-    忙时按顶替处理。该枚举只描述外部输入；策略结果由 ActivationDecision 的
-    activate/replace 两个布尔表达，不返回本枚举。
+    NEVER 不调模型；AUTO 先过全局硬闸门，再执行角色级策略；FORCE 跳过激活策略。
+    该枚举只描述"要不要"；忙时"和当前 Turn 的关系"由 ActivationStrength 表达，
+    策略结果由 ActivationDecision 返回，不返回本枚举。
     """
 
     NEVER = "never"
@@ -91,27 +93,56 @@ class Activation(str, Enum):
     FORCE = "force"
 
 
+class ActivationStrength(str, Enum):
+    """激活强度：新工作与当前 Turn/已有 pending 的关系。
+
+    DEFER 暂缓合并，可被水位或 settle 策略合并掉；QUEUED 必跑，等当前 Turn
+    settle 后出票；INTERRUPT 在提交点之前中止当前 Turn 再出票，提交点之后退化
+    为 QUEUED。强度不等于"要不要"；FORCE 仍由 Activation 三态表达。
+    """
+
+    DEFER = "defer"
+    QUEUED = "queued"
+    INTERRUPT = "interrupt"
+
+    @property
+    def required(self) -> bool:
+        """QUEUED/INTERRUPT 不允许被合并丢弃。"""
+        return self is not ActivationStrength.DEFER
+
+
+_STRENGTH_ORDER = {
+    ActivationStrength.DEFER: 0,
+    ActivationStrength.QUEUED: 1,
+    ActivationStrength.INTERRUPT: 2,
+}
+
+
+def max_strength(
+    left: ActivationStrength, right: ActivationStrength
+) -> ActivationStrength:
+    """返回两者中更强的激活强度。"""
+    return left if _STRENGTH_ORDER[left] >= _STRENGTH_ORDER[right] else right
+
+
 @dataclass(frozen=True)
 class ActivationDecision:
-    """一次激活裁决：是否开工与忙时是否直接顶替。
+    """一次激活裁决：是否开工与忙时采用什么强度。
 
-    activate=False 只记录观察；activate=True 时正常出票。忙节点上 replace=False
-    暂缓为可选 pending，replace=True 按顶替处理。replace 只能在 activate=True
-    时出现；数值阈值属于策略内部实现，不进入本裁决。
+    activate=False 只记录观察；activate=True 时正常出票。强度只决定新工作与
+    当前 Turn/已有 pending 的关系；数值阈值属于策略内部实现，不进入本裁决。
     """
 
     activate: bool
-    replace: bool = False
+    strength: ActivationStrength = ActivationStrength.DEFER
     reason: str = ""
 
     def __post_init__(self) -> None:
-        """校验两个固定结论与原因类型。"""
+        """校验固定结论、强度类型与原因类型。"""
         if not isinstance(self.activate, bool):
             raise TypeError("ActivationDecision.activate 必须是布尔值")
-        if not isinstance(self.replace, bool):
-            raise TypeError("ActivationDecision.replace 必须是布尔值")
-        if self.replace and not self.activate:
-            raise ValueError("ActivationDecision.replace 需要 activate=True")
+        if not isinstance(self.strength, ActivationStrength):
+            raise TypeError("ActivationDecision.strength 必须是 ActivationStrength")
         if not isinstance(self.reason, str):
             raise TypeError("ActivationDecision.reason 必须是字符串")
 
@@ -119,14 +150,14 @@ class ActivationDecision:
 def merge_activation_decision(
     current: ActivationDecision, candidate: ActivationDecision
 ) -> ActivationDecision:
-    """合并两条裁决：否决优先，其次顶替，最后保留已有结论。"""
+    """合并两条裁决：否决优先，其次取更强强度，同强度优先保留带原因的一方。"""
     if not candidate.activate:
         return candidate
     if not current.activate:
         return current
-    if candidate.replace:
+    if _STRENGTH_ORDER[candidate.strength] > _STRENGTH_ORDER[current.strength]:
         return candidate
-    if current.replace:
+    if _STRENGTH_ORDER[current.strength] > _STRENGTH_ORDER[candidate.strength]:
         return current
     if candidate.reason:
         return candidate
@@ -152,15 +183,21 @@ class Effect:
     data: dict[str, Any] = field(default_factory=dict)
     message_role: str = "system"
     activation: Activation = Activation.NEVER
+    strength: ActivationStrength = ActivationStrength.DEFER
     reason: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
+    idempotency_key: str = ""
 
     def __post_init__(self) -> None:
-        """校验三态与呈现方式，拒绝隐式的 None 或未知类别。"""
+        """校验三态、强度、呈现方式与幂等键。"""
         if not isinstance(self.activation, Activation):
             raise TypeError("Effect.activation 必须是 Activation")
+        if not isinstance(self.strength, ActivationStrength):
+            raise TypeError("Effect.strength 必须是 ActivationStrength")
         if self.message_role not in ("user", "system"):
             raise ValueError("Effect.message_role 必须是 user/system")
+        if not isinstance(self.idempotency_key, str):
+            raise TypeError("Effect.idempotency_key 必须是字符串")
 
 
 class EffectCodec(Protocol):
@@ -185,16 +222,20 @@ class EffectTarget(Protocol):
         """目标角色的只读视图；不存在时返回 None。"""
         ...
 
-    def record_observation(self, entry: HistoryEntry) -> None:
-        """记录一条中立历史条目。"""
+    def record_observation(
+        self, observation: HistoryObservation | HistoryEntry
+    ) -> None:
+        """记录一条感知事件或已渲染历史条目。"""
         ...
 
     def update_card(self, updates: dict) -> tuple[str, ...] | None:
         """通过角色域门面应用白名单卡更新。"""
         ...
 
-    async def cancel(self, reason: str = "canceled") -> list[str]:
-        """取消当前工作并返回被取消的排队票号。"""
+    async def cancel(
+        self, reason: str = "canceled", *, scope: str = "all"
+    ) -> list[str]:
+        """取消当前工作并返回被取消的排队票号；scope=all 时同时清 pending。"""
         ...
 
 
@@ -242,14 +283,16 @@ def effect_turn_id(effect: Effect) -> str:
     return str(effect.meta.get("turn_id", effect.meta.get("origin_turn_id", "")))
 
 
-def internal_cancel(target_id: str, reason: str = "canceled") -> Effect:
+def internal_cancel(
+    target_id: str, reason: str = "canceled", *, scope: str = "all"
+) -> Effect:
     """构造内部 cancel；空来源与 runtime_internal 避免与角色 id 碰撞。"""
     return Effect(
         source_id="",
         target_id=target_id,
         kind="cancel",
         reason=reason,
-        meta={"runtime_internal": True},
+        meta={"runtime_internal": True, "cancel_scope": scope},
     )
 
 
@@ -296,7 +339,10 @@ def permission_for(
     permissions: dict[tuple[str, str], dict], source: str, target: str
 ) -> dict | None:
     """按精确边优先、源通配边回退查找通道权限。"""
-    return permissions.get((source, target)) or permissions.get((source, "*"))
+    exact = permissions.get((source, target))
+    if exact is not None:
+        return exact
+    return permissions.get((source, "*"))
 
 
 # -- 游戏视图 --------------------------------------------------------------
@@ -308,14 +354,19 @@ class GameView:
 
     role_id: str
     data: dict[str, Any] = field(default_factory=dict)
+    revision: int = 0
 
     def __post_init__(self) -> None:
-        """校验身份并隔离开放数据。"""
+        """校验身份与版本并隔离开放数据。"""
         if not isinstance(self.role_id, str) or not self.role_id:
             raise ValueError("GameView.role_id 必须是非空字符串")
         if not isinstance(self.data, dict):
             raise TypeError("GameView.data 必须是字典")
-        object.__setattr__(self, "data", copy.deepcopy(self.data))
+        if isinstance(self.revision, bool) or not isinstance(self.revision, int):
+            raise TypeError("GameView.revision 必须是整数")
+        if self.revision < 0:
+            raise ValueError("GameView.revision 必须是非负整数")
+        set_frozen_fields(self, data=copy.deepcopy(self.data))
 
 
 # -- 游戏输出 --------------------------------------------------------------
@@ -323,7 +374,7 @@ class GameView:
 
 @dataclass
 class GameResponse:
-    """Runtime 交给游戏的最终输出，只包含台词与已解析动作。"""
+    """Runtime 交给游戏的中性输出（步或聚合），只包含台词与已解析动作。"""
 
     say: str | None
     actions: list[Action]
@@ -358,7 +409,12 @@ class OutputSink(Protocol):
     """
 
     async def dispatch(
-        self, role_id: str, response: GameResponse, turn_id: str = ""
+        self,
+        role_id: str,
+        response: GameResponse,
+        turn_id: str = "",
+        step: int = 0,
+        trace_id: str = "",
     ) -> list[Action]:
         """把中性响应交给游戏，返回真正执行的动作。"""
         ...
@@ -369,7 +425,11 @@ class OutputSink(Protocol):
 
 @dataclass
 class TurnResult:
-    """一个对话回合的最终结果，也是 TurnCompleted 事件的载荷。"""
+    """一个对话回合的结果，也承载每个 step 的独立结果。
+
+    聚合结果的 `steps` 保存逐步结果；`response` 取最后一个 step，
+    `executed`/`effects`/`spoke` 是全部 step 的合计。
+    """
 
     role_id: str
     turn_id: str
@@ -381,6 +441,8 @@ class TurnResult:
     metrics: dict = field(default_factory=dict)
     effects: list[Effect] = field(default_factory=list)
     knowledge_upto: int = 0
+    step_index: int = 0
+    steps: tuple["TurnResult", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -396,13 +458,14 @@ class RuntimeResolution:
 class TurnOutput:
     """一个已提交回合交给输出网关的完整信封。
 
-    say_already_streamed 表示同一段台词已在提交前按增量交付；最终 dispatch 不再重复
-    执行 Say，但仍把它计入已执行动作与传播事实。
+    streamed_say 是提交前已经流出的台词前缀；最终 dispatch 只交付未流出的后缀。
+    前缀不可撤回：若完整 say 与前缀不一致，仍以完整 say 为准，前缀只用于去重。
     """
 
     token: TurnToken
     result: TurnResult
     say_already_streamed: bool = False
+    streamed_say: str = ""
 
 
 # -- 调度请求与准入投影 ----------------------------------------------------
@@ -433,10 +496,12 @@ class AdmissionTicket:
 
 @dataclass
 class PendingActivation:
-    """账本持有的唯一忙时暂缓意图，可按知识水位合并普通 defer。
+    """账本持有的唯一忙时意图批次：多个触发合并，settle 时统一裁决。
 
-    required=True 的 FORCE/顶替必须执行；普通 defer 若已被当前 Turn 看到则合并。
-    future 保留调用方回执，enqueued_at 保留原始等待时间，插件不得私藏工作项。
+    trigger 是最近一次触发（用于尾部渲染）；triggers 保留合并进来的全部触发。
+    futures 是所有调用方的回执，出票时共享同一回合结果，丢弃时统一落 None。
+    required=True 的强度不允许被水位合并；observation_seq 取最大水位，
+    enqueued_at 取最早时间供 aging 使用。
     """
 
     trigger: Effect
@@ -445,7 +510,13 @@ class PendingActivation:
     required: bool = False
     reason: str = ""
     enqueued_at: float = field(default_factory=time.monotonic)
-    future: asyncio.Future | None = None
+    triggers: tuple[Effect, ...] = ()
+    futures: list[asyncio.Future] = field(default_factory=list)
+    strength: ActivationStrength = ActivationStrength.DEFER
+
+    def all_futures(self) -> list[asyncio.Future]:
+        """返回全部需要落定的调用方回执副本。"""
+        return list(self.futures)
 
 
 class SlotState(Enum):
@@ -477,16 +548,96 @@ class PreparedTurn:
 
 @dataclass(frozen=True)
 class ActivationContext:
-    """激活闸门策略看到的角色快照、触发效果与当前工作身份。"""
+    """激活闸门策略看到的角色快照、触发效果与当前工作身份。
+
+    recheck=True 表示这是 settle 时对已进入 pending 的意图做二次判断，
+    策略可据此跳过只在"新输入到达时"成立的时间/冷却规则。
+    """
 
     role_id: str
     turn_id: str
     trigger: Effect
     role: "RoleView"
     current_ticket: AdmissionTicket | None = None
+    recheck: bool = False
 
 
 ActivationStrategy = Callable[
     [ActivationContext],
     ActivationDecision | Awaitable[ActivationDecision],
 ]
+
+
+# -- 生命周期终止与启动对账 --------------------------------------------------
+
+
+class TurnAbortOutcome(str, Enum):
+    """主动关闭一个 Turn 的结果。"""
+
+    ABORTED = "aborted"
+    COMPENSATED = "compensated"
+    NO_TURN = "no_turn"
+    TIMEOUT = "timeout"
+
+
+class RecoveryAction(str, Enum):
+    """启动对账时上层对不完整 Turn 的处理选择。"""
+
+    REPAIR = "repair"
+    REPAIR_AND_RESTART = "repair_and_restart"
+
+
+@dataclass(frozen=True)
+class IncompleteTurn:
+    """启动对账发现的一条不完整 Turn（或已发票未叫号意图）。"""
+
+    role_id: str
+    turn_id: str
+    status: str
+    phase: str = ""
+    trigger: Effect | None = None
+    observation_seq: int = 0
+    knowledge_upto: int = 0
+    strength: ActivationStrength = ActivationStrength.DEFER
+    committed: bool = False
+    steps_committed: int = 0
+    ticket_meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class IncompleteAction:
+    """启动对账发现的未落地动作：有 intent 无 result。"""
+
+    role_id: str
+    turn_id: str
+    action_id: str
+    action_type: str = ""
+    action: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class IncompleteEffect:
+    """启动对账发现的未落地效果：有 intent 无 receipt。
+
+    effect 是从 intent 载荷重建的完整效果，供宿主判断重放或补偿；
+    旧记录没有载荷时为 None，宿主只能按身份登记处理结论。
+    """
+
+    idempotency_key: str
+    target_id: str
+    source_id: str = ""
+    kind: str = ""
+    turn_id: str = ""
+    effect: Effect | None = None
+
+
+@dataclass(frozen=True)
+class RecoveryReport:
+    """一次启动对账的完整报告。"""
+
+    turns: tuple[IncompleteTurn, ...] = ()
+    actions: tuple[IncompleteAction, ...] = ()
+    effects: tuple[IncompleteEffect, ...] = ()
+
+
+RecoveryPolicy = Callable[[IncompleteTurn], RecoveryAction]

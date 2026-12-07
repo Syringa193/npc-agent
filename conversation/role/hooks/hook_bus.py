@@ -76,7 +76,12 @@ class HookBus:
         return self._unsubscriber(handlers, fn)
 
     async def transform(self, name: str, payload: Any) -> Any:
-        """链式转换载荷；返回 None 表示保持当前载荷。"""
+        """链式转换载荷；返回 None 表示保持当前载荷。
+
+        转换钩子必须纯函数式改写：返回新载荷而不是就地修改入参。链上共享
+        同一引用，就地修改后抛异常会把半改坏的载荷传给后续钩子，异常隔离
+        只能跳过返回值，无法撤销已发生的修改。
+        """
         for fn in tuple(self._transformers.get(name, ())):
             try:
                 result = await self._call(fn, payload)

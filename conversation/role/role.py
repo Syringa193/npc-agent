@@ -12,10 +12,12 @@ import copy
 from typing import Any
 
 from .agent.role_agent import RoleAgent
+from .history import HistoryRenderers
 from .protocols import (
     AgentTurnHost,
     ContextProtocol,
     EventSink,
+    HistoryRendererPort,
     ProviderProtocol,
     ResponseParser,
     ResultRouter,
@@ -29,6 +31,7 @@ from .types import (
     AgentTurnOutcome,
     ContextPolicy,
     HistoryEntry,
+    HistoryObservation,
     RoleCard,
     RolePatch,
     RoleView,
@@ -62,6 +65,7 @@ class Role:
         response_parser: ResponseParser,
         result_router: ResultRouter,
         tool_gateway: ToolGateway | None = None,
+        history_renderer: HistoryRendererPort | None = None,
         llm_timeout_seconds: float | None = 20.0,
         last_seq: int | None = None,
     ) -> None:
@@ -77,6 +81,7 @@ class Role:
         self._role_store = role_store
         self._tool_gateway = tool_gateway
         self._response_parser = response_parser
+        self._history_renderer = history_renderer or HistoryRenderers()
         self._agent = RoleAgent(
             context_builder=context,
             llm_provider=provider,
@@ -119,8 +124,13 @@ class Role:
 
     @property
     def turn_count(self) -> int:
-        """已提交的 dialogue 条目数（观察条目不计入）。"""
-        return sum(1 for entry in self._history if entry.kind == "dialogue")
+        """已提交的自己发言条目数；观察与旁听条目不计入。"""
+        return sum(
+            1
+            for entry in self._history
+            if entry.lane == "assistant"
+            and entry.kind in {"speech", "dialogue"}
+        )
 
     @property
     def last_seq(self) -> int:
@@ -164,6 +174,14 @@ class Role:
             history_exclude_seq=history_exclude_seq,
             say_stream=say_stream,
         )
+
+    def render_history(
+        self, observation: HistoryObservation | HistoryEntry
+    ) -> HistoryEntry:
+        """把感知事件渲染成角色视角条目；已渲染条目直接返回副本。"""
+        if isinstance(observation, HistoryEntry):
+            return copy.deepcopy(observation)
+        return self._history_renderer.render(observation)
 
     def apply_patch(self, patch: RolePatch) -> RolePatch:
         """原子应用字段更新与历史追加，并一次性提交权威记录。

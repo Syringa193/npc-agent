@@ -14,9 +14,10 @@ from .rules import (
     install_priority,
     install_serial,
 )
-from .scheduler import Scheduler
+from .scheduler import QueueFullError, Scheduler
 
 __all__ = [
+    "QueueFullError",
     "Scheduler",
     "SchedulerOrder",
     "SchedulerReadiness",

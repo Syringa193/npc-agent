@@ -8,18 +8,23 @@ from .adapter import AdapterLifecycle, GameAdapter, GameStatePort
 from .assembly import build_game_session
 from .channels import ChannelPlan, apply_channel_plan
 from .core import Pipeline
-from .loader import PluginLoader
+from .loader import LoadedPlugin, PluginLoader, PluginManifest
 from .presets import PresetStack, install_preset
+from .recovery import ActionRecoveryCoordinator, ActionRecoveryResult
 from .session import GameSession
 
 __all__ = [
+    "ActionRecoveryCoordinator",
+    "ActionRecoveryResult",
     "AdapterLifecycle",
     "ChannelPlan",
     "GameAdapter",
     "GameSession",
     "GameStatePort",
+    "LoadedPlugin",
     "Pipeline",
     "PluginLoader",
+    "PluginManifest",
     "PresetStack",
     "apply_channel_plan",
     "build_game_session",

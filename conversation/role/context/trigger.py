@@ -44,16 +44,21 @@ class TriggerHistoryView:
     def history_snapshot(
         self, limit: int | None = None
     ) -> tuple[HistoryEntry, ...]:
-        """返回排除触发观察后的历史快照，limit 最后应用。"""
+        """返回排除触发观察后的历史快照，limit 最后应用。
+
+        排除至多一条，因此把窗口下推为 limit+1 后再过滤，避免为同一条
+        触发观察深拷贝整段历史。
+        """
+        if limit is not None and limit <= 0:
+            return ()
+        raw_limit = None if limit is None else limit + 1
         entries = tuple(
             entry
-            for entry in self._role.history_snapshot()
+            for entry in self._role.history_snapshot(raw_limit)
             if entry.seq != self._exclude_seq
         )
         if limit is None:
             return entries
-        if limit <= 0:
-            return ()
         return entries[-limit:]
 
     def response_schema(self) -> dict:
@@ -62,10 +67,22 @@ class TriggerHistoryView:
 
 
 def render_trigger(
-    payload: dict[str, Any], message_role: str = "system"
+    payload: dict[str, Any],
+    message_role: str = "system",
+    *,
+    consumed_keys: frozenset[str] | set[str] = frozenset(),
 ) -> list[Message]:
-    """把本次回合的触发原因渲染成尾部消息。"""
-    text = trigger_text(payload)
+    """把本次回合的触发原因渲染成尾部消息。
+
+    consumed_keys 是已由专属来源呈现的键（与来源同名），尾部不再重复投影；
+    actions/effects 等没有专属来源的开放键仍按 JSON 附后。
+    """
+    visible = {
+        key: value
+        for key, value in payload.items()
+        if key not in consumed_keys
+    }
+    text = trigger_text(visible)
     if message_role == "user":
         return [Message("user", text)]
     return [

@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from conversation.actions import Say
-from conversation.role.types import HistoryEntry
+from conversation.role.types import HistoryObservation, TrustLevel
 from conversation.turn_events import TurnCompleted
 from conversation.types import (
     Activation,
@@ -76,20 +76,6 @@ class SpeechPropagation:
         spawn = self._spawn or asyncio.ensure_future
         spawn(self._after_delivery(turn_id, deliveries, routing))
 
-    def transmit(
-        self,
-        edge: Edge,
-        effect: Effect,
-        routing: ChannelRouting | None = None,
-    ) -> bool:
-        """按单条边分发一个 effect，返回是否已交给投递端口。"""
-        if self._deliver_later is None:
-            return False
-        prepared = self._prepare(edge, effect, routing)
-        if prepared is None:
-            return False
-        return self._deliver_later(prepared) is not None
-
     def finish_turn(
         self, turn_id: str, routing: ChannelRouting | None = None
     ) -> None:
@@ -145,17 +131,33 @@ class SpeechPropagation:
         if depth < 0 or depth >= self._max_depth:
             return []
         text = "\n".join(lines)
+        event_id = (
+            f"{event.result.turn_id}:step:{event.result.step_index}:speech"
+        )
         return [
             Effect(
                 source_id=event.role_id,
                 target_id=target_id,
                 kind="speech",
                 data={"text": text},
-                message_role="user",
+                message_role="system",
                 activation=Activation.AUTO,
                 meta={
                     "turn_id": event.result.turn_id,
+                    "trace_id": str(
+                        event.trigger.meta.get(
+                            "trace_id",
+                            event.result.metrics.get("trace_id", ""),
+                        )
+                    ),
                     "depth": depth + 1,
+                    "event_kind": "speech",
+                    "modality": "auditory",
+                    "relation": "observer",
+                    "source_kind": "role",
+                    "trust": TrustLevel.UNTRUSTED.value,
+                    "event_id": event_id,
+                    "step": event.result.step_index,
                 },
             )
             for target_id in targets
@@ -163,22 +165,25 @@ class SpeechPropagation:
 
     @staticmethod
     def receive_speech(node: EffectTarget, effect: Effect) -> EffectResult:
-        """目标节点收到话语：记录观察，并按 effect.activation 决定开工。"""
+        """目标节点收到话语：构造视角感知事件，并按 activation 决定开工。"""
         visible = effect.meta.get("visible") is not False
         source = effect.source_id or None
         text = str(effect.data.get("text", ""))
-        description = (
-            f"{source}对你说：{text}"
-            if visible and source
-            else f"有人对你说：{text}"
-        )
+        meta = effect.meta
         node.record_observation(
-            HistoryEntry(
-                "observation",
-                {"kind": "heard_speech", "text": description},
+            HistoryObservation(
+                event_kind=str(meta.get("event_kind", "speech")),
+                content={"text": text},
+                modality=str(meta.get("modality", "auditory")),
+                relation=str(meta.get("relation", "observer")),
+                identified=visible,
                 source_id=source if visible else None,
-                message_role="user",
+                source_kind=str(meta.get("source_kind", "role")),
+                trust=meta.get("trust", TrustLevel.UNTRUSTED),
                 turn_id=effect_turn_id(effect),
+                step=int(meta.get("step", 0) or 0),
+                event_id=str(meta.get("event_id", "")),
+                meta=dict(meta),
             )
         )
         return EffectResult(

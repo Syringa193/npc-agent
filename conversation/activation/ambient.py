@@ -1,8 +1,8 @@
-"""默认环境激活策略：显著度阈值、提交冷却与 urgent 顶替。
+"""默认环境激活策略：显著度阈值、提交冷却与 urgent 必排队。
 
 策略只依据触发载荷和角色开放配置决定激活；冷却状态属于本策略自己的构造
 实例，由安装方在 HistoryCommitted / RoleClosed 上维护。显著度只在策略内部
-参与阈值判断，对外仍返回 activate/replace 两个固定结论。
+参与阈值判断，对外仍返回 activate 与固定强度。
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from conversation.types import (
     ActivationContext,
     ActivationDecision,
     ActivationStrategy,
+    ActivationStrength,
     Effect,
 )
 
@@ -72,7 +73,7 @@ class _ActivationTracker:
 
 
 def _is_urgent(effect: Effect) -> bool:
-    """仅显式布尔 True 视为紧急，避免字符串 `false` 意外强制顶替。"""
+    """仅显式布尔 True 视为紧急，避免字符串 `false` 意外强制排队。"""
     return effect.meta.get("urgent") is True or effect.data.get("urgent") is True
 
 
@@ -90,7 +91,9 @@ def ambient_activation(
         if trigger.activation is Activation.NEVER:
             return ActivationDecision(False, reason="activation_never")
         if _is_urgent(trigger):
-            return ActivationDecision(True, replace=True, reason="urgent")
+            return ActivationDecision(
+                True, strength=ActivationStrength.QUEUED, reason="urgent"
+            )
         plugin_config = context.role.configs.get("plugin", {})
         config = (
             plugin_config.get("activation")
@@ -112,7 +115,11 @@ def ambient_activation(
         if salience < settings.threshold:
             return ActivationDecision(False, reason="below_threshold")
         last_active = tracker.last_active(context.role_id)
-        if settings.cooldown_seconds > 0 and last_active is not None:
+        if (
+            not context.recheck
+            and settings.cooldown_seconds > 0
+            and last_active is not None
+        ):
             if time.monotonic() - last_active < settings.cooldown_seconds:
                 return ActivationDecision(False, reason="cooldown")
         return ActivationDecision(True, reason="ambient")

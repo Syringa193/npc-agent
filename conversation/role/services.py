@@ -7,6 +7,7 @@ Role 仍是直属字段、公共入口与不变量的唯一所有者；本模块
 from __future__ import annotations
 
 import copy
+import logging
 import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -19,6 +20,7 @@ from .types import (
     RoleUpdate,
     RoleUpdateError,
     ToolPolicy,
+    _tuple_field,
 )
 
 if TYPE_CHECKING:
@@ -29,11 +31,15 @@ _WRITABLE_FIELDS = frozenset({"card", "history", "configs"})
 
 @dataclass(frozen=True)
 class _RoleSnapshot:
-    """一次写入前的角色现场，用于失败时整体回滚。"""
+    """一次写入前的角色现场，用于失败时整体回滚。
+
+    事务内历史只追加、旧条目不被修改，因此历史只需记录长度，
+    回滚时截断尾部即可，避免每次提交深拷贝整段历史。
+    """
 
     card: RoleCard
     configs: dict[str, Any]
-    history: list[HistoryEntry]
+    history_len: int
     seq: int
     local_seq: int
 
@@ -65,7 +71,7 @@ def _capture_state(role: "Role") -> _RoleSnapshot:
     return _RoleSnapshot(
         card=copy.deepcopy(role._card),
         configs=copy.deepcopy(role._configs),
-        history=copy.deepcopy(role._history),
+        history_len=len(role._history),
         seq=role._seq,
         local_seq=role._local_seq,
     )
@@ -75,7 +81,7 @@ def _restore_state(role: "Role", state: _RoleSnapshot) -> None:
     """把角色直属状态恢复到写入前的现场。"""
     role._card = state.card
     role._configs = state.configs
-    role._history = state.history
+    del role._history[state.history_len:]
     role._seq = state.seq
     role._local_seq = state.local_seq
 
@@ -128,6 +134,19 @@ def apply_patch(role: "Role", patch: RolePatch) -> RolePatch:
         raise
     finally:
         _end_write(role)
+    try:
+        if role._role_store.checkpoint_due(role.id):
+            role._role_store.checkpoint_if_due(
+                role.id,
+                card=role._card,
+                configs=role._configs,
+                history=role.history_snapshot(),
+                last_seq=role.last_seq,
+            )
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "角色检查点写入失败: %s", role.id
+        )
     applied = list(audit_updates)
     if committed:
         applied.append(RoleUpdate("history", committed))
@@ -161,7 +180,7 @@ def _merge_card(role: "Role", value: Any) -> None:
         if key not in RoleCard.CONTENT_FIELDS:
             raise RoleUpdateError(f"未知角色卡字段: {key}")
         applied[key] = (
-            tuple(item)
+            _tuple_field(item)
             if key in RoleCard.TUPLE_FIELDS
             else copy.deepcopy(item)
         )
@@ -208,24 +227,18 @@ def _append_update_history(
         _append_history_entry(role, entry, pending)
 
 
-def _history_index_or_none(role: "Role", seq: int) -> int | None:
-    """按序号定位历史条目；不存在时返回 None。"""
-    for index, entry in enumerate(role._history):
-        if entry.seq == seq:
-            return index
-    return None
-
-
 def _commit_history_seqs(
     role: "Role",
     pending: list[HistoryEntry],
     committed: tuple[HistoryEntry, ...],
 ) -> None:
-    """把已提交历史条目的真实 store 序号写回活角色投影。"""
-    for temporary, final in zip(pending, committed):
-        index = _history_index_or_none(role, temporary.seq)
-        if index is not None:
-            role._history[index] = copy.deepcopy(final)
+    """把已提交历史条目的真实 store 序号写回活角色投影。
+
+    待提交条目就是本事务追加的历史尾部，直接按下标替换，不扫描整段历史。
+    """
+    base = len(role._history) - len(pending)
+    for offset, final in enumerate(committed):
+        role._history[base + offset] = copy.deepcopy(final)
 
 
 def _begin_write(role: "Role") -> None:

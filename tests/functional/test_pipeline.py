@@ -115,7 +115,7 @@ class BoundaryTest(unittest.IsolatedAsyncioTestCase):
                 [
                     entry.payload.get("text")
                     for entry in history
-                    if entry.kind == "observation"
+                    if entry.kind == "message"
                 ],
                 ["rewritten"],
             )
@@ -163,7 +163,7 @@ class _Game:
         """返回空角色视图。"""
         return GameView(role_id)
 
-    async def dispatch(self, role_id, response, turn_id=""):
+    async def dispatch(self, role_id, response, turn_id="", step=0):
         """不交付任何动作。"""
         return []
 
@@ -277,7 +277,7 @@ class GameSessionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(results, [None, None])
             for role_id in ("blacksmith", "elder"):
                 entry = session.get_role_history(role_id)[0]
-                self.assertEqual(entry.kind, "observation")
+                self.assertEqual(entry.kind, "world_event")
                 self.assertEqual(entry.payload["custom"], 1)
 
             seen = []
@@ -297,7 +297,10 @@ class GameSessionTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsNotNone(result)
             self.assertIs(seen[0].trigger.activation, Activation.AUTO)
-            self.assertEqual(seen[0].trigger.meta, {"priority": 7})
+            self.assertEqual(seen[0].trigger.meta["priority"], 7)
+            self.assertTrue(
+                seen[0].trigger.meta["trace_id"].startswith("trace:")
+            )
             api.close()
 
 

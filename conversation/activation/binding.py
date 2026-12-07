@@ -32,6 +32,10 @@ class RoleActivation:
         """按当前绑定裁决一次激活。"""
         return await self._bindings.decide(self.role_id, context)
 
+    async def gate(self, context: ActivationContext) -> ActivationDecision:
+        """只执行全局硬闸门，不执行角色级策略。"""
+        return await self._bindings.gate(context)
+
 
 class ActivationBindings:
     """全局/默认/角色级激活策略的注册账本与裁决入口。
@@ -61,6 +65,12 @@ class ActivationBindings:
         if self._closed:
             return lambda: None
         return self._global_gate.register(policy)
+
+    async def gate(self, context: ActivationContext) -> ActivationDecision:
+        """只执行全局硬闸门；没有全局策略时默认放行。"""
+        if self._global_gate.count == 0:
+            return ActivationDecision(True, reason="default")
+        return await self._global_gate.gate(context)
 
     async def decide(
         self, role_id: str, context: ActivationContext

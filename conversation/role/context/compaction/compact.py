@@ -21,16 +21,22 @@ class CompactionRequest:
 
     history: tuple[Message, ...]
     max_chars: int | None = None
+    max_tokens: int | None = None
+    token_counter: Any = None
     options: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """校验历史消息、字符预算与选项形状。"""
+        """校验历史消息、字符/token 预算与选项形状。"""
         if not isinstance(self.history, tuple) or any(
             not isinstance(message, Message) for message in self.history
         ):
             raise TypeError("CompactionRequest.history 必须是 Message 元组")
         if self.max_chars is not None and self.max_chars < 0:
             raise ValueError("max_chars 不能为负数")
+        if self.max_tokens is not None and self.max_tokens < 0:
+            raise ValueError("max_tokens 不能为负数")
+        if self.max_tokens is not None and self.token_counter is None:
+            raise ValueError("声明 max_tokens 时必须提供 token_counter")
         if not isinstance(self.options, dict):
             raise TypeError("CompactionRequest.options 必须是字典")
 

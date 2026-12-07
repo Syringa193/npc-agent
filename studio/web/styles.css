@@ -506,6 +506,14 @@ button.list-item:hover {
   scrollbar-width: thin;
 }
 
+.step-list {
+  overflow: auto;
+  max-height: 320px;
+  padding-right: 3px;
+  gap: 7px;
+  scrollbar-width: thin;
+}
+
 .event-row {
   padding: 9px 10px;
   border: 1px solid var(--line-soft);
@@ -547,6 +555,30 @@ button.list-item:hover {
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.usage-summary {
+  display: grid;
+  gap: 7px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.usage-fact {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.usage-role {
+  padding: 9px 0;
+  border-top: 1px solid var(--line-soft);
+}
+
+.usage-role:first-child {
+  border-top: 0;
 }
 
 .toast {

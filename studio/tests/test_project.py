@@ -9,6 +9,7 @@ from pathlib import Path
 
 from conversation.activation import ActivationSettings
 from studio.project import StudioProject, load_project, save_project
+from studio.providers import build_usage_pricer
 from studio.templates import make_template
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -55,6 +56,28 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "至少需要一条"):
             StudioProject.from_dict(data)
 
+    def test_reject_invalid_script_presentation_early(self) -> None:
+        """脚本中的呈现方式与来源在加载期校验，避免回放中途失败。"""
+        data = make_template("game")
+        data["script"][0]["message_role"] = "tool"
+        with self.assertRaisesRegex(ValueError, "message_role"):
+            StudioProject.from_dict(data)
+        data = make_template("game")
+        data["script"][0]["source_id"] = ""
+        with self.assertRaisesRegex(ValueError, "source_id"):
+            StudioProject.from_dict(data)
+        data = make_template("game")
+        data["scenes"][0]["event"]["activation"] = "sometimes"
+        with self.assertRaisesRegex(ValueError, "activation"):
+            StudioProject.from_dict(data)
+
+    def test_openai_provider_without_model_leaves_env_routing(self) -> None:
+        """未显式配置模型时不写入占位模型名，真实模型由环境变量提供。"""
+        data = make_template("game")
+        data["provider"] = {"kind": "openai"}
+        project = StudioProject.from_dict(data)
+        self.assertEqual(project.provider.model, "")
+
     def test_save_round_trip(self) -> None:
         """保存后重新加载应保持项目内容。"""
         project = load_project(EXAMPLES / "story.json")
@@ -63,6 +86,63 @@ class ProjectTests(unittest.TestCase):
             save_project(project, path)
             restored = load_project(path)
         self.assertEqual(restored.to_dict(), project.to_dict())
+
+    def test_provider_capabilities_are_parsed_and_serialized(self) -> None:
+        """能力标签与上下文窗口可保存，非法值在加载时拒绝。"""
+        data = make_template("game")
+        data["provider"]["modalities"] = ["text", "tool_use"]
+        data["provider"]["context_window"] = 8192
+        project = StudioProject.from_dict(data)
+        self.assertEqual(project.provider.modalities, ("text", "tool_use"))
+        self.assertEqual(project.provider.context_window, 8192)
+        self.assertEqual(
+            project.to_dict()["provider"]["context_window"], 8192
+        )
+
+        bad = copy.deepcopy(data)
+        bad["provider"]["modalities"] = ["vision"]
+        with self.assertRaisesRegex(ValueError, "未知能力"):
+            StudioProject.from_dict(bad)
+
+        bad_window = copy.deepcopy(data)
+        bad_window["provider"]["context_window"] = 0
+        with self.assertRaisesRegex(ValueError, "正整数"):
+            StudioProject.from_dict(bad_window)
+
+    def test_provider_pricing_is_validated_and_calculated(self) -> None:
+        """价格表按百万 token 计费，并拒绝未知字段或负数。"""
+        data = make_template("game")
+        data["provider"]["pricing"] = {
+            "default": {
+                "input_per_million": 1.0,
+                "output_per_million": 2.0,
+                "cache_read_per_million": 0.5,
+            }
+        }
+        project = StudioProject.from_dict(data)
+        price = build_usage_pricer(project.provider.pricing)
+        self.assertIsNotNone(price)
+        cost = price(
+            "unknown-model",
+            {
+                "prompt_tokens": 1000,
+                "completion_tokens": 500,
+                "cache_read_tokens": 200,
+            },
+        )
+        self.assertAlmostEqual(cost, 0.0019)
+
+        bad = copy.deepcopy(data)
+        bad["provider"]["pricing"]["default"]["mystery"] = 1
+        with self.assertRaisesRegex(ValueError, "未知字段"):
+            StudioProject.from_dict(bad)
+
+        negative = copy.deepcopy(data)
+        negative["provider"]["pricing"]["default"][
+            "input_per_million"
+        ] = -1
+        with self.assertRaisesRegex(ValueError, "非负数"):
+            StudioProject.from_dict(negative)
 
 
 if __name__ == "__main__":

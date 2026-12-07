@@ -36,13 +36,18 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ResponseParsed:
-    """Runtime 已解析动作与效果，最终游戏输出尚未提交或交付。"""
+    """Runtime 已解析动作与效果，最终游戏输出尚未提交或交付。
+
+    has_tools 标记该响应还带有工具调用；观察者可用它区分纯工具步与普通输出。
+    """
 
     name: ClassVar[str] = "response_parsed"
     role_id: str
     turn_id: str
     response: GameResponse
     effects: tuple[Effect, ...] = ()
+    step_index: int = 0
+    has_tools: bool = False
 
 
 @dataclass(frozen=True)
@@ -55,6 +60,7 @@ class ActionExecuted:
     action: Action
     handle: str | None = None
     data: dict = field(default_factory=dict)
+    action_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -88,6 +94,7 @@ class TurnAborted:
     turn_id: str
     phase: TurnPhase
     reason: str = "aborted"
+    steps_committed: int = 0
 
 
 @dataclass(frozen=True)
@@ -184,6 +191,43 @@ class CancelTooLate:
 
 
 @dataclass(frozen=True)
+class ActionRecoveryNeeded:
+    """启动对账发现动作 intent 没有 outcome，由宿主决定重跑还是补偿。"""
+
+    name: ClassVar[str] = "action_recovery_needed"
+    role_id: str
+    turn_id: str
+    action_id: str
+    action_type: str = ""
+
+
+@dataclass(frozen=True)
+class EffectRecoveryNeeded:
+    """启动对账发现效果 intent 没有 receipt，由宿主决定补偿或重发。"""
+
+    name: ClassVar[str] = "effect_recovery_needed"
+    role_id: str
+    idempotency_key: str
+    turn_id: str = ""
+    source_id: str = ""
+    effect_kind: str = ""
+
+
+@dataclass(frozen=True)
+class TurnRecovered:
+    """启动对账修复了一条不完整 Turn 的终态事实。"""
+
+    name: ClassVar[str] = "turn_recovered"
+    role_id: str
+    turn_id: str
+    action: str
+    status: str = ""
+    committed: bool = False
+    steps_committed: int = 0
+    reason: str = ""
+
+
+@dataclass(frozen=True)
 class OutputQueued:
     """输出已交给输出网关，等待交付（先完成先输出）。"""
 
@@ -267,7 +311,10 @@ class CancelRequested:
 
 @dataclass(frozen=True)
 class HistoryCommitted:
-    """Role 补丁已在提交点原子应用；history 更新带实际 seq，trigger 保留来源。"""
+    """Role 补丁已在提交点原子应用；history 更新带实际 seq，trigger 保留来源。
+
+    partial 非空表示只提交了已流出的台词，动作/效果与正式 step 输出没有产生。
+    """
 
     name: ClassVar[str] = "history_committed"
     role_id: str
@@ -275,6 +322,8 @@ class HistoryCommitted:
     patch: "RolePatch"
     trigger: Effect
     knowledge_upto: int = 0
+    step_index: int = 0
+    partial: str = ""
 
 
 @dataclass(frozen=True)
@@ -392,6 +441,9 @@ TurnEvent = (
     | ActivationDropped
     | TurnSettled
     | CancelTooLate
+    | TurnRecovered
+    | ActionRecoveryNeeded
+    | EffectRecoveryNeeded
     | OutputQueued
     | OutputDispatched
     | OutputDispatchFailed

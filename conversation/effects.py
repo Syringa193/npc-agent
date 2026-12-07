@@ -23,7 +23,7 @@ from conversation.types import (
     parse_permission,
     permission_for,
 )
-from conversation.turn_events import TurnAborted, TurnCompleted, TurnSettled
+from conversation.turn_events import TurnSettled
 
 UPDATE_CARD = "update_card"
 
@@ -204,7 +204,8 @@ class EffectGuardPlugin:
     """限制模型声明效果的写入种类与来源/目标/回合配额。
 
     只约束带 origin_turn_id 的 Turn 内效果，可信游戏/插件 effect 直接 bypass；
-    TurnCompleted/Aborted 都会释放该回合已用配额，失败路径不能永久占用额度。
+    TurnSettled 在回合完成/中止/错误路径都必发，订阅它即可释放该回合配额，
+    失败路径不能永久占用额度。
     """
 
     def __init__(self, *, permissions: dict[tuple[str, str], dict]) -> None:
@@ -217,8 +218,6 @@ class EffectGuardPlugin:
     def install(self, api: Any) -> None:
         """注册效果路由守卫与回合结束清理。"""
         api.register_route_middleware(self._route)
-        api.on_event(TurnCompleted, self._release)
-        api.on_event(TurnAborted, self._release)
         api.on_event(TurnSettled, self._release)
 
     def _route(self, effect: Effect) -> Effect | EffectDrop:
@@ -238,14 +237,9 @@ class EffectGuardPlugin:
         self._used[key] = used + 1
         return effect
 
-    def _release(self, event: Any) -> None:
+    def _release(self, event: TurnSettled) -> None:
         """回合结束后释放该回合的来源效果配额。"""
-        turn_id = (
-            event.result.turn_id
-            if isinstance(event, TurnCompleted)
-            else event.turn_id
-        )
-        for key in [key for key in self._used if key[2] == turn_id]:
+        for key in [key for key in self._used if key[2] == event.turn_id]:
             self._used.pop(key, None)
 
 

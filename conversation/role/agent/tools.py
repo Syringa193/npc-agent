@@ -7,11 +7,14 @@ ToolRegistry 由插件/装配方注册，agent 是工具的唯一执行消费者
 from __future__ import annotations
 
 import copy
+import hashlib
 import inspect
 import json
+import logging
 import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from conversation.role.hooks.api import RoleHookAPI
@@ -186,27 +189,25 @@ def _matches_type(value: Any, expected: str) -> bool:
     return False
 
 
-def text_tool_envelope(response: ModelResponse) -> str:
-    """按变换后的响应重建文本工具信封，保证声明与实际执行一致。"""
-    payload = {
-        **response.data,
-        "say": response.say,
-        "actions": response.actions,
-        "effects": response.effects,
-        "role_updates": [
-            {"field": update.field, "value": to_jsonable(update.value)}
-            for update in response.role_updates
-        ],
-        "tools": [
-            {
-                "call_id": call.call_id,
-                "name": call.name,
-                "arguments": call.arguments,
-            }
-            for call in response.tool_calls
-        ],
-    }
-    return json.dumps(to_jsonable(payload), ensure_ascii=False)
+def tool_call_envelope(response: ModelResponse) -> str:
+    """只序列化工具调用，作为 transcript 的 assistant 声明。
+
+    step 的 say/actions/effects/role_updates 已经作为真实输出提交到历史，
+    transcript 不再重复携带它们；模型从历史里看到自己说过什么。
+    """
+    return json.dumps(
+        {
+            "tools": [
+                {
+                    "call_id": call.call_id,
+                    "name": call.name,
+                    "arguments": to_jsonable(call.arguments),
+                }
+                for call in response.tool_calls
+            ]
+        },
+        ensure_ascii=False,
+    )
 
 
 def assistant_tool_message(
@@ -286,43 +287,115 @@ def _utf8_edge(text: str, max_bytes: int, retain: str) -> str:
     return edge.decode("utf-8", errors="ignore")
 
 
+def limit_tool_exchange(
+    exchange: ToolExchange,
+    *,
+    max_bytes: int = 8192,
+    max_lines: int = 200,
+    retain: str = "tail",
+    spill_dir: str | Path | None = None,
+    spill_threshold_tokens: int = 27500,
+    preview_tokens: int = 7000,
+) -> ToolExchange:
+    """裁剪或落盘一个工具结果；超阈值时落盘并只回填预览。"""
+    if retain not in {"head", "tail"}:
+        raise ValueError("retain 必须是 head 或 tail")
+    result = exchange.result
+    if not result.ok or result.content is None:
+        return exchange
+    if isinstance(result.content, str):
+        text = result.content
+    else:
+        try:
+            text = json.dumps(
+                result.content,
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            )
+        except (TypeError, ValueError):
+            text = str(result.content)
+
+    if spill_dir is not None and spill_threshold_tokens > 0:
+        from conversation.role.context.token_counter import (
+            HeuristicTokenCounter,
+            truncate_text_to_tokens,
+        )
+
+        counter = HeuristicTokenCounter()
+        if counter.estimate(text) > spill_threshold_tokens:
+            path = _spill_text(text, spill_dir, exchange)
+            if path is not None:
+                # 落盘预览只受 preview_tokens 约束；完整内容已在文件里，
+                # 不再叠加常规输出的字节/行硬上限。
+                limited = truncate_text_to_tokens(
+                    text, preview_tokens, counter
+                )
+                return replace(
+                    exchange,
+                    result=replace(
+                        result,
+                        content=f"[工具结果已落盘: {path}]\n{limited}",
+                    ),
+                )
+
+    limited, truncated = truncate_tool_text(
+        text,
+        max_bytes=max_bytes,
+        max_lines=max_lines,
+        retain=retain,
+    )
+    if not truncated:
+        return exchange
+    return replace(exchange, result=replace(result, content=limited))
+
+
+def _spill_text(
+    text: str, spill_dir: str | Path, exchange: ToolExchange
+) -> Path | None:
+    """把完整工具结果写入落盘目录；失败时返回 None。"""
+    try:
+        directory = Path(spill_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        call_id = getattr(exchange.call, "call_id", "") or "tool"
+        safe = "".join(
+            char if char.isalnum() or char in {"-", "_"} else "_"
+            for char in f"{exchange.role_id}-{call_id}"
+        )
+        digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
+        path = directory / f"{safe}-{digest}.txt"
+        path.write_text(text, encoding="utf-8")
+        return path
+    except Exception:
+        logging.getLogger(__name__).exception("工具结果落盘失败")
+        return None
+
+
 def install_tool_limits(
     api: RoleHookAPI,
     *,
     max_bytes: int = 8192,
     max_lines: int = 200,
     retain: str = "tail",
+    spill_dir: str | Path | None = None,
+    spill_threshold_tokens: int = 27500,
+    preview_tokens: int = 7000,
 ) -> Callable[[], None]:
-    """注册默认工具输出裁剪钩子，并返回撤销函数。"""
+    """注册默认工具输出裁剪/落盘钩子，并返回撤销函数。"""
     if retain not in {"head", "tail"}:
         raise ValueError("retain 必须是 head 或 tail")
 
     def limit(context: RoleHookContext, exchange: ToolExchange) -> ToolExchange:
-        """使用本次安装参数裁剪一个工具结果。"""
-        result = exchange.result
-        if not result.ok or result.content is None:
-            return exchange
-        if isinstance(result.content, str):
-            text = result.content
-        else:
-            try:
-                text = json.dumps(
-                    result.content,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    default=str,
-                )
-            except (TypeError, ValueError):
-                text = str(result.content)
-        limited, truncated = truncate_tool_text(
-            text,
+        """使用本次安装参数处理一个工具结果。"""
+        return limit_tool_exchange(
+            exchange,
             max_bytes=max_bytes,
             max_lines=max_lines,
             retain=retain,
+            spill_dir=spill_dir,
+            spill_threshold_tokens=spill_threshold_tokens,
+            preview_tokens=preview_tokens,
         )
-        if not truncated:
-            return exchange
-        return replace(exchange, result=replace(result, content=limited))
 
     return api.on_after_tool_call(limit)
 
@@ -333,7 +406,8 @@ __all__ = [
     "ToolRegistry",
     "assistant_tool_message",
     "install_tool_limits",
-    "text_tool_envelope",
+    "limit_tool_exchange",
+    "tool_call_envelope",
     "tool_result_message",
     "truncate_tool_text",
     "validate_arguments",

@@ -13,7 +13,12 @@ import logging
 from collections.abc import AsyncIterator
 
 from conversation.role.protocols import ProviderProtocol
-from conversation.role.types import LLMRequest, LLMResponse, LLMStreamChunk
+from conversation.role.types import (
+    LLMRequest,
+    LLMResponse,
+    LLMStreamChunk,
+    ProviderCapabilities,
+)
 
 log = logging.getLogger(__name__)
 
@@ -82,6 +87,11 @@ def is_retryable(exc: Exception) -> bool:
         return explicit
     if isinstance(exc, asyncio.TimeoutError):
         return True
+    # quota/billing 常以 429 返回（如 insufficient_quota），必须先于状态码
+    # 判定，否则计费耗尽会被当作瞬时限流做满退避重试。
+    message = str(exc).lower()
+    if any(token in message for token in ("quota", "billing", "insufficient")):
+        return False
     status = _status_of(exc)
     if status is not None:
         if status in NON_RETRYABLE_STATUSES:
@@ -93,10 +103,78 @@ def is_retryable(exc: Exception) -> bool:
         return False
     if any(token in name for token in RETRYABLE_NAMES):
         return True
-    message = str(exc).lower()
-    if any(token in message for token in ("quota", "billing", "insufficient")):
-        return False
     if any(token in message for token in RETRYABLE_MESSAGE_HINTS):
+        return True
+    return False
+
+
+def is_fallback_eligible(exc: Exception) -> bool:
+    """判断失败是否值得换下一个 provider。
+
+    认证、权限、限流、服务异常和上下文超限都可能是单 provider 的问题，允许
+    回退；请求非法、编程错误和取消除外。未知异常默认不回退，避免隐藏 bug。
+    """
+    if isinstance(exc, asyncio.CancelledError):
+        return False
+    explicit = getattr(exc, "fallback_eligible", None)
+    if isinstance(explicit, bool):
+        return explicit
+    if isinstance(exc, asyncio.TimeoutError):
+        return True
+    status = _status_of(exc)
+    if status is not None:
+        if status in {401, 403, 404} or status in RETRYABLE_STATUSES:
+            return True
+        if status in NON_RETRYABLE_STATUSES:
+            message = str(exc).lower()
+            return any(
+                token in message
+                for token in (
+                    "authentication",
+                    "unauthorized",
+                    "forbidden",
+                    "quota",
+                    "billing",
+                    "insufficient",
+                    "context window",
+                    "context length",
+                    "maximum context",
+                    "too many tokens",
+                    "prompt is too long",
+                    "rate limit",
+                )
+            )
+    if is_retryable(exc):
+        return True
+    name = type(exc).__name__.lower()
+    if any(
+        token in name
+        for token in (
+            "authentication",
+            "permission",
+            "notfound",
+            "ratelimit",
+            "connection",
+            "apierror",
+            "internalserver",
+            "serviceunavailable",
+            "contextwindow",
+        )
+    ):
+        return True
+    message = str(exc).lower()
+    if any(
+        token in message
+        for token in (
+            "authentication",
+            "unauthorized",
+            "forbidden",
+            "quota",
+            "billing",
+            "insufficient",
+            "context window",
+        )
+    ):
         return True
     return False
 
@@ -117,6 +195,11 @@ class RetryingProvider:
         self._max_retries = max(0, max_retries)
         self._base_delay = base_delay
         self._max_delay = max_delay
+
+    @property
+    def capabilities(self) -> ProviderCapabilities | None:
+        """透传内层 provider 的能力声明；未声明时返回 None。"""
+        return getattr(self._provider, "capabilities", None)
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """在请求总预算内按错误分类与指数退避重试同一个 LLMRequest。
@@ -161,13 +244,79 @@ class RetryingProvider:
                 attempt += 1
 
     async def stream(self, request: LLMRequest) -> AsyncIterator[LLMStreamChunk]:
-        """转发内层流；流式一旦开始就不再重试，未支持时退化为完整请求。"""
+        """转发内层流；首个块之前可重试，已产出内容后只向上抛错。
+
+        timeout_seconds 只约束等待模型块与退避，下游消费/投影耗时不计入；
+        未支持流式的 provider 退化为完整请求并沿用 complete 的重试与预算。
+        """
         stream = getattr(self._provider, "stream", None)
-        if callable(stream):
-            async for chunk in stream(copy.deepcopy(request)):
-                yield chunk
+        if not callable(stream):
+            yield LLMStreamChunk(response=await self.complete(request))
             return
-        yield LLMStreamChunk(response=await self.complete(request))
+        loop = asyncio.get_running_loop()
+        deadline = (
+            loop.time() + request.timeout_seconds
+            if request.timeout_seconds is not None
+            else None
+        )
+        attempt = 0
+        while True:
+            remaining = (
+                deadline - loop.time() if deadline is not None else None
+            )
+            if remaining is not None and remaining <= 0:
+                raise asyncio.TimeoutError("provider 总超时")
+            started = False
+            iterator = stream(copy.deepcopy(request)).__aiter__()
+            try:
+                while True:
+                    remaining = (
+                        deadline - loop.time()
+                        if deadline is not None
+                        else None
+                    )
+                    if remaining is not None and remaining <= 0:
+                        raise asyncio.TimeoutError("provider 总超时")
+                    try:
+                        if remaining is None:
+                            chunk = await iterator.__anext__()
+                        else:
+                            chunk = await asyncio.wait_for(
+                                iterator.__anext__(), remaining
+                            )
+                    except StopAsyncIteration:
+                        return
+                    started = True
+                    yield chunk
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if (
+                    started
+                    or attempt >= self._max_retries
+                    or not is_retryable(exc)
+                ):
+                    raise
+                delay = min(
+                    self._max_delay, self._base_delay * (2 ** attempt)
+                )
+                if deadline is not None:
+                    delay = min(
+                        delay, max(0.0, deadline - loop.time())
+                    )
+                    if delay <= 0:
+                        raise asyncio.TimeoutError(
+                            "provider 总超时"
+                        ) from exc
+                log.warning(
+                    "provider 流式请求瞬时失败（%s），%.2fs 后重试 %d/%d",
+                    type(exc).__name__,
+                    delay,
+                    attempt + 1,
+                    self._max_retries,
+                )
+                await asyncio.sleep(delay)
+                attempt += 1
 
     async def close(self) -> None:
         """关闭内层 provider；没有生命周期方法时忽略。"""
@@ -179,4 +328,4 @@ class RetryingProvider:
             await result
 
 
-__all__ = ["RetryingProvider", "is_retryable"]
+__all__ = ["RetryingProvider", "is_fallback_eligible", "is_retryable"]

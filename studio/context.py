@@ -15,7 +15,7 @@ from conversation.role.context.sources import (
     WorldLore,
     dialogue_sources,
 )
-from conversation.role.types import Message, StabilityTier
+from conversation.role.types import Message, StabilityTier, TrustLevel
 from studio.ledger import FactLedger
 from studio.profiles import ProfileDefinition
 from studio.project import StudioProject
@@ -32,6 +32,7 @@ class StudioInstructions:
 
     source = "system_instructions"
     tier = StabilityTier.STATIC
+    trust = TrustLevel.SYSTEM
     order = 0
 
     def __init__(self, mode: str) -> None:
@@ -57,6 +58,7 @@ class KnowledgeContributor:
 
     source = "known_facts"
     tier = StabilityTier.VOLATILE
+    trust = TrustLevel.GAME
     order = 10
 
     def __init__(self, ledger: FactLedger) -> None:

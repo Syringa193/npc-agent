@@ -52,10 +52,12 @@ class MemoryStore:
         return store
 
     def add(self, record: MemoryRecord) -> None:
-        """追加一条记录；同角色同 id 自动去重。"""
+        """写入一条记录；同角色同 id 以最新内容替换。"""
         records = self._records.setdefault(record.role_id, [])
-        if any(existing.id == record.id for existing in records):
-            return
+        for index, existing in enumerate(records):
+            if existing.id == record.id:
+                records[index] = copy.deepcopy(record)
+                return
         records.append(copy.deepcopy(record))
 
     def set_history_seen(self, role_id: str, value: int) -> None:

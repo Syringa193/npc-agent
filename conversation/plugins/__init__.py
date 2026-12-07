@@ -14,11 +14,13 @@ interfaces（Pipeline 管），角色钩子在 role/hooks（role 域管）；需
 """
 
 from .api import PluginAPI
-from .host import PluginHost
+from .host import PluginHost, WorkDependencyError, WorkSpec
 from .precommit import PrecommitChain
 
 __all__ = [
     "PluginAPI",
     "PluginHost",
     "PrecommitChain",
+    "WorkDependencyError",
+    "WorkSpec",
 ]

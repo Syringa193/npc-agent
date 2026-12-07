@@ -25,7 +25,7 @@ from conversation.role.context.compaction import compact_characters
 from conversation.role.context.sources import dialogue_sources
 from conversation.role.store.record_store import JsonRecordStore
 from conversation.types import GameView
-from tests.support.memory import MemoryContributor, MemoryStore
+from examples.lorebook import MemoryContributor, MemoryStore
 from inbound import EngineEvent, direct_event
 from pipeline import Pipeline, install_preset
 from tests.support.assets import (

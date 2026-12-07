@@ -51,6 +51,8 @@ class ActionDispatcher:
         reason: str = "",
         handle: str | None = None,
         data: dict | None = None,
+        action_id: str = "",
+        trace_id: str = "",
     ) -> None:
         """记录动作执行事实；记录失败不改变游戏已经产生的结果。"""
         if self._records is None:
@@ -66,6 +68,8 @@ class ActionDispatcher:
                 {
                     "role_id": role_id,
                     "turn_id": turn_id,
+                    "trace_id": trace_id,
+                    "action_id": action_id,
                     "action_type": type(action).__name__,
                     "action": payload,
                     "ok": ok,
@@ -76,6 +80,36 @@ class ActionDispatcher:
             )
         except Exception:
             log.exception("[%s] 动作结果记录失败", role_id)
+
+    def _record_intent(
+        self,
+        role_id: str,
+        turn_id: str,
+        action: Action,
+        action_id: str,
+        trace_id: str = "",
+    ) -> None:
+        """执行前记录动作意图，供崩溃恢复判断重跑或中断。"""
+        if self._records is None:
+            return
+        try:
+            self._records.append(
+                "action_intent",
+                {
+                    "role_id": role_id,
+                    "turn_id": turn_id,
+                    "trace_id": trace_id,
+                    "action_id": action_id,
+                    "action_type": type(action).__name__,
+                    "action": (
+                        asdict(action)
+                        if is_dataclass(action)
+                        else {"value": repr(action)}
+                    ),
+                },
+            )
+        except Exception:
+            log.exception("[%s] 动作意图记录失败", role_id)
 
     async def stream_say(
         self, role_id: str, text: str, turn_id: str = ""
@@ -132,7 +166,12 @@ class ActionDispatcher:
         self._stream_gate.pop(turn_id or role_id, None)
 
     async def dispatch(
-        self, role_id: str, response: GameResponse, turn_id: str = ""
+        self,
+        role_id: str,
+        response: GameResponse,
+        turn_id: str = "",
+        step: int = 0,
+        trace_id: str = "",
     ) -> list[Action]:
         """依次检查并执行 say 与响应动作，返回实际执行项。
 
@@ -147,9 +186,13 @@ class ActionDispatcher:
         planned.extend(response.actions)
 
         executed: list[Action] = []
-        for action in planned:
+        for index, action in enumerate(planned):
+            action_id = f"{turn_id}:step:{step}:action:{index}"
+            self._record_intent(
+                role_id, turn_id, action, action_id, trace_id=trace_id
+            )
             if not await self._boundary.before_action_dispatch(
-                ActionContext(role_id, action)
+                ActionContext(role_id, action, action_id)
             ):
                 await self._events.emit(
                     ActionRejected(
@@ -160,7 +203,13 @@ class ActionDispatcher:
                     )
                 )
                 self._record_action(
-                    role_id, turn_id, action, ok=False, reason="gate"
+                    role_id,
+                    turn_id,
+                    action,
+                    ok=False,
+                    reason="gate",
+                    action_id=action_id,
+                    trace_id=trace_id,
                 )
                 continue
             try:
@@ -171,7 +220,13 @@ class ActionDispatcher:
                     outcome = await self._game_output.execute(role_id, action)
             except Exception as exc:
                 self._record_action(
-                    role_id, turn_id, action, ok=False, reason=str(exc)
+                    role_id,
+                    turn_id,
+                    action,
+                    ok=False,
+                    reason=str(exc),
+                    action_id=action_id,
+                    trace_id=trace_id,
                 )
                 raise ActionDispatchError(
                     str(exc), executed=tuple(executed), failed_action=action
@@ -185,6 +240,7 @@ class ActionDispatcher:
                         action=action,
                         handle=outcome.handle,
                         data=copy.deepcopy(outcome.data),
+                        action_id=action_id,
                     )
                 )
                 self._record_action(
@@ -194,6 +250,8 @@ class ActionDispatcher:
                     ok=True,
                     handle=outcome.handle,
                     data=dict(outcome.data),
+                    action_id=action_id,
+                    trace_id=trace_id,
                 )
             else:
                 log.warning(
@@ -217,5 +275,7 @@ class ActionDispatcher:
                     action,
                     ok=False,
                     reason=outcome.reason,
+                    action_id=action_id,
+                    trace_id=trace_id,
                 )
         return executed
