@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 import time
 from dataclasses import dataclass, replace
@@ -25,13 +26,16 @@ from conversation.role.types import (
     AgentTurnOutcome,
     ContextBlock,
     HistoryEntry,
+    HistoryObservation,
     RolePatch,
     RoleUpdate,
+    ToolExchange,
     TrustLevel,
     TurnAbortedError,
     TurnPhase,
     TurnProduct,
     TurnToken,
+    to_jsonable,
 )
 from conversation.types import (
     GameResponse,
@@ -180,9 +184,9 @@ class Turn:
         self.built_version: tuple = ()
         self._committed = False
         self._terminal_written = False
-        self._stale_stop = False
         self._pending_compensation: dict[str, Any] | None = None
         self._steps: list[TurnResult] = []
+        self._tool_exchanges: list[tuple[int, ToolExchange]] = []
         self._say_stream = _SayStream(self)
         self.result: TurnResult | None = None
         self.settled: asyncio.Future = asyncio.get_running_loop().create_future()
@@ -248,6 +252,10 @@ class Turn:
     async def say_delta(self, text: str) -> None:
         """投影提交前的台词增量；实际流出由输出层能力与闸门决定。"""
         await self._say_stream.say_delta(text)
+
+    def record_tool_exchange(self, exchange: ToolExchange) -> None:
+        """登记一次工具交换，归属当前已提交 step；回合收尾时统一写入历史。"""
+        self._tool_exchanges.append((max(0, len(self._steps) - 1), exchange))
 
     async def execute(self) -> TurnResult | None:
         """执行本回合，并在 settle 后返回结果；异常统一落为中止或补偿事实。"""
@@ -320,6 +328,7 @@ class Turn:
         if self._terminal_written:
             return
         step_index = len(self._steps)
+        await self._flush_tool_exchanges()
         try:
             await self._commit_spoken_partial(
                 reason, step_index, self.knowledge_upto
@@ -335,6 +344,8 @@ class Turn:
             raise TurnAbortedError("角色不存在", reason="missing_role")
         token = self.token
         self.raise_if_token_invalid(token)
+        start_view = node.roles.view(node.id)
+        start_seq = start_view.last_seq if start_view is not None else 0
         node.runtime._append_record(
             "turn_started",
             {
@@ -350,7 +361,7 @@ class Turn:
                 "origin_turn_id": self.ticket.meta.get("origin_turn_id", ""),
                 "meta": dict(self.ticket.meta),
                 "context": {
-                    "last_seq": self.knowledge_upto,
+                    "last_seq": start_seq,
                     "game_view_revision": node.runtime.game_view_revision(
                         self.role_id
                     ),
@@ -375,8 +386,8 @@ class Turn:
 
     async def _generate(
         self, node: "RoleRuntime", token: TurnToken
-    ) -> PreparedTurn:
-        """BUILD + 模型生成 + S11 提交前审查；返回待提交回合。"""
+    ) -> AgentTurnOutcome:
+        """BUILD + 模型生成 + 逐 step 提交；返回回合级汇总。"""
         trigger = node.runtime.enrich_trigger(
             node.id, node._trigger_for(self.ticket.trigger)
         )
@@ -440,6 +451,7 @@ class Turn:
         node = self._role_runtime
         token = self.token
         self.raise_if_token_invalid(token)
+        await self._flush_tool_exchanges()
         step_index = len(self._steps)
         step_metrics = copy.deepcopy(metrics or {})
         usage = step_metrics.get("usage")
@@ -544,7 +556,6 @@ class Turn:
                 knowledge_upto,
                 metrics=step_metrics,
             )
-            self._stale_stop = True
             return False
         self.state.advance_phase(TurnPhase.COMMITTING)
         try:
@@ -655,9 +666,126 @@ class Turn:
         result.spoke = any(
             isinstance(action, Say) for action in result.executed
         )
+        self._record_self_observations(node, token, step_index, result, delivered)
         await stream.close()
         self._say_stream = _SayStream(self)
         return result
+
+    def _record_self_observations(
+        self,
+        node: "RoleRuntime",
+        token: TurnToken,
+        step_index: int,
+        result: TurnResult,
+        delivered: list,
+    ) -> None:
+        """把本步执行的动作与发出的效果写成自身观察。
+
+        台词已由路由写入历史；动作与效果同样属于角色自己做过的事，默认留下
+        relation=self 痕迹，下一回合上下文才记得。只写实际执行/受理的部分。
+        """
+        if not node.roles.has(self.role_id):
+            return
+        for index, action in enumerate(result.executed):
+            if isinstance(action, Say):
+                continue
+            node.record_observation(
+                HistoryObservation(
+                    event_kind="action",
+                    content=to_jsonable(action),
+                    relation="self",
+                    source_id=self.role_id,
+                    source_kind="role",
+                    trust=TrustLevel.SYSTEM,
+                    identified=True,
+                    turn_id=token.turn_id,
+                    step=step_index,
+                    event_id=(
+                        f"{token.turn_id}:step:{step_index}:action:{index}"
+                    ),
+                )
+            )
+        for index, effect in enumerate(delivered):
+            node.record_observation(
+                HistoryObservation(
+                    event_kind="action",
+                    content={
+                        "text": f"向 {effect.target_id} 发送 {effect.kind}",
+                        "effect": to_jsonable(effect),
+                    },
+                    relation="self",
+                    source_id=self.role_id,
+                    source_kind="role",
+                    trust=TrustLevel.SYSTEM,
+                    identified=True,
+                    turn_id=token.turn_id,
+                    step=step_index,
+                    event_id=(
+                        f"{token.turn_id}:step:{step_index}:effect:{index}"
+                    ),
+                )
+            )
+
+    async def _flush_tool_exchanges(self) -> None:
+        """把已缓冲的工具交换写入角色历史，按 step 交错在台词之间。
+
+        工具结果回合内只活在 transcript，跨回合会失忆；这里作为 tool_result
+        历史条目落盘。下一步提交前先 flush 上一步的工具，收尾/中断再 flush
+        剩余，保证历史时间顺序。只读工具无世界副作用，进程崩溃丢失后由重开
+        回合重新执行。
+        """
+        if not self._tool_exchanges:
+            return
+        node = self._role_runtime
+        if not node.roles.has(self.role_id):
+            self._tool_exchanges = []
+            return
+        exchanges = self._tool_exchanges
+        self._tool_exchanges = []
+        token = self.token
+        entries = []
+        for step, exchange in exchanges:
+            call, result = exchange.call, exchange.result
+            body = result.content if result.ok else {"error": result.error}
+            text = (
+                f"{call.name} → "
+                + json.dumps(
+                    to_jsonable(body), ensure_ascii=False, sort_keys=True,
+                    default=str,
+                )
+            )
+            entries.append(
+                HistoryEntry(
+                    "tool_result",
+                    {
+                        "text": text,
+                        "tool": call.name,
+                        "call_id": call.call_id,
+                        "ok": result.ok,
+                    },
+                    source_id=self.role_id,
+                    turn_id=token.turn_id,
+                    lane="tool",
+                    source_kind="role",
+                    trust=TrustLevel.SYSTEM,
+                    relation="self",
+                    identified=True,
+                    modality="system",
+                    step=step,
+                    event_id=(
+                        f"{token.turn_id}:step:{step}:tool:{call.call_id}"
+                    ),
+                    renderer="tool_result",
+                    render_version=1,
+                )
+            )
+        try:
+            node.roles.apply(
+                self.role_id,
+                RolePatch(updates=(RoleUpdate("history", tuple(entries)),)),
+            )
+        except Exception:
+            log.exception("[%s] 工具交换历史提交失败", self.role_id)
 
     async def _commit_spoken_partial(
         self,
@@ -789,24 +917,7 @@ class Turn:
         turn_start: float,
     ) -> TurnResult:
         """汇总全部 step，发布唯一 turn_completed 与指标。"""
-        if not self._steps and not self._stale_stop:
-            accepted = await self.commit_step(
-                outcome.product,
-                blocks=outcome.blocks,
-                context_version=outcome.context_version,
-                knowledge_upto=outcome.knowledge_upto,
-                metrics={
-                    "usage": copy.deepcopy(
-                        outcome.metrics.get("usage") or {}
-                    )
-                },
-            )
-            if not accepted:
-                raise TurnAbortedError(
-                    "世界视图已过期",
-                    reason="stale_game_view",
-                    phase=TurnPhase.READY,
-                )
+        await self._flush_tool_exchanges()
         token = self.token
         steps = tuple(self._steps)
         final = steps[-1] if steps else None

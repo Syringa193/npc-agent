@@ -101,6 +101,7 @@ from .output import OutputGateway
 from .recovery import (
     TURN_LEDGER_SNAPSHOT,
     RecoveryCache,
+    detect_committed_steps,
     fold_action_outbox,
     fold_effect_outbox,
     fold_restart_intents,
@@ -464,6 +465,7 @@ class SingleRuntime:
             initial=(cache.restart_intents if cache is not None else None),
         )
         turns = tuple(incomplete_turns(states))
+        turns = self._upgrade_phantom_commits(turns)
         actions = tuple(outbox_actions(self._action_intents))
         effects = tuple(outbox_effects(self._effect_intents))
         self.recovery_report = RecoveryReport(turns, actions, effects)
@@ -748,6 +750,36 @@ class SingleRuntime:
             tuple(outbox_effects(self._effect_intents)),
         )
         return True
+
+    def _upgrade_phantom_commits(
+        self, turns: tuple[IncompleteTurn, ...]
+    ) -> tuple[IncompleteTurn, ...]:
+        """把历史已落盘但缺提交标记的悬空回合识别为已提交，只修复不重开。
+
+        关闭 RoleStore.save 与 role_patch_committed 之间的掉电窗口：历史条目
+        带 turn_id/step 戳，检测到即说明提交事实已持久化，重开会产生重复台词。
+        """
+        if not any(turn.status == "started_precommit" for turn in turns):
+            return turns
+        history_records = self.records.read(kind="msg_append")
+        upgraded = []
+        for turn in turns:
+            if turn.status == "started_precommit" and turn.turn_id:
+                detected = detect_committed_steps(
+                    history_records,
+                    role_id=turn.role_id,
+                    turn_id=turn.turn_id,
+                )
+                if detected > turn.steps_committed:
+                    turn = replace(
+                        turn,
+                        status="started_postcommit",
+                        committed=True,
+                        steps_committed=detected,
+                        phase="committing",
+                    )
+            upgraded.append(turn)
+        return tuple(upgraded)
 
     def _recovery_action(self, turn: IncompleteTurn) -> RecoveryAction:
         """默认修复并重开提交前 Turn；提交后只修复，不能重放输出。"""

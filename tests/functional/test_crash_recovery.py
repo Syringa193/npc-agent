@@ -213,3 +213,75 @@ class CrashRecoveryTest(unittest.IsolatedAsyncioTestCase):
                     for record in pipeline.records.read()
                 )
             )
+
+    async def test_phantom_commit_detected_without_restart(self):
+        """历史已落盘但缺提交标记：识别为已提交，只补偿不重放。"""
+        from conversation.role.types import HistoryEntry, RolePatch, TurnToken
+        from conversation.types import Activation, Effect
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = JsonRecordStore(Path(directory) / "records.jsonl")
+            first = Pipeline(
+                llm_provider=_Provider(),
+                context_builder=ContextBuilder(),
+                record_store=store,
+                game_input=_Game(),
+                game_output=_Game(),
+            )
+            await first.open_role(make_card("npc"))
+            runtime = first.runtime
+            token = runtime.new_turn_token("npc", 1, "")
+            trigger = Effect(
+                source_id="game",
+                target_id="npc",
+                kind="perceive",
+                data={"text": "crash"},
+                activation=Activation.FORCE,
+            )
+            runtime._append_record(
+                "turn_started",
+                {
+                    "role_id": "npc",
+                    "turn_id": token.turn_id,
+                    "turn_seq": token.turn_seq,
+                    "generation": token.generation,
+                    "trigger": trigger,
+                    "observation_seq": 0,
+                    "strength": "queued",
+                    "meta": {},
+                },
+            )
+            # 角色历史已 fsync，但 role_patch_committed 标记尚未写入（掉电窗口）。
+            first.roles.apply(
+                "npc",
+                RolePatch.history_append(
+                    HistoryEntry(
+                        "speech",
+                        {"text": "phantom"},
+                        source_id="npc",
+                        turn_id=token.turn_id,
+                        lane="assistant",
+                        source_kind="role",
+                        relation="self",
+                        step=0,
+                        renderer="self_speech",
+                        render_version=1,
+                    )
+                ),
+            )
+            await first.close()
+
+            pipeline, provider, recovered, compensations = await self._recover(
+                directory
+            )
+            self.assertEqual(
+                [turn.status for turn in pipeline.recovery_report.turns],
+                ["started_postcommit"],
+            )
+            self.assertEqual(provider.calls, 0)
+            self.assertEqual(
+                [item.kind for item in compensations],
+                ["recovered_postcommit"],
+            )
+            kinds = [record.kind for record in pipeline.records.read()]
+            self.assertNotIn("role_patch_committed", kinds)

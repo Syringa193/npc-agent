@@ -557,6 +557,31 @@ def incomplete_turns(
     return turns
 
 
+def detect_committed_steps(
+    records: Iterable[Record], *, role_id: str, turn_id: str
+) -> int:
+    """从已落盘历史条目检测某回合实际提交到的 step 数。
+
+    两段落盘窗口下角色历史可能先于 role_patch_committed 标记持久化；
+    msg_append 条目带 turn_id/step 戳，据此把幻影提交识别为已提交，避免
+    重启重放产生重复台词。纯卡更新没有历史戳，不在检测范围（危害低）。
+    """
+    steps = 0
+    for record in records:
+        if record.kind != "msg_append":
+            continue
+        data = record.data
+        if not isinstance(data, dict) or data.get("role_id") != role_id:
+            continue
+        entry = data.get("entry")
+        if not isinstance(entry, dict) or entry.get("turn_id") != turn_id:
+            continue
+        step = entry.get("step", 0)
+        if isinstance(step, int) and not isinstance(step, bool):
+            steps = max(steps, step + 1)
+    return steps
+
+
 def outbox_actions(
     intents: dict[str, dict[str, Any]],
 ) -> list[IncompleteAction]:
@@ -655,6 +680,7 @@ __all__ = [
     "RecoveryCache",
     "TURN_LEDGER_SNAPSHOT",
     "TERMINAL_KINDS",
+    "detect_committed_steps",
     "effect_from_data",
     "fold_action_outbox",
     "fold_effect_outbox",

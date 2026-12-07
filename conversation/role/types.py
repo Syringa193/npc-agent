@@ -563,11 +563,13 @@ class ResultRouteContext:
 
 @dataclass
 class AgentTurnOutcome:
-    """RoleAgent 的回合产物；提交与交付由 Turn/OutputGateway 完成。"""
+    """RoleAgent 的回合产物；逐 step 提交与交付已由 Turn 完成。
 
-    product: TurnProduct
+    只携带回合级汇总（最终响应、指标、知识水位与上下文版本）；每个 step 的
+    历史/命令在生成期间已经提交，不再随产物重复携带。
+    """
+
     model_response: ModelResponse
-    blocks: list[ContextBlock]
     metrics: dict[str, Any] = field(default_factory=dict)
     knowledge_upto: int = 0
     context_version: tuple = ()

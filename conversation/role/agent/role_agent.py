@@ -34,7 +34,6 @@ from conversation.role.types import (
     ModelResponse,
     ResultRouteContext,
     RoleHookContext,
-    RolePatch,
     StepMetrics,
     ToolCall,
     ToolResult,
@@ -216,7 +215,6 @@ class RoleAgent:
             "tool_rounds": 0.0,
         }
         response = None
-        last_product: TurnProduct | None = None
         refresh_rounds = 0
         refresh_needed = False
 
@@ -224,7 +222,7 @@ class RoleAgent:
             parsed: ModelResponse, step_metrics: StepMetrics
         ) -> StepDecision:
             """路由一个模型响应并交给宿主提交；返回本 Turn 是否继续。"""
-            nonlocal last_product, refresh_needed
+            nonlocal refresh_needed
             assembled = build_state["assembled"]
             if assembled is None:
                 raise RuntimeError("AgentLoop 响应前缺少上下文")
@@ -239,7 +237,6 @@ class RoleAgent:
                 product = await product
             if not isinstance(product, TurnProduct):
                 raise TypeError("ResultRouter 必须返回 TurnProduct")
-            last_product = product
             if tuple(host_version()) != tuple(build_state["version"]):
                 refresh_needed = True
             accepted = await role_runtime.commit_step(
@@ -311,8 +308,6 @@ class RoleAgent:
         role_runtime.raise_if_token_invalid(token)
         if response is None:
             raise RuntimeError("AgentLoop 没有返回响应")
-        if last_product is None:
-            last_product = TurnProduct(RolePatch())
         assembled_context = build_state["assembled"]
         role_runtime.advance_phase(TurnPhase.READY)
 
@@ -335,9 +330,7 @@ class RoleAgent:
             "refresh_rounds": refresh_rounds,
         }
         return AgentTurnOutcome(
-            product=last_product,
             model_response=response,
-            blocks=list(assembled_context.blocks),
             metrics=metrics,
             knowledge_upto=build_state["knowledge_upto"],
             context_version=build_state["version"],

@@ -172,6 +172,10 @@ class AgentTurnHost(ABC):
         """
         return True
 
+    def record_tool_exchange(self, exchange: ToolExchange) -> None:
+        """登记一次工具交换，供回合收尾写入历史；默认不保存。"""
+        return None
+
 
 class ResultRouter(ABC):
     """结果路由合同：决定本地修改与交给 Runtime 的命令。"""

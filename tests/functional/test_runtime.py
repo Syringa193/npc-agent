@@ -2599,9 +2599,111 @@ class StreamingOutputTest(unittest.IsolatedAsyncioTestCase):
         )
         history = pipeline.get_role_history("npc") or ()
         self.assertEqual(
-            [entry.payload for entry in history[-2:]],
+            [entry.kind for entry in history[-3:]],
+            ["speech", "tool_result", "speech"],
+        )
+        self.assertEqual(
+            [entry.payload for entry in history[-3:] if entry.kind == "speech"],
             [{"text": "intermediate"}, {"text": "final answer"}],
         )
+        self.assertEqual(history[-2].payload["tool"], "ping")
+        await pipeline.close()
+
+    async def test_executed_action_leaves_self_observation(self):
+        """执行的动作写入 relation=self 历史，角色下一回合记得自己做过。"""
+        game = _StreamingGame()
+        payload = '{"say": "hi", "actions": [{"type": "emote", "name": "wave"}]}'
+        pipeline = self._build(_StreamingProvider(payload, [payload]), game)
+        await pipeline.open_role(make_card("npc"))
+        await pipeline.perceive_role(
+            "npc", {"text": "go"}, source_id="player", message_role="user"
+        )
+        history = pipeline.get_role_history("npc") or ()
+        self_obs = [
+            entry
+            for entry in history
+            if entry.kind == "action" and entry.relation == "self"
+        ]
+        self.assertEqual(len(self_obs), 1)
+        self.assertIn("你做了", self_obs[0].text)
+        await pipeline.close()
+
+    async def test_delivered_effect_leaves_self_observation(self):
+        """发出的效果写入自身历史，记录向谁发送了什么。"""
+        game = _StreamingGame()
+        payload = (
+            '{"say": null, "actions": [], '
+            '"effects": [{"kind": "note", "target": "other"}]}'
+        )
+        pipeline = self._build(_StreamingProvider(payload, [payload]), game)
+        api = pipeline.make_api()
+
+        async def note(node, effect):
+            """受理但不请求开工。"""
+            return EffectResult(False, "ok")
+
+        api.register_effect("note", note, declarable=True)
+        await pipeline.open_role(make_card("npc"))
+        await pipeline.open_role(make_card("other"))
+        await pipeline.perceive_role(
+            "npc", {"text": "go"}, source_id="player", message_role="user"
+        )
+        history = pipeline.get_role_history("npc") or ()
+        self_obs = [
+            entry
+            for entry in history
+            if entry.kind == "action" and entry.relation == "self"
+        ]
+        self.assertEqual(len(self_obs), 1)
+        self.assertIn("向 other 发送 note", self_obs[0].text)
+        await pipeline.close()
+
+    async def test_interrupted_turn_preserves_tool_results(self):
+        """中断回合把已执行工具的结果保留进历史，不随 transcript 丢失。"""
+        game = _StreamingGame()
+        tools = ToolRegistry()
+        tools.register(
+            "ping",
+            lambda call, role_id: ToolResult(call.call_id, True, {"pong": True}),
+            schema={"type": "object", "properties": {}},
+        )
+        first = (
+            '{"say": "intermediate", "actions": [], '
+            '"tools": [{"name": "ping", "call_id": "c1"}]}'
+        )
+
+        class _BlockSecond:
+            """首轮返回工具调用，第二轮永久阻塞。"""
+
+            def __init__(self):
+                """初始化调用计数。"""
+                self.calls = 0
+
+            async def complete(self, request):
+                """首轮工具响应，其后阻塞等待中止。"""
+                self.calls += 1
+                if self.calls == 1:
+                    return LLMResponse(text=first)
+                await asyncio.Event().wait()
+
+        pipeline = self._build(_BlockSecond(), game, tools=tools)
+        await pipeline.open_role(
+            make_card("npc"),
+            configs={"tool": {"allowed": ["ping"], "max_rounds": 2}},
+        )
+        task = asyncio.create_task(
+            pipeline.perceive_role(
+                "npc", {"text": "hi"}, source_id="player", message_role="user"
+            )
+        )
+        await asyncio.sleep(0.1)
+        await pipeline.abort_turn("npc")
+        await task
+        await pipeline.wait_idle()
+        history = pipeline.get_role_history("npc") or ()
+        tool_entries = [entry for entry in history if entry.kind == "tool_result"]
+        self.assertEqual(len(tool_entries), 1)
+        self.assertEqual(tool_entries[0].payload["tool"], "ping")
         await pipeline.close()
 
     async def test_tool_round_commits_action_before_tool_execution(self):

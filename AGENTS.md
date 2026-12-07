@@ -1,7 +1,7 @@
-# npc-agent 项目指南（v0.89.0）
+# npc-agent 项目指南（v0.90.0）
 
-> 版本：**0.89.0** ｜ 基线日期：2026-12-07
-> 离线测试：**385 个（通过）** ｜ 场景：**12 个（12/12 通过）** ｜ Studio：**46 个（通过）**
+> 版本：**0.90.0** ｜ 基线日期：2026-12-07
+> 离线测试：**389 个（通过）** ｜ 场景：**12 个（12/12 通过）** ｜ Studio：**46 个（通过）**
 > 文档分工：本文件描述“现在是什么、怎么改”；`PLAN.md` 记录设计依据、
 > extension 判断、未排期路线和版本演进。两者冲突时以代码和本文件为准。
 
@@ -397,8 +397,9 @@ ToolGateway 使用内部能力，不 import conversation 实现。
   投影中排除重复输入；`enqueued_at` 使用单调时钟，供 aging 按实际等待时间排序。
 - `TurnPhase`：IDLE → BUILDING_CONTEXT → REQUESTING_LLM → PARSING → READY →
   COMMITTING → DELIVERING → SETTLING；COMPLETED/ABORTED 为终态。
-- `AgentTurnOutcome`：RoleAgent 的产物（TurnProduct、ModelResponse、上下文块与指标）；
-  提交与交付由 Turn/OutputGateway 完成。tools 只读，不产生工具副作用事实。
+- `AgentTurnOutcome`：RoleAgent 的回合级汇总（最终 ModelResponse、指标、知识水位与
+  上下文版本）；逐 step 提交与交付已由 Turn 完成，产物不再重复携带 TurnProduct/上下文块。
+  tools 只读，不产生工具副作用事实。
 - `PreparedTurn`：持有 TurnProduct 的提交前完整回合；S11 策略可改写整个产品或拒绝，
   但不得改写 role_id/token/ticket 等回合身份。
 - `RoleHookContext`：角色钩子只接收 TurnToken；role_id/turn_id 由 token 派生，
@@ -724,6 +725,12 @@ provider/解析失败转为部分 step 正常提交；显式中止把当前已�
   tool_calls。`role_patch_committed` 的 step 计数进入恢复账本；`turn_aborted`
   记录 `steps_committed`，有已提交 step 的未完成 Turn 默认只 repair/补偿。
   部分 step（stale/precommit 拒绝/中断）只保留已说台词，不执行写命令。
+- **工具与自身动作落历史**：工具结果回合内只活在 transcript；Turn 通过
+  `record_tool_exchange` 缓冲，在下一步提交前与回合收尾/中断时把工具交换作为
+  `tool_result` 历史条目落盘（按 step 交错在台词之间），跨回合不再失忆，中断时随
+  不完整回合保留。只读工具无世界副作用，进程崩溃丢失后由重开回合重新执行。
+  本步实际执行的动作（非 Say）与受理的效果同样写 `relation=self` 的 `action`
+  自身观察，角色下一回合记得自己做过什么；台词仍由路由写入。
 - **逐 step 指标与用量**：每个模型响应产生 `StepMetrics`（usage/model/请求与解析
   耗时）进入该 step 的 `TurnResult.metrics`；`turn_usage` 按 `step` 逐条落账，
   step 0 同时计一次 turns，因此中止回合中已提交的 step 用量仍可审计。会议转录
@@ -1415,8 +1422,9 @@ demo 冒烟请使用新的 `--saves` 目录，避免旧运行产物干扰。
 
 尚未排期：真实模型小样本验证、真实引擎接入、原地 reload steer、通用持久化与
 插件管理、会议 Turn 与私有单角色任务真正并行（需单角色核心演进，另行批准）。
-Turn 内提交两段落盘（RoleStore 批次与 `role_patch_committed` 标记）之间的掉电
-窗口已知，作者计划专项重构，v0.89.0 审查轮有意未动。
+Turn 内提交两段落盘窗口已由启动对账的幻影提交检测关闭（v0.90.0）：历史条目带
+turn_id/step 戳，`detect_committed_steps` 据此把"历史已落盘但缺 `role_patch_committed`
+标记"的悬空回合识别为已提交，只修复/补偿不重开；纯卡更新无历史戳，不在检测范围。
 role / conversation / 外层（interfaces / inbound / outbound / pipeline）已收尾；
 studio 已完成结构重构与正确性收口（v0.85.0）。编辑能力补全（事实/通道/角色增删、
 脚本编辑、状态导入）与实时事件推送是后续独立任务。

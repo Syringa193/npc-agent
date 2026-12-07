@@ -542,6 +542,9 @@ async def run_agent_loop(
                 },
             )
             exchanges.append(ToolExchange(role_id, call, result))
+            role_runtime.record_tool_exchange(
+                ToolExchange(role_id, call, result)
+            )
             tool_total += (time.perf_counter() - tool_start) * 1000
             content = result.content if result.ok else {"error": result.error}
             transcript.append(

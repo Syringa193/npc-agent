@@ -36,7 +36,10 @@ _D = RecordCategory.DERIVED
 # -- role 域：RoleStore 编码 ↔ _Projection 重放 ---------------------------
 _register("role_opened", "role", _S, "RoleStore.load", "RoleStore._Projection")
 _register("role_snapshot", "role", _S, "RoleStore.save", "RoleStore._Projection")
-_register("msg_append", "role", _S, "RoleStore.save", "RoleStore._Projection")
+_register(
+    "msg_append", "role", _S, "RoleStore.save",
+    "RoleStore._Projection / detect_committed_steps",
+)
 _register("msg_modify", "role", _S, "遗留（已停产）", "RoleStore._Projection")
 _register("msg_delete", "role", _S, "遗留（已停产）", "RoleStore._Projection")
 _register("role_update", "role", _A, "RoleStore.save", "RoleStore.records 审计")
