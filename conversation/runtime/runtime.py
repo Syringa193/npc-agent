@@ -76,7 +76,6 @@ from conversation.turn_events import (
 from conversation.types import (
     Activation,
     ActivationStrategy,
-    ActivationStrength,
     Effect,
     EffectDrop,
     EffectReceipt,
@@ -383,7 +382,7 @@ class SingleRuntime:
             runtime.restart_from_recovery(
                 restart.trigger,
                 restart.observation_seq,
-                strength=restart.strength,
+                required=restart.required,
                 origin_turn_id=restart.turn_id,
             )
         pending_restore = self._recovery_pending.pop(role_id, None)
@@ -393,8 +392,7 @@ class SingleRuntime:
             runtime.restore_pending(
                 pending_restore.trigger,
                 pending_restore.observation_seq,
-                required=True,
-                strength=pending_restore.strength,
+                required=pending_restore.required,
             )
         return view
 
@@ -498,7 +496,7 @@ class SingleRuntime:
                 "turn_id": turn.turn_id,
                 "trigger": to_jsonable(turn.trigger),
                 "observation_seq": turn.observation_seq,
-                "strength": turn.strength.value,
+                "required": turn.required,
             }
 
         for turn in turns:
@@ -519,7 +517,7 @@ class SingleRuntime:
                     "steps_committed": turn.steps_committed,
                     "trigger": turn.trigger,
                     "observation_seq": turn.observation_seq,
-                    "strength": turn.strength.value,
+                    "required": turn.required,
                     "reason": "startup_reconcile",
                 },
             )
@@ -565,12 +563,10 @@ class SingleRuntime:
                 else:
                     stash_restart(turn)
         for role_id, turn in pending_candidates.items():
-            if role_id in self._recovery_restarts:
-                # 该角色已有重开票：pending 重新登记为节点批次，
-                # 由重开回合 settle 后放行，而不是覆盖重开意图。
-                self._recovery_pending[role_id] = turn
-            else:
-                stash_restart(turn)
+            # 孤儿 pending 只登记为节点批次，不自动出票；角色打开后恢复，
+            # 等下一条输入或宿主显式处理。有重开票的角色也先登记 pending，
+            # 由重开回合 settle 后按正常路径放行。
+            self._recovery_pending[role_id] = turn
         for role_id, intent in self._restart_intents.items():
             if role_id in self._recovery_restarts:
                 continue
@@ -1442,7 +1438,7 @@ class SingleRuntime:
                     "data": copy.deepcopy(routed.data),
                     "message_role": routed.message_role,
                     "activation": routed.activation.value,
-                    "strength": routed.strength.value,
+                    "preempt": routed.preempt,
                     "reason": routed.reason,
                     "meta": copy.deepcopy(routed.meta),
                     "idempotency_key": key,
@@ -1551,7 +1547,7 @@ class SingleRuntime:
                     "data": effect.data,
                     "message_role": effect.message_role,
                     "activation": effect.activation.value,
-                    "strength": effect.strength.value,
+                    "preempt": effect.preempt,
                     "idempotency_key": effect.idempotency_key,
                     "trace_id": str(effect.meta.get("trace_id", "")),
                     "meta": effect.meta,
@@ -1579,7 +1575,7 @@ class SingleRuntime:
         source_id: str | None = None,
         message_role: str = "system",
         activation: Activation = Activation.AUTO,
-        strength: ActivationStrength = ActivationStrength.DEFER,
+        preempt: bool = False,
         meta: dict | None = None,
         idempotency_key: str = "",
     ) -> TurnResult | None:
@@ -1591,7 +1587,7 @@ class SingleRuntime:
             data=dict(payload or {}),
             message_role=message_role,
             activation=activation,
-            strength=strength,
+            preempt=preempt,
             meta=dict(meta or {}),
             idempotency_key=idempotency_key,
         )
@@ -1786,24 +1782,35 @@ class SingleRuntime:
 
     # -- 收敛与观测 ------------------------------------------------------
     async def wait_idle(self) -> None:
-        """等待运行中回合清空；被就绪规则持留的票不算忙。"""
+        """等待活跃 Turn、可派发票与在途 settle。
+
+        被 READY 规则持留的票与不会自己运行的孤儿 pending 不阻塞收敛；
+        所有角色都以账本谓词 + 事件等待，不再用全局快照轮询。
+        """
         while True:
-            # 让已创建的 _execute 先完成入队，避免发票后尚未 schedule 时误判空闲。
-            await asyncio.sleep(0)
             await self.plugins.wait_idle()
             runtimes = self.list_role_runtimes()
-            running = [r for r in runtimes if r.current_token is not None]
-            if running:
-                await asyncio.gather(
-                    *(role_runtime._wait_running() for role_runtime in running),
-                    return_exceptions=True,
-                )
-            if (
-                not any(r.current_token is not None for r in runtimes)
-                and not any(r.pending is not None for r in runtimes)
-                and self._scheduler.idle
-            ):
+            waits = [
+                asyncio.create_task(role_runtime.wait_idle())
+                for role_runtime in runtimes
+                if not role_runtime.idle
+            ]
+            if waits:
+                try:
+                    await asyncio.wait(
+                        waits, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    for task in waits:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*waits, return_exceptions=True)
+                continue
+            if self._scheduler.idle:
                 return
+            # 调度器仍忙但角色都暂时显示空闲：给派发/叫号一拍，
+            # 避免发票与入队之间的窗口被误判为收敛。
+            await asyncio.sleep(0.01)
 
     def snapshot(self) -> dict:
         """返回 runtime 的可观测快照。"""

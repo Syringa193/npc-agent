@@ -40,6 +40,7 @@ from conversation.scheduler.priority import PriorityRule
 from conversation.scheduler.rules import CompositeRule
 from conversation.turn_events import (
     ActivationDeferred,
+    ActivationDropped,
     ActivationMerged,
     CancelTooLate,
     CompensationNeeded,
@@ -65,7 +66,6 @@ from conversation.turn_events import (
 from conversation.types import (
     Activation,
     ActivationDecision,
-    ActivationStrength,
     AdmissionTicket,
     TurnAbortOutcome,
     Effect,
@@ -288,7 +288,6 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
         state.pending = {
             "required": True,
             "observation_seq": 5,
-            "strength": "queued",
             "trigger": None,
         }
         turns = incomplete_turns({"npc": state})
@@ -499,6 +498,353 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
             )
             api.close()
 
+    async def test_required_pending_runs_even_when_refresh_step_saw_it(self):
+        """必跑消息被刷新步看到后仍要再跑一轮，不能被知识水位合并。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = RuntimeIntegrityGatedSpeak()
+            h = await build_scenario(provider, save_dir=directory)
+            merged = []
+            h.events.on_event(ActivationMerged, merged.append)
+
+            first = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "first"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            for _ in range(200):
+                if provider.calls >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(provider.calls, 1)
+            required = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "must"},
+                    source_id="player",
+                    message_role="user",
+                    activation=Activation.FORCE,
+                )
+            )
+            await asyncio.sleep(0.05)
+            provider.gate.set()
+            first_result = await asyncio.wait_for(first, timeout=2.0)
+            required_result = await asyncio.wait_for(required, timeout=2.0)
+            await h.pipeline.wait_idle()
+
+            self.assertIsNotNone(first_result)
+            self.assertIsNotNone(required_result)
+            self.assertIsNot(first_result, required_result)
+            self.assertEqual(provider.calls, 3)
+            self.assertEqual(merged, [])
+            self.assertEqual(
+                [
+                    entry.payload.get("text")
+                    for entry in h.pipeline.get_role_history("blacksmith")
+                ].count("must"),
+                1,
+            )
+
+    async def test_wait_idle_ignores_held_ticket_and_soft_pending(self):
+        """持留票 + 软 pending 不会让 wait_idle 阻塞或空转。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = CountingSpeak()
+            h = await build_scenario(
+                provider, save_dir=directory, max_concurrent_turns=1
+            )
+            ready = {"go": False}
+            api = h.pipeline.make_api()
+            api.register_scheduler_readiness(lambda ticket: ready["go"])
+            node = h.pipeline.runtime.get_role_runtime("blacksmith")
+
+            first = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "first"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            for _ in range(200):
+                if node.current_ticket is not None:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIsNotNone(node.current_ticket)
+            second = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "note"},
+                    source_id="world",
+                    message_role="system",
+                )
+            )
+            for _ in range(200):
+                if node.pending is not None:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIsNotNone(node.pending)
+
+            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=1.0)
+            self.assertEqual(provider.calls, 0)
+
+            ready["go"] = True
+            api.views.scheduler.wake()
+            first_result = await asyncio.wait_for(first, timeout=1.0)
+            second_result = await asyncio.wait_for(second, timeout=1.0)
+            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=1.0)
+            self.assertEqual(provider.calls, 1)
+            self.assertIs(second_result, first_result)
+            api.close()
+
+    async def test_wait_idle_waits_for_settle_recheck(self):
+        """settle 二次裁决在途时 wait_idle 必须等待，不能提前返回。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = FirstEffectThenSecond()
+            h = await build_scenario(provider, save_dir=directory)
+            api = h.pipeline.make_api()
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            recheck_entered = asyncio.Event()
+            release_recheck = asyncio.Event()
+
+            async def block(node, effect):
+                """在目标角色里阻塞效果投递。"""
+                entered.set()
+                await release.wait()
+                return EffectResult(False, "released")
+
+            async def strategy(context):
+                """recheck 时阻塞，用于放大 settle 结算窗口。"""
+                if context.recheck:
+                    recheck_entered.set()
+                    await release_recheck.wait()
+                return ActivationDecision(True, reason="test")
+
+            api.register_effect("block", block, declarable=True)
+            h.pipeline.set_default_activation_strategy(strategy)
+
+            first = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "go"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
+            second = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "soft"},
+                    source_id="world",
+                    message_role="system",
+                )
+            )
+            await asyncio.sleep(0.05)
+            release.set()
+            await asyncio.wait_for(recheck_entered.wait(), timeout=1.0)
+
+            waiter = asyncio.create_task(h.pipeline.wait_idle())
+            await asyncio.sleep(0.1)
+            self.assertFalse(waiter.done())
+
+            release_recheck.set()
+            await asyncio.wait_for(waiter, timeout=2.0)
+            first_result = await asyncio.wait_for(first, timeout=1.0)
+            second_result = await asyncio.wait_for(second, timeout=2.0)
+            self.assertEqual(first_result.response.say, "first")
+            self.assertEqual(second_result.response.say, "second")
+            self.assertEqual(provider.calls, 2)
+            api.close()
+
+    async def test_cancel_all_during_settle_recheck_drops_pending(self):
+        """cancel(all) 在二次裁决期间到达时丢弃批次，不产生新回合。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = FirstEffectThenSecond()
+            h = await build_scenario(provider, save_dir=directory)
+            api = h.pipeline.make_api()
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            recheck_entered = asyncio.Event()
+            release_recheck = asyncio.Event()
+            dropped = []
+            h.events.on_event(ActivationDropped, dropped.append)
+
+            async def block(node, effect):
+                """在目标角色里阻塞效果投递。"""
+                entered.set()
+                await release.wait()
+                return EffectResult(False, "released")
+
+            async def strategy(context):
+                """recheck 时阻塞，用于放大取消竞态窗口。"""
+                if context.recheck:
+                    recheck_entered.set()
+                    await release_recheck.wait()
+                return ActivationDecision(True, reason="test")
+
+            api.register_effect("block", block, declarable=True)
+            h.pipeline.set_default_activation_strategy(strategy)
+
+            first = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "go"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
+            second = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "soft"},
+                    source_id="world",
+                    message_role="system",
+                )
+            )
+            await asyncio.sleep(0.05)
+            release.set()
+            await asyncio.wait_for(recheck_entered.wait(), timeout=1.0)
+
+            await h.pipeline.cancel_role("blacksmith", "user_cancel")
+            release_recheck.set()
+
+            first_result = await asyncio.wait_for(first, timeout=1.0)
+            self.assertEqual(first_result.response.say, "first")
+            self.assertIsNone(
+                await asyncio.wait_for(second, timeout=1.0)
+            )
+            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=1.0)
+            self.assertEqual(provider.calls, 1)
+            self.assertEqual([event.reason for event in dropped], ["all"])
+            api.close()
+
+    async def test_abort_during_settle_recheck_preserves_pending(self):
+        """abort 在二次裁决期间到达时保留批次，但不会立即出票。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = FirstEffectThenSecond()
+            h = await build_scenario(provider, save_dir=directory)
+            api = h.pipeline.make_api()
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            recheck_entered = asyncio.Event()
+            release_recheck = asyncio.Event()
+
+            async def block(node, effect):
+                """在目标角色里阻塞效果投递。"""
+                entered.set()
+                await release.wait()
+                return EffectResult(False, "released")
+
+            async def strategy(context):
+                """recheck 时阻塞，用于放大取消竞态窗口。"""
+                if context.recheck:
+                    recheck_entered.set()
+                    await release_recheck.wait()
+                return ActivationDecision(True, reason="test")
+
+            api.register_effect("block", block, declarable=True)
+            h.pipeline.set_default_activation_strategy(strategy)
+
+            first = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "go"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
+            second = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "soft"},
+                    source_id="world",
+                    message_role="system",
+                )
+            )
+            await asyncio.sleep(0.05)
+            release.set()
+            await asyncio.wait_for(recheck_entered.wait(), timeout=1.0)
+
+            self.assertEqual(
+                await h.pipeline.abort_turn("blacksmith"), TurnAbortOutcome.NO_TURN
+            )
+            release_recheck.set()
+
+            first_result = await asyncio.wait_for(first, timeout=1.0)
+            self.assertEqual(first_result.response.say, "first")
+            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=1.0)
+            node = h.pipeline.runtime.get_role_runtime("blacksmith")
+            self.assertIsNotNone(node.pending)
+            self.assertFalse(second.done())
+            self.assertEqual(provider.calls, 1)
+
+            await h.pipeline.cancel_role("blacksmith", "cleanup")
+            self.assertIsNone(
+                await asyncio.wait_for(second, timeout=1.0)
+            )
+            api.close()
+
+    async def test_abort_preserves_hard_pending_until_next_input(self):
+        """abort 保留硬 pending；空闲时新输入与它合并成一个必跑回合。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = RuntimeIntegrityGatedSpeak()
+            h = await build_scenario(provider, save_dir=directory)
+
+            first = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "first"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            for _ in range(200):
+                if provider.calls >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            required = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "must"},
+                    source_id="player",
+                    message_role="user",
+                    activation=Activation.FORCE,
+                )
+            )
+            await asyncio.sleep(0.05)
+
+            self.assertEqual(
+                await h.pipeline.abort_turn("blacksmith"),
+                TurnAbortOutcome.ABORTED,
+            )
+            self.assertIsNone(await asyncio.wait_for(first, timeout=1.0))
+            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=1.0)
+
+            node = h.pipeline.runtime.get_role_runtime("blacksmith")
+            self.assertIsNotNone(node.pending)
+            self.assertTrue(node.pending.required)
+            self.assertFalse(required.done())
+            self.assertEqual(provider.calls, 1)
+
+            provider.gate.set()
+            merged = await h.pipeline.perceive_role(
+                "blacksmith",
+                {"text": "next"},
+                source_id="player",
+                message_role="user",
+            )
+            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=1.0)
+            self.assertIsNotNone(merged)
+            self.assertIs(
+                await asyncio.wait_for(required, timeout=1.0), merged
+            )
+            self.assertEqual(provider.calls, 2)
+
     async def test_custom_observation_handler_participates_in_watermark_merge(self):
         """自定义 effect 写入观察后也带知识水位，当前回合看到时 pending 合并。"""
         with tempfile.TemporaryDirectory() as directory:
@@ -679,6 +1025,104 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
             )
             api.close()
 
+    async def test_force_preempt_interrupts_running_turn(self):
+        """FORCE+preempt 在提交点前中止当前 Turn，必跑工作随后执行。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = RuntimeIntegrityGatedSpeak()
+            h = await build_scenario(provider, save_dir=directory)
+            too_late = []
+            h.events.on_event(CancelTooLate, too_late.append)
+
+            first = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "first"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            for _ in range(200):
+                if provider.calls >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(provider.calls, 1)
+            urgent = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "urgent"},
+                    source_id="player",
+                    message_role="user",
+                    activation=Activation.FORCE,
+                    preempt=True,
+                )
+            )
+            await asyncio.sleep(0.05)
+            provider.gate.set()
+
+            self.assertIsNone(await asyncio.wait_for(first, timeout=2.0))
+            urgent_result = await asyncio.wait_for(urgent, timeout=2.0)
+            await h.pipeline.wait_idle()
+
+            self.assertIsNotNone(urgent_result)
+            self.assertEqual(provider.calls, 2)
+            self.assertEqual(too_late, [])
+            contents = [
+                entry.payload.get("text")
+                for entry in h.pipeline.get_role_history("blacksmith")
+            ]
+            self.assertIn("urgent", contents)
+
+    async def test_force_preempt_after_commit_reports_too_late(self):
+        """提交点后的抢占只报告 too_late，不伪装已打断。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = FirstEffectThenSecond()
+            h = await build_scenario(provider, save_dir=directory)
+            entered = asyncio.Event()
+            gate = asyncio.Event()
+            api = h.pipeline.make_api()
+
+            async def block(node, effect):
+                """在目标角色里阻塞效果投递。"""
+                entered.set()
+                await gate.wait()
+                return EffectResult(False, "released")
+
+            api.register_effect("block", block, declarable=True)
+            too_late = []
+            h.events.on_event(CancelTooLate, too_late.append)
+
+            first = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "go"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
+            second = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "again"},
+                    source_id="player",
+                    message_role="user",
+                    activation=Activation.FORCE,
+                    preempt=True,
+                )
+            )
+            await asyncio.sleep(0.05)
+            self.assertEqual(provider.calls, 1)
+
+            gate.set()
+            first_result, second_result = await asyncio.gather(first, second)
+            await h.pipeline.wait_idle()
+
+            self.assertEqual(first_result.response.say, "first")
+            self.assertEqual(second_result.response.say, "second")
+            self.assertEqual(len(too_late), 1)
+            self.assertEqual(too_late[0].reason, "too_late")
+            api.close()
+
     async def test_self_target_effect_is_rejected(self):
         """角色不能把 effect 发给自己；该效果被拒绝且不影响回合提交。"""
         class SelfEffectSpeak:
@@ -792,7 +1236,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                     {"text": "second"},
                     source_id="player",
                     message_role="user",
-                    strength=ActivationStrength.QUEUED,
+                    activation=Activation.FORCE,
                 )
             )
             await asyncio.sleep(0.05)
@@ -1050,7 +1494,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                     {"text": "second"},
                     source_id="player",
                     message_role="user",
-                    strength=ActivationStrength.QUEUED,
+                    activation=Activation.FORCE,
                 )
             )
             await asyncio.sleep(0.1)
@@ -3177,13 +3621,13 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                         "data": {"text": "recover"},
                         "message_role": "system",
                         "activation": "auto",
-                        "strength": "defer",
+                        "preempt": False,
                         "reason": "",
                         "meta": {},
                         "idempotency_key": "",
                     },
                     "observation_seq": 0,
-                    "strength": "defer",
+                    "required": False,
                 },
             )
             provider = CountingSpeak()
@@ -3402,13 +3846,13 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                         "data": {"text": "multi"},
                         "message_role": "system",
                         "activation": "auto",
-                        "strength": "defer",
+                        "preempt": False,
                         "reason": "",
                         "meta": {},
                         "idempotency_key": "",
                     },
                     "observation_seq": 0,
-                    "strength": "defer",
+                    "required": False,
                 },
             )
             for step in range(2):
@@ -3450,13 +3894,13 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                         "data": {"text": "resume"},
                         "message_role": "system",
                         "activation": "auto",
-                        "strength": "defer",
+                        "preempt": False,
                         "reason": "",
                         "meta": {},
                         "idempotency_key": "",
                     },
                     "observation_seq": 0,
-                    "strength": "defer",
+                    "required": False,
                     "reason": "startup_reconcile",
                 },
             )
@@ -3492,13 +3936,13 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                         "data": {"text": "cached"},
                         "message_role": "system",
                         "activation": "auto",
-                        "strength": "defer",
+                        "preempt": False,
                         "reason": "",
                         "meta": {},
                         "idempotency_key": "",
                     },
                     "observation_seq": 0,
-                    "strength": "defer",
+                    "required": False,
                     "meta": {},
                 },
             )
@@ -3554,13 +3998,13 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                     "data": {"text": "resume"},
                     "message_role": "system",
                     "activation": "auto",
-                    "strength": "defer",
+                    "preempt": False,
                     "reason": "",
                     "meta": {},
                     "idempotency_key": "",
                 },
                 "observation_seq": 0,
-                "strength": "defer",
+                "required": False,
             },
         )
         self.assertIn("npc", fold_restart_intents(store.read()))
@@ -3587,7 +4031,7 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 "data": {"text": "canceled"},
                 "message_role": "system",
                 "activation": "auto",
-                "strength": "defer",
+                "preempt": False,
                 "reason": "",
                 "meta": {},
                 "idempotency_key": "",
@@ -3600,7 +4044,7 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                     "ticket_id": "blacksmith:old",
                     "trigger": trigger,
                     "observation_seq": 0,
-                    "strength": "defer",
+                    "required": False,
                 },
             )
             h.store.append(
@@ -3665,7 +4109,7 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_pending_intent_survives_restart(self):
-        """忙时 pending 批次写入记录，重启后按默认策略重开。"""
+        """忙时 pending 批次写入记录，重启后恢复为 pending 但不自动出票。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(CountingSpeak(), save_dir=directory)
             await h.pipeline.close()
@@ -3676,7 +4120,7 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 "data": {"text": "pending"},
                 "message_role": "system",
                 "activation": "auto",
-                "strength": "defer",
+                "preempt": False,
                 "reason": "",
                 "meta": {},
                 "idempotency_key": "pending-1",
@@ -3688,7 +4132,6 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                     "trigger": trigger,
                     "observation_seq": 0,
                     "required": False,
-                    "strength": "defer",
                     "enqueued_at": 0.0,
                     "reason": "deferred",
                     "idempotency_key": "pending-1",
@@ -3697,14 +4140,22 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
             provider = CountingSpeak()
             h2 = await build_scenario(provider, save_dir=directory)
             await asyncio.wait_for(h2.pipeline.wait_idle(), timeout=2.0)
-            self.assertEqual(provider.calls, 1)
+            self.assertEqual(provider.calls, 0)
             self.assertEqual(
                 [turn.status for turn in h2.pipeline.recovery_report.turns],
                 ["pending"],
             )
+            runtime = h2.pipeline.runtime.get_role_runtime("blacksmith")
+            self.assertIsNotNone(runtime.pending)
+            result = await h2.pipeline.perceive_role(
+                "blacksmith", {"text": "next"}, source_id="player"
+            )
+            await asyncio.wait_for(h2.pipeline.wait_idle(), timeout=2.0)
+            self.assertEqual(provider.calls, 1)
+            self.assertIsNotNone(result)
 
     async def test_pending_is_reported_alongside_postcommit_turn(self):
-        """提交后残留 Turn 与 pending 同时存在时，pending 仍会重开。"""
+        """提交后残留 Turn 与 pending 同时存在时，pending 只报告不自动出票。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(CountingSpeak(), save_dir=directory)
             await h.pipeline.close()
@@ -3715,7 +4166,7 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 "data": {"text": "finished"},
                 "message_role": "system",
                 "activation": "auto",
-                "strength": "defer",
+                "preempt": False,
                 "reason": "",
                 "meta": {},
                 "idempotency_key": "finished-1",
@@ -3735,7 +4186,7 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                             "turn_seq": 1,
                             "trigger": finished_trigger,
                             "observation_seq": 0,
-                            "strength": "defer",
+                            "required": False,
                             "meta": {},
                         },
                     ),
@@ -3755,7 +4206,6 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                             "trigger": pending_trigger,
                             "observation_seq": 0,
                             "required": False,
-                            "strength": "defer",
                             "enqueued_at": 0.0,
                             "reason": "deferred",
                             "idempotency_key": "pending-after-commit",
@@ -3766,7 +4216,9 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
             provider = CountingSpeak()
             h2 = await build_scenario(provider, save_dir=directory)
             await asyncio.wait_for(h2.pipeline.wait_idle(), timeout=2.0)
-            self.assertEqual(provider.calls, 1)
+            self.assertEqual(provider.calls, 0)
+            runtime = h2.pipeline.runtime.get_role_runtime("blacksmith")
+            self.assertIsNotNone(runtime.pending)
             statuses = {
                 turn.status for turn in h2.pipeline.recovery_report.turns
             }
@@ -3918,13 +4370,13 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                         "data": {"text": "meeting"},
                         "message_role": "system",
                         "activation": "auto",
-                        "strength": "defer",
+                        "preempt": False,
                         "reason": "",
                         "meta": {"meeting_id": "m-1"},
                         "idempotency_key": "",
                     },
                     "observation_seq": 0,
-                    "strength": "defer",
+                    "required": False,
                     "meta": {"meeting_id": "m-1"},
                 },
             )

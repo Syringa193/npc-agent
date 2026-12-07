@@ -84,8 +84,8 @@ class Activation(str, Enum):
     """输入激活三态：NEVER 只记录、AUTO 过闸门、FORCE 强制开工。
 
     NEVER 不调模型；AUTO 先过全局硬闸门，再执行角色级策略；FORCE 跳过激活策略。
-    该枚举只描述"要不要"；忙时"和当前 Turn 的关系"由 ActivationStrength 表达，
-    策略结果由 ActivationDecision 返回，不返回本枚举。
+    该枚举只回答"有没有工作"，不再表达忙时关系；只有 FORCE 可以另带
+    `Effect.preempt`，决定是否在提交点前中止当前 Turn。
     """
 
     NEVER = "never"
@@ -93,56 +93,21 @@ class Activation(str, Enum):
     FORCE = "force"
 
 
-class ActivationStrength(str, Enum):
-    """激活强度：新工作与当前 Turn/已有 pending 的关系。
-
-    DEFER 暂缓合并，可被水位或 settle 策略合并掉；QUEUED 必跑，等当前 Turn
-    settle 后出票；INTERRUPT 在提交点之前中止当前 Turn 再出票，提交点之后退化
-    为 QUEUED。强度不等于"要不要"；FORCE 仍由 Activation 三态表达。
-    """
-
-    DEFER = "defer"
-    QUEUED = "queued"
-    INTERRUPT = "interrupt"
-
-    @property
-    def required(self) -> bool:
-        """QUEUED/INTERRUPT 不允许被合并丢弃。"""
-        return self is not ActivationStrength.DEFER
-
-
-_STRENGTH_ORDER = {
-    ActivationStrength.DEFER: 0,
-    ActivationStrength.QUEUED: 1,
-    ActivationStrength.INTERRUPT: 2,
-}
-
-
-def max_strength(
-    left: ActivationStrength, right: ActivationStrength
-) -> ActivationStrength:
-    """返回两者中更强的激活强度。"""
-    return left if _STRENGTH_ORDER[left] >= _STRENGTH_ORDER[right] else right
-
-
 @dataclass(frozen=True)
 class ActivationDecision:
-    """一次激活裁决：是否开工与忙时采用什么强度。
+    """一次激活裁决：是否开工与可观测原因。
 
-    activate=False 只记录观察；activate=True 时正常出票。强度只决定新工作与
-    当前 Turn/已有 pending 的关系；数值阈值属于策略内部实现，不进入本裁决。
+    activate=False 只记录观察；activate=True 时按 AUTO 语义出票或进入软待定。
+    数值阈值属于策略内部实现，不进入本裁决；策略不能代替发送方承诺"必做"。
     """
 
     activate: bool
-    strength: ActivationStrength = ActivationStrength.DEFER
     reason: str = ""
 
     def __post_init__(self) -> None:
-        """校验固定结论、强度类型与原因类型。"""
+        """校验结论与原因类型。"""
         if not isinstance(self.activate, bool):
             raise TypeError("ActivationDecision.activate 必须是布尔值")
-        if not isinstance(self.strength, ActivationStrength):
-            raise TypeError("ActivationDecision.strength 必须是 ActivationStrength")
         if not isinstance(self.reason, str):
             raise TypeError("ActivationDecision.reason 必须是字符串")
 
@@ -150,14 +115,10 @@ class ActivationDecision:
 def merge_activation_decision(
     current: ActivationDecision, candidate: ActivationDecision
 ) -> ActivationDecision:
-    """合并两条裁决：否决优先，其次取更强强度，同强度优先保留带原因的一方。"""
+    """合并两条裁决：否决优先，其次优先保留带原因的一方。"""
     if not candidate.activate:
         return candidate
     if not current.activate:
-        return current
-    if _STRENGTH_ORDER[candidate.strength] > _STRENGTH_ORDER[current.strength]:
-        return candidate
-    if _STRENGTH_ORDER[current.strength] > _STRENGTH_ORDER[candidate.strength]:
         return current
     if candidate.reason:
         return candidate
@@ -173,8 +134,9 @@ class Effect:
 
     source_id 为空表示管理者/外部来源，否则是角色节点。activation 始终显式属于
     每条 effect；默认 NEVER 保证普通信息只记录，希望开工的投递必须显式设置
-    AUTO/FORCE。handler 只能请求或拒绝进入激活裁决，不能提升等级。message_role
-    由投递方声明呈现方式，目标 Role 不再推断信息类别。
+    AUTO/FORCE。preempt 只属于 FORCE，表示当前 Turn 在提交点前时是否中止它；
+    handler 只能请求或拒绝进入激活裁决，不能提升等级。message_role 由投递方
+    声明呈现方式，目标 Role 不再推断信息类别。
     """
 
     source_id: str
@@ -183,17 +145,19 @@ class Effect:
     data: dict[str, Any] = field(default_factory=dict)
     message_role: str = "system"
     activation: Activation = Activation.NEVER
-    strength: ActivationStrength = ActivationStrength.DEFER
+    preempt: bool = False
     reason: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
     idempotency_key: str = ""
 
     def __post_init__(self) -> None:
-        """校验三态、强度、呈现方式与幂等键。"""
+        """校验三态、抢占修饰、呈现方式与幂等键。"""
         if not isinstance(self.activation, Activation):
             raise TypeError("Effect.activation 必须是 Activation")
-        if not isinstance(self.strength, ActivationStrength):
-            raise TypeError("Effect.strength 必须是 ActivationStrength")
+        if not isinstance(self.preempt, bool):
+            raise TypeError("Effect.preempt 必须是布尔值")
+        if self.preempt and self.activation is not Activation.FORCE:
+            raise ValueError("Effect.preempt 仅允许与 FORCE 搭配")
         if self.message_role not in ("user", "system"):
             raise ValueError("Effect.message_role 必须是 user/system")
         if not isinstance(self.idempotency_key, str):
@@ -477,8 +441,8 @@ class AdmissionTicket:
 
     ticket_id 与 token.turn_id 共用字符串；trigger/meta 是开放工作载荷，
     observation_seq 是本票触发观察的历史记录序号，供上下文排除重复输入；
-    enqueued_at 使用单调时钟供 aging 按真实等待时间排序。票本身不是 Turn，
-    也没有 phase。
+    required 标记该票来自必跑工作；enqueued_at 使用单调时钟供 aging 按真实
+    等待时间排序。票本身不是 Turn，也没有 phase。
     """
 
     role_id: str
@@ -487,6 +451,7 @@ class AdmissionTicket:
     observation_seq: int = 0
     meta: dict[str, Any] = field(default_factory=dict)
     enqueued_at: float = field(default_factory=time.monotonic)
+    required: bool = False
 
     @property
     def ticket_id(self) -> str:
@@ -500,8 +465,9 @@ class PendingActivation:
 
     trigger 是最近一次触发（用于尾部渲染）；triggers 保留合并进来的全部触发。
     futures 是所有调用方的回执，出票时共享同一回合结果，丢弃时统一落 None。
-    required=True 的强度不允许被水位合并；observation_seq 取最大水位，
-    enqueued_at 取最早时间供 aging 使用。
+    required=True 表示必定运行（来自 FORCE）：即使已被刚结束的 Turn 看到也要
+    再跑一轮；required=False 是软待定，可被知识水位合并或按策略否决。
+    observation_seq 取最大水位，enqueued_at 取最早时间供 aging 使用。
     """
 
     trigger: Effect
@@ -512,7 +478,6 @@ class PendingActivation:
     enqueued_at: float = field(default_factory=time.monotonic)
     triggers: tuple[Effect, ...] = ()
     futures: list[asyncio.Future] = field(default_factory=list)
-    strength: ActivationStrength = ActivationStrength.DEFER
 
     def all_futures(self) -> list[asyncio.Future]:
         """返回全部需要落定的调用方回执副本。"""
@@ -589,7 +554,10 @@ class RecoveryAction(str, Enum):
 
 @dataclass(frozen=True)
 class IncompleteTurn:
-    """启动对账发现的一条不完整 Turn（或已发票未叫号意图）。"""
+    """启动对账发现的一条不完整 Turn（或已发票未叫号意图）。
+
+    required=True 表示该工作来自 FORCE，重启后必须继续；记录缺失该字段时按 False。
+    """
 
     role_id: str
     turn_id: str
@@ -598,7 +566,7 @@ class IncompleteTurn:
     trigger: Effect | None = None
     observation_seq: int = 0
     knowledge_upto: int = 0
-    strength: ActivationStrength = ActivationStrength.DEFER
+    required: bool = False
     committed: bool = False
     steps_committed: int = 0
     ticket_meta: dict[str, Any] = field(default_factory=dict)

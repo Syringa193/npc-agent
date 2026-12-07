@@ -4,7 +4,7 @@
 
 `npc-agent` 把游戏输入转换为节点 Effect，管理 NPC 的激活、排队、模型回合、角色间通信和游戏输出。核心只负责稳定机制，具体语义由插件、角色 Hooks 或扩展实现。
 
-- 当前版本：`0.90.0`
+- 当前版本：`0.91.0`
 - Python：`>= 3.10`
 - 核心依赖：无
 - 真实模型：通过 OpenAI 兼容 Provider 接入，支持能力声明与回退；密钥只读环境变量
@@ -145,7 +145,7 @@ flowchart TB
 | `RoleAgent` | Role 内部的回合引擎：上下文、模型、工具与结果路由 |
 | `Effect` | 外部输入与节点之间修改状态、交流或请求工作的唯一合同；禁止角色指向自己 |
 | `AdmissionTicket` | 准入账本发出的取餐票；此时还不是 Turn |
-| `PendingActivation` | 角色忙时持有的唯一暂缓激活意图 |
+| `PendingActivation` | 角色忙时持有的唯一工作意图批次（软待定 / 硬待定） |
 | `Turn` | Scheduler 叫号后创建的一次完整执行生命周期 |
 | `GameResponse` | Runtime 最终交给游戏的台词与已解析动作 |
 | `Tool` | 回合内调用的只读能力，不产生游戏副作用 |
@@ -162,13 +162,12 @@ flowchart TB
 | 状态 | 行为 |
 |---|---|
 | `NEVER` | 只记录观察，不开回合，不调用模型 |
-| `AUTO` | 经过全局硬闸门与角色级策略裁决 |
-| `FORCE` | 跳过激活策略；忙时按 `Effect.strength` 合并、排队或中止 |
+| `AUTO` | 经过全局硬闸门与角色级策略裁决；忙时进入软待定，settle 时再判 |
+| `FORCE` | 必须开工，跳过激活策略；忙时进入硬待定，`preempt=True` 才在提交点前中止当前 Turn |
 
-策略返回值不做三态：`ActivationDecision(activate, strength, reason)` 只包含
-是否开工与忙时强度两个固定结论，不兼容整数或其他隐式默认。`strength` 为
-`DEFER` / `QUEUED` / `INTERRUPT`；阈值策略可以在内部评分，但分数不会进入
-runtime 或插件 API。
+策略返回值不做三态：`ActivationDecision(activate, reason)` 只包含是否开工与
+可观测原因，不携带强度，也不能代替发送方承诺“必做”。策略可以内部评分，但分数
+不会进入 runtime 或插件 API。需要必做时发送方显式使用 `FORCE`。
 
 默认策略由 `install_activation(api)` 绑定到所有未覆盖角色；需要单独修改某个
 角色时使用 `api.set_role_activation_strategy(role_id, strategy)`，传 `None`
@@ -222,7 +221,7 @@ Effect Handler：先记录观察，再返回是否请求工作
     ↓
 NEVER / AUTO / FORCE 激活裁决
     ↓
-忙时按 strength 合并/排队/中止，或直接发票
+忙时 AUTO 进入软待定，FORCE 进入硬待定；preempt 可中止活跃 Turn
     ↓
 AdmissionTicket 进入 Scheduler
     ↓
@@ -426,9 +425,9 @@ def setup(api):
     api.register_effect("my_effect", my_handler)
 ```
 
-激活策略返回 `ActivationDecision(activate, strength, reason)`；`activate` 决定是否
-开工，忙节点上 `DEFER` 合并、`QUEUED` 排队、`INTERRUPT` 在提交点前中止当前 Turn。
-固定规则直接返回这两个结论；需要评分时使用 `conversation/activation/` 的
+激活策略返回 `ActivationDecision(activate, reason)`；`activate` 决定是否开工。
+忙节点上 `AUTO` 进入软待定，`FORCE` 进入硬待定，`FORCE+preempt=True` 在提交点前
+中止当前 Turn。固定规则直接返回这个结论；需要评分时使用 `conversation/activation/` 的
 `threshold_activation`，分数只在策略内部计算。默认环境策略也位于该目录，也可以通过
 `install_activation(api, strategy=...)` 注入自定义策略。单个角色可用
 `api.set_role_activation_strategy(role_id, strategy)` 覆盖默认策略，
@@ -556,7 +555,7 @@ python -m tests.scenarios.run_all
 
 当前离线基线（全量回归通过）：
 
-- 全量套件：392 项（功能测试 + 场景验收）；
+- 全量套件：401 项（功能测试 + 场景验收）；
 - 业务场景脚本：12 个（12/12 通过）；
 - Studio 测试：46 项。
 

@@ -120,7 +120,7 @@ class PluginAPI:
         )
 
     def register_activation_policy(self, policy: ActivationStrategy) -> None:
-        """注册全局激活策略（S1，所有角色共享）；策略返回 activate 与强度决策。"""
+        """注册全局激活策略（S1，所有角色共享）；策略返回 activate 与原因。"""
         self._track(self._activation.register_global_policy(policy))
 
     def set_default_activation_strategy(

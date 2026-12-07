@@ -44,7 +44,6 @@ from conversation.runtime import SingleRuntime
 from conversation.types import (
     Activation,
     ActivationStrategy,
-    ActivationStrength,
     Effect,
     EffectReceipt,
     EventStream,
@@ -286,7 +285,7 @@ class Pipeline:
         source_id: str | None = None,
         message_role: str = "system",
         activation: Activation = Activation.AUTO,
-        strength: ActivationStrength = ActivationStrength.DEFER,
+        preempt: bool = False,
         meta: dict | None = None,
         idempotency_key: str = "",
     ) -> TurnResult | None:
@@ -297,7 +296,7 @@ class Pipeline:
             source_id=source_id,
             message_role=message_role,
             activation=activation,
-            strength=strength,
+            preempt=preempt,
             meta=meta,
             idempotency_key=idempotency_key,
         )

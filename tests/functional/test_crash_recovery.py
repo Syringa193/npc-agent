@@ -247,7 +247,7 @@ class CrashRecoveryTest(unittest.IsolatedAsyncioTestCase):
                     "generation": token.generation,
                     "trigger": trigger,
                     "observation_seq": 0,
-                    "strength": "queued",
+                    "required": True,
                     "meta": {},
                 },
             )

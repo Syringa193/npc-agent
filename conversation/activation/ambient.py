@@ -1,8 +1,8 @@
-"""默认环境激活策略：显著度阈值、提交冷却与 urgent 必排队。
+"""默认环境激活策略：显著度阈值、提交冷却与 urgent 直通。
 
 策略只依据触发载荷和角色开放配置决定激活；冷却状态属于本策略自己的构造
 实例，由安装方在 HistoryCommitted / RoleClosed 上维护。显著度只在策略内部
-参与阈值判断，对外仍返回 activate 与固定强度。
+参与阈值判断，对外仍返回 activate 与原因；策略不能承诺"必做"。
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from conversation.types import (
     ActivationContext,
     ActivationDecision,
     ActivationStrategy,
-    ActivationStrength,
     Effect,
 )
 
@@ -73,7 +72,7 @@ class _ActivationTracker:
 
 
 def _is_urgent(effect: Effect) -> bool:
-    """仅显式布尔 True 视为紧急，避免字符串 `false` 意外强制排队。"""
+    """仅显式布尔 True 视为紧急，避免字符串 `false` 意外激活。"""
     return effect.meta.get("urgent") is True or effect.data.get("urgent") is True
 
 
@@ -91,9 +90,7 @@ def ambient_activation(
         if trigger.activation is Activation.NEVER:
             return ActivationDecision(False, reason="activation_never")
         if _is_urgent(trigger):
-            return ActivationDecision(
-                True, strength=ActivationStrength.QUEUED, reason="urgent"
-            )
+            return ActivationDecision(True, reason="urgent")
         plugin_config = context.role.configs.get("plugin", {})
         config = (
             plugin_config.get("activation")

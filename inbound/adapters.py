@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from conversation.types import Activation, ActivationStrength, Effect
+from conversation.types import Activation, Effect
 
 from .groups import GroupRouter
 
@@ -19,8 +19,9 @@ class EngineEvent:
     """游戏侧原始事件的中性信封，默认 NEVER，只记录不激活。
 
     audience 是组/区域/角色提示，由游戏 resolver 解释；需要角色回应时必须显式
-    选择 AUTO/FORCE，环境广播不能借默认值意外消耗模型 token。message_role 由
-    游戏声明输入呈现方式，不参与激活裁决。
+    选择 AUTO/FORCE，环境广播不能借默认值意外消耗模型 token。preempt 只对
+    FORCE 有效，表示当前回合在提交点前时是否中止它。message_role 由游戏声明
+    输入呈现方式，不参与激活裁决。
     """
 
     source_id: str = "game"
@@ -28,6 +29,7 @@ class EngineEvent:
     audience: str | None = None
     message_role: str = "system"
     activation: Activation = Activation.NEVER
+    preempt: bool = False
     meta: dict[str, Any] = field(default_factory=dict)
 
 
@@ -58,14 +60,15 @@ def direct_event(
     source_id: str = "game",
     message_role: str = "user",
     activation: Activation = Activation.FORCE,
-    strength: ActivationStrength = ActivationStrength.QUEUED,
+    preempt: bool = False,
     meta: dict[str, Any] | None = None,
     idempotency_key: str = "",
 ) -> Effect:
     """把直接指向角色的开放信号适配成默认 FORCE 的 perceive Effect。
 
-    明确点名角色视为要求回应，因此跳过激活闸门与忙时暂缓；环境信息应使用
-    EngineEvent 并显式选择 AUTO/NEVER，不能复用直接对话的强制语义。
+    明确点名角色视为要求回应，因此跳过激活闸门并等待当前回合收尾；需要立即
+    打断时显式传 preempt=True。环境信息应使用 EngineEvent 并显式选择
+    AUTO/NEVER，不能复用直接对话的强制语义。
     """
     history_meta = {
         "event_kind": "message",
@@ -83,7 +86,7 @@ def direct_event(
         data=dict(payload),
         message_role=message_role,
         activation=activation,
-        strength=strength,
+        preempt=preempt,
         meta=history_meta,
         idempotency_key=idempotency_key,
     )
@@ -128,6 +131,7 @@ class BroadcastAdapter:
                     kind="perceive",
                     data=dict(event.payload),
                     activation=event.activation,
+                    preempt=event.preempt,
                     message_role=event.message_role,
                     meta=dict(history_meta),
                 )
