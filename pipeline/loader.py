@@ -27,15 +27,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from conversation.plugins.api import PluginAPI
-from conversation.role.hooks.api import RoleHookAPI
 from conversation.role.store.json_file import atomic_write_json, read_json
-from interfaces.api import InterfaceAPI
 
 log = logging.getLogger(__name__)
 
-_KINDS = frozenset({"surface", "role", "interface"})
-_PLUGIN_KINDS = _KINDS
+_PLUGIN_KINDS = frozenset({"surface", "role", "interface"})
 _VERSION_RE = re.compile(r"\d+")
 
 
@@ -83,6 +79,7 @@ class PluginLoader:
         self._interface_api_factory = interface_api_factory
         self._plugins: dict[str, LoadedPlugin] = {}
         self._known_paths: dict[str, Path] = {}
+        self._configs: dict[str, Any] = {}
         self._disabled: set[str] = {
             name for name in disabled if isinstance(name, str) and name
         }
@@ -202,6 +199,7 @@ class PluginLoader:
                 api=api,
             )
             self._known_paths[manifest.name] = path
+            self._configs[manifest.name] = config
             loaded += 1
         return loaded
 
@@ -231,7 +229,9 @@ class PluginLoader:
             if path is None:
                 return False
             self._disabled.discard(name)
-            success = self.load_files([path]) == 1
+            success = self.load_files(
+                [path], config=self._configs.get(name)
+            ) == 1
             if not success:
                 self._disabled.add(name)
             self._persist_state()
@@ -251,7 +251,9 @@ class PluginLoader:
         path = plugin.path
         self._deactivate(plugin)
         self._plugins.pop(name, None)
-        return self.load_files([path]) == 1
+        return self.load_files(
+            [path], config=self._configs.get(name)
+        ) == 1
 
     def close(self) -> None:
         """逆序 teardown 并撤销每个插件的注册，不删除启停状态。"""
@@ -403,7 +405,7 @@ def _host_version() -> str:
     try:
         return importlib.metadata.version("npc-agent")
     except importlib.metadata.PackageNotFoundError:
-        return "0.86.1"
+        return "0.90.0"
 
 
 def _version_tuple(value: str) -> tuple[int, ...]:

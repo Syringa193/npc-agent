@@ -3646,7 +3646,12 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                     message_role="user",
                 )
             )
-            await asyncio.sleep(0.05)
+            # 等上下文版本在模型请求前被抓取，避免用固定 sleep 竞速。
+            deadline = asyncio.get_running_loop().time() + 1.0
+            while provider.calls == 0:
+                if asyncio.get_running_loop().time() >= deadline:
+                    self.fail("provider 未被调用")
+                await asyncio.sleep(0.01)
             revision["value"] = 1
             provider.gate.set()
             self.assertIsNone(await asyncio.wait_for(running, timeout=2.0))

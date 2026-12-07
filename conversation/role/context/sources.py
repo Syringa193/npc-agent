@@ -194,7 +194,9 @@ class DialogueHistory:
                 )
             ),
         )
-        return render_dialogue_history(role.history_snapshot(), limit)
+        if limit <= 0:
+            return []
+        return render_dialogue_history(role.history_snapshot(limit), limit)
 
 
 class GameViewContributor:

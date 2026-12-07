@@ -1410,3 +1410,33 @@ class PluginLoaderLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 ["setup v1", "teardown v1", "setup v2"],
             )
             loader.close()
+
+    def test_reload_and_reenable_keep_configure_payload(self):
+        """热重载与重新启用都沿用加载时的 configure 配置。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "configure.txt"
+            plugin = root / "configured.py"
+            plugin.write_text(
+                "from pathlib import Path\n"
+                f"LOG = Path({str(log)!r})\n"
+                "PLUGIN_MANIFEST = {'name': 'configured'}\n"
+                "def configure(config):\n"
+                "    with LOG.open('a', encoding='utf-8') as handle:\n"
+                "        handle.write(f\"configure {config['tag']}\\n\")\n"
+                "def setup(api):\n"
+                "    pass\n",
+                encoding="utf-8",
+            )
+            loader = self._loader(root)
+            self.assertEqual(
+                loader.load_file(plugin, config={"tag": "v1"}), 1
+            )
+            self.assertTrue(loader.reload("configured"))
+            self.assertTrue(loader.set_enabled("configured", False))
+            self.assertTrue(loader.set_enabled("configured", True))
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                ["configure v1", "configure v1", "configure v1"],
+            )
+            loader.close()

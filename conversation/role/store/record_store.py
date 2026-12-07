@@ -221,6 +221,8 @@ class JsonRecordStore:
             self._offsets = entries
             self._indexed_size = final_size
             self._signature = self._file_signature()
+            # 索引可能来自另一个追加者；签名已刷新，旧缓存必须重新加载。
+            self._cache = None
             return True
         except (OSError, ValueError, json.JSONDecodeError):
             return False

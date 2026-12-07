@@ -1131,6 +1131,33 @@ class ContextOrderTest(unittest.TestCase):
         )
         self.assertEqual(build.trigger, (Message("user", "三"),))
 
+    def test_history_window_applies_after_trigger_exclusion(self):
+        """窗口下推后仍按“排除触发再取最近 N 条”的语义组装历史。"""
+        history = tuple(
+            HistoryEntry("observation", {"text": text}, seq=index)
+            for index, text in enumerate(("一", "二", "三", "四"), start=1)
+        )
+        builder = ContextBuilder()
+        builder.register(DialogueHistory())
+        role = self._Role(history)
+        role.context_policy = ContextPolicy(
+            options={"history_window": 2}
+        )
+        build = builder.build(
+            role,
+            {"text": "四"},
+            "user",
+            history_exclude_seq=4,
+        )
+        self.assertEqual(
+            [
+                message.content.split("\n")[-1]
+                for block in build.blocks
+                for message in block.messages
+            ],
+            ["二", "三"],
+        )
+
 
 class RoleHistoryTest(unittest.IsolatedAsyncioTestCase):
     """历史条目类型与持久化。"""
@@ -2420,6 +2447,25 @@ class JsonRecordStoreTest(unittest.TestCase):
             self.assertEqual(second.seq, 2)
             self.assertEqual(
                 [record.seq for record in store.read()], [1, 2]
+            )
+
+    def test_tail_read_refresh_keeps_full_read_current(self):
+        """尾部读取刷新签名后，全量与按 kind 读取不能返回过期缓存。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.jsonl"
+            first = JsonRecordStore(path)
+            first.append("x", {"value": 1})
+            second = JsonRecordStore(path)
+            second.append("x", {"value": 2})
+            self.assertEqual(
+                [record.seq for record in first.read(after_seq=1)], [2]
+            )
+            self.assertEqual(
+                [record.data["value"] for record in first.read()], [1, 2]
+            )
+            self.assertEqual(
+                [record.data["value"] for record in first.read(kind="x")],
+                [1, 2],
             )
 
     def test_read_filters_limit_and_clear(self):

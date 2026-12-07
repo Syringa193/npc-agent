@@ -1,7 +1,7 @@
 # npc-agent 项目指南（v0.90.0）
 
 > 版本：**0.90.0** ｜ 基线日期：2026-12-07
-> 离线测试：**389 个（通过）** ｜ 场景：**12 个（12/12 通过）** ｜ Studio：**46 个（通过）**
+> 离线测试：**392 个（通过）** ｜ 场景：**12 个（12/12 通过）** ｜ Studio：**46 个（通过）**
 > 文档分工：本文件描述“现在是什么、怎么改”；`PLAN.md` 记录设计依据、
 > extension 判断、未排期路线和版本演进。两者冲突时以代码和本文件为准。
 
@@ -348,11 +348,12 @@ ToolGateway 使用内部能力，不 import conversation 实现。
   APPEND_ONLY / VOLATILE 四层；TRIGGER 是 `AssembledContext.trigger` 的尾部消息
   （由 `render_trigger` 生成），不是可注册的层级。层是稳定性契约而非消息角色；
   新增来源只能选择现有四层，不能跨层移动。
-- `ContextBuilder.compact` 是显式压缩相位；未注入 compactor 时不裁剪。策略只接收
-  `CompactionRequest(history, max_chars, options)`（唯一 APPEND_ONLY 块）并返回替换后的
-  历史元组，看不到 system、SLOW、VOLATILE 与 trigger。builder 计算“总预算 - 非历史层”
-  的历史预算；非历史层超预算直接失败。压缩是 prompt 视图操作，不修改 Role.history
-  或 Store。
+- `ContextBuilder.compact` 是显式压缩相位；字符预算下未注入 compactor 时不裁剪，
+  token 预算下总会按预算截断。策略接收
+  `CompactionRequest(history, max_chars, max_tokens, token_counter, options)`
+  （唯一 APPEND_ONLY 块）并返回替换后的历史元组，看不到 system、SLOW、VOLATILE 与
+  trigger。builder 计算“总预算 - 非历史层”的历史预算；非历史层超预算直接失败。
+  压缩是 prompt 视图操作，不修改 Role.history 或 Store。
   `AssembledContext(blocks, trigger)` 的 messages 由 blocks 顺序拼接并追加
   trigger 派生，避免消息与块两份状态不一致。每个 `ContextBlock` 带
   `TrustLevel`（system/game/agent/untrusted）；非 SYSTEM 来源由 builder 加
@@ -1255,9 +1256,10 @@ studio/                  独立项目工作台
   web/                   index.html / app.js / styles.css
   tests/                 项目、记录、运行时与 HTTP 服务回归
 
-tests/                   367 tests + 12 scenarios
-  functional/            7 个核心归属文件：architecture / contracts / runtime / role /
-                         agent / plugins / pipeline；meeting 扩展机制独立在 test_meeting.py
+tests/                   392 tests + 12 scenarios
+  functional/            11 个归属文件：architecture / contracts / runtime / role /
+                         agent / plugins / pipeline / meeting / crash_recovery /
+                         skills / proposals
   scenarios/             场景脚本 + 验收断言（run_all / village / director /
                          causal_propagation / memory / meeting / meeting_lab /
                          proactive / greyhaven / greyhaven_beacon_testimony /
@@ -1325,14 +1327,14 @@ Studio 是框架外的独立项目工作台，不修改对话核心。`StudioPro
 
 ## 10. 运行与验证
 
-functional 核心按 `architecture / contracts / runtime / role / agent / plugins / pipeline`
-七个归属文件组织，meeting 扩展机制单独放在 `test_meeting.py`；新增测试进入对应文件，
-不按插件、版本或单个方法新建模块。
+functional 测试按 `architecture / contracts / runtime / role / agent / plugins / pipeline`
+七个核心归属文件组织，另有 `meeting / crash_recovery / skills / proposals` 四个专项文件；
+新增测试进入对应文件，不按插件、版本或单个方法新建模块。
 共享替身放进 `tests/support/`；重复案例用 `subTest` 或参数表，竞态、回滚、补偿和
 关闭围栏等唯一回归保留独立方法。scenarios 继续承载完整业务路径，不拆成机制断言。
 
 ```bash
-python -m tests                                        # 全部 367（functional + scenarios）
+python -m tests                                        # 全部 392（functional + scenarios）
 python -m unittest discover -s tests -t .              # 同上
 python -m unittest discover -s tests/functional -t .   # 仅机制/功能测试
 python -m unittest discover -s tests/scenarios -t .    # 仅场景验收
@@ -1352,7 +1354,7 @@ python -m tests.examples.demo --provider openai
 `tests/functional/test_architecture.py`。旧独立 RoleStore JSON 信封不再进入记录读取路径；
 demo 冒烟请使用新的 `--saves` 目录，避免旧运行产物干扰。
 
-### 10.1 十一个场景
+### 10.1 十二个场景
 
 | 场景 | 覆盖 |
 |---|---|
@@ -1367,6 +1369,7 @@ demo 冒烟请使用新的 `--saves` 目录，避免旧运行产物干扰。
 | `greyhaven_beacon_testimony` | 短故事：会议 / 私有证词 / 外界剪边 / 黎明公议 |
 | `greyhaven_chain` | 9 角色五幕游戏导演（主路径 + 关键分支） |
 | `greyhaven_save` | 组合存档（游戏状态 + 历史 + 测试用 MemoryStore） |
+| `capabilities` | 技能按需正文 / proposal 最终提交 |
 
 ### 10.2 灰港五幕验收
 
