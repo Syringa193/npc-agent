@@ -4,10 +4,10 @@
 
 `npc-agent` 把游戏输入转换为节点 Effect，管理 NPC 的激活、排队、模型回合、角色间通信和游戏输出。核心只负责稳定机制，具体语义由插件、角色 Hooks 或扩展实现。
 
-- 当前版本：`0.85.0`
+- 当前版本：`0.88.0`
 - Python：`>= 3.10`
 - 核心依赖：无
-- 真实模型：通过 OpenAI 兼容 Provider 接入，密钥只读环境变量
+- 真实模型：通过 OpenAI 兼容 Provider 接入，支持能力声明与回退；密钥只读环境变量
 
 ## 30 秒理解
 
@@ -150,7 +150,8 @@ flowchart TB
 | `GameResponse` | Runtime 最终交给游戏的台词与已解析动作 |
 | `Tool` | 回合内调用的只读能力，不产生游戏副作用 |
 | `Record` | `StoreProtocol` 中一条有序的权威事实 |
-| `HistoryEntry` | 从记录流重建的交互历史投影，`seq` 是全局记录序号 |
+| `HistoryEntry` | 写入时已渲染的角色视角历史（lane/text/trust），`seq` 是全局记录序号 |
+| `HistoryObservation` | 投递层的中性感知事件（event_kind/modality/relation），由 history 渲染成条目 |
 | `Message` | 发送给模型的请求消息，不等同于持久历史 |
 | `EventStream` | 实时观测已经发生的事实，不是控制协议 |
 
@@ -162,11 +163,12 @@ flowchart TB
 |---|---|
 | `NEVER` | 只记录观察，不开回合，不调用模型 |
 | `AUTO` | 经过全局硬闸门与角色级策略裁决 |
-| `FORCE` | 跳过激活策略，忙时直接按顶替处理 |
+| `FORCE` | 跳过激活策略；忙时按 `Effect.strength` 合并、排队或中止 |
 
-策略返回值不做三态：`ActivationDecision(activate, replace, reason)` 只包含
-是否开工与忙时是否直接顶替两个固定结论，不兼容整数或其他隐式默认。阈值策略
-可以在内部评分，但分数不会进入 runtime 或插件 API。
+策略返回值不做三态：`ActivationDecision(activate, strength, reason)` 只包含
+是否开工与忙时强度两个固定结论，不兼容整数或其他隐式默认。`strength` 为
+`DEFER` / `QUEUED` / `INTERRUPT`；阈值策略可以在内部评分，但分数不会进入
+runtime 或插件 API。
 
 默认策略由 `install_activation(api)` 绑定到所有未覆盖角色；需要单独修改某个
 角色时使用 `api.set_role_activation_strategy(role_id, strategy)`，传 `None`
@@ -177,7 +179,7 @@ flowchart TB
 - **Tool**：在 Turn 内向模型提供只读信息。
 - **Effect**：外部输入与节点之间改变状态、交流或请求工作的唯一合同。
 - **Action**：提交后要求游戏改变外部世界。
-- **Say**：最终交付给游戏的台词。
+- **Say**：每个已提交 step 交付给游戏的台词。
 
 ## 六条核心不变量
 
@@ -194,7 +196,7 @@ flowchart TB
 |---|---|---|---|
 | `STATIC` | 系统契约、世界观、persona、secrets、goals | system | 否 |
 | `SLOW` | 稳定摘要、长期关系概况 | system | 否 |
-| `APPEND_ONLY` | 交互历史 | user / assistant | 只允许这一层 |
+| `APPEND_ONLY` | 已渲染交互历史 | 由条目 lane 决定 | 只允许这一层 |
 | `VOLATILE` | 本轮检索、场景、关系、情绪、事实 | system | 否 |
 | `TRIGGER` | 当前输入与回应要求（尾部消息，不是 `StabilityTier`） | 由投递方 `message_role` 决定 | 否 |
 
@@ -220,7 +222,7 @@ Effect Handler：先记录观察，再返回是否请求工作
     ↓
 NEVER / AUTO / FORCE 激活裁决
     ↓
-忙时按 replace 暂缓或顶替，或直接发票
+忙时按 strength 合并/排队/中止，或直接发票
     ↓
 AdmissionTicket 进入 Scheduler
     ↓
@@ -228,27 +230,30 @@ AdmissionTicket 进入 Scheduler
     ↓
 BUILD：组装四层来源 + 尾部 trigger，只压缩 APPEND_ONLY 历史，记录 knowledge_upto
     ↓
-RoleAgent：Provider → ResponseParser → Tools → ResultRouter
+每个 step：RoleAgent（Provider → ResponseParser → ResultRouter）
     ↓
-PreparedTurn → S11 提交前策略 → generation 校验
+PreparedTurn → S11 提交前策略 → generation / revision 校验
     ↓
 READY：解析 actions / effects，发布 ResponseParsed
     ↓
-COMMIT：Role.apply_patch 原子提交 RolePatch
+COMMIT：Role.apply_patch 原子提交 RolePatch（含历史）
     ↓
-HistoryCommitted
+HistoryCommitted(step)
     ↓
-DELIVER：发送 Effect（wait=False）→ OutputGateway
+DELIVER：发送本步 Effect（wait=False）→ OutputGateway
     ↓
-TurnCompleted → TurnSettled
+执行本步 tool_calls；有工具则进入下一 step，否则结束
+    ↓
+TurnCompleted（聚合 steps）→ TurnSettled
     ↓
 RoleRuntime 结算 pending，再放行下一张票
 ```
 
 提交点是关键分界：
 
-- 提交前可以取消或顶替；
-- 提交后不可撤回，输出失败只能发布补偿事实；
+- 每个 step 提交前可以取消或中止；
+- 已提交 step 不可撤回，输出失败只能发布补偿事实；
+- 后续 step 失败不回滚已提交 step；
 - Turn settle 之前不会释放该角色的下一张票。
 
 ## 目录与职责
@@ -263,8 +268,8 @@ conversation/             对话核心
 │   ├── types.py          角色层共享数据合同与命令类型
 │   ├── agent/            固定 Agent 执行骨架
 │   ├── context/          上下文来源、压缩合同与可选压缩实现
-│   ├── provider/         OpenAI 形式 / 重试 / 模型路由
-│   ├── store/            记录存储；测试记忆示例在 tests/support
+│   ├── provider/         OpenAI 形式 / 重试 / 模型路由 / 能力裁剪 / 回退链
+│   ├── store/            记录存储
 │   └── hooks/            角色相位 Hooks
 ├── runtime/              准入、Turn、输出与只读投影
 ├── graph/                拓扑、纯通道边、路由、传播、私有子图
@@ -279,6 +284,9 @@ interfaces/               游戏边界插件 API
 inbound/                  输入端口、引擎事件与受众适配
 outbound/                 动作闸门与输出分发
 pipeline/                 组合根、游戏会话、适配器、预设、通道计划
+examples/lorebook/        外部记忆插件：BM25 / recall / contributor
+examples/skills/          外部技能插件：元数据索引 / read_skill / allowed-tools
+examples/proposals/       外部提议插件：proposal tools / 回合缓冲 / 最终提交
 studio/                   独立项目工作台与本地网页 UI
 tests/                    功能测试、场景、示例与内容资源
 ```
@@ -332,6 +340,7 @@ python -m studio serve my-npc-project
 然后访问终端显示的本地地址，默认绑定 `127.0.0.1:8765`。
 
 Studio 支持角色与场景编辑、场景运行、脚本回放、事件追踪、项目显式保存和状态导出；
+UI 快照与事件窗口会按敏感字段和已知秘密值脱敏，`export_state` 保留完整记录供恢复；
 未保存编辑会在顶栏标示，输出与事件只展示最近窗口。
 
 > Studio 没有鉴权，不应直接暴露到公网。
@@ -417,10 +426,10 @@ def setup(api):
     api.register_effect("my_effect", my_handler)
 ```
 
-激活策略返回 `ActivationDecision(activate, replace, reason)`；`activate` 决定是否
-开工，忙节点上 `replace=False` 暂缓、`replace=True` 顶替。固定规则直接返回这两个
-结论；需要评分时使用 `conversation/activation/` 的 `threshold_activation`，分数只在
-策略内部计算。默认环境策略也位于该目录，也可以通过
+激活策略返回 `ActivationDecision(activate, strength, reason)`；`activate` 决定是否
+开工，忙节点上 `DEFER` 合并、`QUEUED` 排队、`INTERRUPT` 在提交点前中止当前 Turn。
+固定规则直接返回这两个结论；需要评分时使用 `conversation/activation/` 的
+`threshold_activation`，分数只在策略内部计算。默认环境策略也位于该目录，也可以通过
 `install_activation(api, strategy=...)` 注入自定义策略。单个角色可用
 `api.set_role_activation_strategy(role_id, strategy)` 覆盖默认策略，
 `register_activation_policy` 则是所有角色共享的全局硬闸门。`Pipeline` 与
@@ -547,9 +556,9 @@ python -m tests.scenarios.run_all
 
 当前离线基线（全量回归通过）：
 
-- 全量套件：233 项（功能测试 + 场景验收）；
-- 业务场景脚本：11 个（11/11 通过）；
-- Studio 测试：31 项。
+- 全量套件：367 项（功能测试 + 场景验收）；
+- 业务场景脚本：12 个（12/12 通过）；
+- Studio 测试：46 项。
 
 场景覆盖村庄广播、多轮对话、因果传播、记忆、会议、主动型角色、灰港故事与组合存档。
 

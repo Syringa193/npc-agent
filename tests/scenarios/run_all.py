@@ -6,6 +6,7 @@ import sys
 import traceback
 
 from . import (
+    capabilities,
     director,
     greyhaven,
     greyhaven_beacon_testimony,
@@ -31,6 +32,7 @@ SCENARIOS = [
     ("灰港短故事《黎明前的证词》（会议 / 私有证词 / 外界剪边 / 黎明公议）", greyhaven_beacon_testimony.run),
     ("灰港五幕游戏导演（主路径 + 关键分支）", greyhaven_chain.run),
     ("灰港组合存档（游戏状态 + 历史 + 测试 MemoryStore）", greyhaven_save.run),
+    ("能力面（技能按需正文 / proposal 最终提交）", capabilities.run),
 ]
 
 

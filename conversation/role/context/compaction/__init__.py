@@ -8,6 +8,7 @@ from .compact import (
     compact_history,
 )
 from .strategy import MAX_TURNS_OPTION, compact_characters, compact_turns
+from .summarize import LLMSummaryCompactor
 from .validation import validate_compaction_result
 
 __all__ = [
@@ -15,6 +16,7 @@ __all__ = [
     "CompactionRequest",
     "CompactionStrategy",
     "ContextCompactionError",
+    "LLMSummaryCompactor",
     "MAX_TURNS_OPTION",
     "compact_characters",
     "compact_history",

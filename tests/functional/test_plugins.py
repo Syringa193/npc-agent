@@ -17,7 +17,7 @@ from conversation.scheduler import Scheduler, install_causal
 from conversation.scheduler.causal import CausalGuard, CausalRule
 from conversation.scheduler.priority import AgingRule
 from conversation.scheduler.serial import SerialRule
-from conversation.turn_events import TurnStarted
+from conversation.turn_events import TurnAborted, TurnStarted
 from conversation.types import (
     Activation,
     ActivationDecision,
@@ -229,9 +229,17 @@ class PropagationTest(unittest.IsolatedAsyncioTestCase):
             observations = [
                 entry.payload.get("text")
                 for entry in history
-                if entry.kind == "observation"
+                if entry.kind == "speech"
             ]
-            self.assertIn("elder对你说：话1", observations)
+            self.assertIn("你听到elder说：话1", observations)
+            self.assertTrue(
+                all(
+                    entry.lane == "user"
+                    for entry in history
+                    if entry.kind == "speech"
+                    and entry.relation == "observer"
+                )
+            )
             self.assertGreaterEqual(provider.calls, 2)
 
 
@@ -261,7 +269,7 @@ class PropagationTest(unittest.IsolatedAsyncioTestCase):
             observation = next(
                 entry
                 for entry in h.pipeline.get_role_history("blacksmith")
-                if entry.kind == "observation"
+                if entry.kind == "speech"
             )
             self.assertEqual(observation.payload["text"], "有人对你说：话1")
             self.assertIsNone(observation.source_id)
@@ -269,7 +277,7 @@ class PropagationTest(unittest.IsolatedAsyncioTestCase):
                 [
                     entry
                     for entry in h.pipeline.get_role_history("witness")
-                    if entry.kind == "observation"
+                    if entry.kind == "speech"
                 ],
                 [],
             )
@@ -582,7 +590,7 @@ class PriorityTest(unittest.IsolatedAsyncioTestCase):
     """普通输入与 aging 排序。"""
 
     async def test_perceive_meta_reaches_scheduler(self):
-        """perceive_role 的显式 meta 原样到达 AdmissionTicket。"""
+        """perceive_role 的显式 meta 到达 AdmissionTicket，并保留 trace。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(save_dir=directory)
             rule = CapturingRule()
@@ -594,7 +602,10 @@ class PriorityTest(unittest.IsolatedAsyncioTestCase):
                 message_role="user",
                 meta={"priority": 77, "depends_on": ["t0"]},
             )
-            self.assertEqual(rule.tickets[-1].meta, {"priority": 77, "depends_on": ["t0"]})
+            meta = rule.tickets[-1].meta
+            self.assertEqual(meta["priority"], 77)
+            self.assertEqual(meta["depends_on"], ["t0"])
+            self.assertTrue(meta["trace_id"].startswith("trace:"))
 
     async def test_aging_uses_each_PluginTicket_wait_and_caps_boost(self):
         """等待更久的低优先级请求可以反超，增益不超过 max_boost。"""
@@ -705,6 +716,103 @@ class PluginHostTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(hasattr(view, "deliver_effect"))
             self.assertFalse(hasattr(view, "cancel"))
 
+    async def test_barrier_timeout_releases_without_cancelling(self):
+        """下一轮屏障超时只放行，不取消仍在跑的 blocking 派生任务。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(_Speak(), save_dir=directory)
+            api = h.pipeline.make_api()
+            finished = asyncio.Event()
+
+            async def slow():
+                """超过屏障预算后才完成。"""
+                await asyncio.sleep(0.1)
+                finished.set()
+
+            task = api.spawn(slow(), blocks_next_turn=True)
+            released = await h.pipeline.runtime.plugins.wait_before_next_turn(
+                timeout=0.02
+            )
+            self.assertFalse(released)
+            self.assertFalse(task.done())
+            await asyncio.wait_for(task, 1)
+            self.assertTrue(finished.is_set())
+
+    async def test_route_middleware_invalid_return_is_isolated(self):
+        """中间件返回非 Effect 值按丢弃隔离，不冒泡到投递调用方。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(_Speak(), save_dir=directory)
+            api = h.pipeline.make_api()
+            api.register_route_middleware(lambda effect: {"not": "effect"})
+            receipt = await h.pipeline.deliver_effect(
+                Effect("", "blacksmith", "perceive", data={"text": "x"})
+            )
+            self.assertFalse(receipt.accepted)
+            self.assertEqual(receipt.reason, "route_middleware_invalid")
+
+    async def test_wildcard_permission_change_reaches_exact_edges(self):
+        """通配权限变化立即作用于无精确条目的精确边，过期放行不泄漏。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(_Speak(), save_dir=directory)
+            await h.pipeline.update_edge(
+                "blacksmith", "elder", {"can_activate": True, "visible": True}
+            )
+            h.pipeline.set_channel_permission(
+                "blacksmith", "*", {"can_activate": True, "visible": True}
+            )
+            h.pipeline.remove_channel_permission("blacksmith", "elder")
+            h.pipeline.set_channel_permission(
+                "blacksmith", "*", {"can_activate": False}
+            )
+            await h.pipeline.perceive_role(
+                "blacksmith",
+                {"text": "灯亮了"},
+                source_id="game",
+                activation=Activation.FORCE,
+            )
+            await h.pipeline.wait_idle()
+            elder_texts = [
+                entry.payload.get("text", "")
+                for entry in h.pipeline.get_role_history("elder")
+            ]
+            self.assertFalse(any("好" in text for text in elder_texts))
+
+    async def test_set_permission_revocation_cancels_running_work(self):
+        """运行期经 set_channel_permission 撤权同样触发撤票对账。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = PluginCountingProvider()
+            provider.gate.clear()
+            h = await build_scenario(provider, save_dir=directory)
+            aborted: list[str] = []
+            h.events.on_event(
+                TurnAborted, lambda event: aborted.append(event.role_id)
+            )
+            h.pipeline.set_channel_permission(
+                "blacksmith", "elder", {"can_activate": True}
+            )
+            task = asyncio.create_task(
+                h.pipeline.deliver_effect(
+                    Effect(
+                        "blacksmith",
+                        "elder",
+                        "perceive",
+                        data={"text": "干活"},
+                        activation=Activation.FORCE,
+                    )
+                )
+            )
+            for _ in range(100):
+                if provider.calls >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertGreaterEqual(provider.calls, 1)
+            h.pipeline.set_channel_permission(
+                "blacksmith", "elder", {"can_activate": False}
+            )
+            provider.gate.set()
+            await asyncio.wait_for(task, 1)
+            await h.pipeline.wait_idle()
+            self.assertIn("elder", aborted)
+
 
     async def test_decision_context_and_read_views_are_complete(self):
         """激活策略可读取角色与触发，插件可查询历史和角色游戏视图。"""
@@ -737,7 +845,7 @@ class PluginHostTest(unittest.IsolatedAsyncioTestCase):
                 [
                     entry.payload.get("text")
                     for entry in history
-                    if entry.kind == "observation"
+                    if entry.kind == "message"
                 ][-1],
                 "你好",
             )
@@ -767,7 +875,7 @@ class PluginHostTest(unittest.IsolatedAsyncioTestCase):
                     entry.kind
                     for entry in h.pipeline.get_role_history("blacksmith")
                 ],
-                ["observation"],
+                ["message"],
             )
             api.close()
 
@@ -842,6 +950,74 @@ class PluginHostTest(unittest.IsolatedAsyncioTestCase):
             await h.pipeline.close()
             self.assertTrue(task.cancelled())
             api.close()
+
+    def test_loader_routes_three_kinds_and_closes_in_reverse(self):
+        """按 PLUGIN_KIND 路由三层 API，teardown 与 API 关闭都逆序。"""
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "order.txt"
+            plugins = []
+            for kind in ("surface", "role", "interface"):
+                path = Path(directory) / f"{kind}_plugin.py"
+                path.write_text(
+                    "from pathlib import Path\n"
+                    f"LOG = Path({str(log)!r})\n"
+                    f"PLUGIN_KIND = {kind!r}\n"
+                    "def setup(api):\n"
+                    "    api.kind_seen = PLUGIN_KIND\n"
+                    "    with LOG.open('a', encoding='utf-8') as handle:\n"
+                    "        handle.write('setup ' + PLUGIN_KIND + '\\n')\n"
+                    "def teardown():\n"
+                    "    with LOG.open('a', encoding='utf-8') as handle:\n"
+                    "        handle.write('teardown ' + PLUGIN_KIND + '\\n')\n",
+                    encoding="utf-8",
+                )
+                plugins.append(path)
+
+            class API:
+                """记录关闭顺序的插件 API 替身。"""
+
+                def __init__(self, kind, closes):
+                    """绑定种类并初始化观测状态。"""
+                    self.kind = kind
+                    self.kind_seen = ""
+                    self.closed = False
+                    self._closes = closes
+
+                def close(self) -> None:
+                    """记录 API 已关闭。"""
+                    self.closed = True
+                    self._closes.append(self.kind)
+
+            closes = []
+            apis = {
+                kind: API(kind, closes)
+                for kind in ("surface", "role", "interface")
+            }
+            loader = PluginLoader(
+                api_factory=lambda: apis["surface"],
+                role_api_factory=lambda: apis["role"],
+                interface_api_factory=lambda: apis["interface"],
+            )
+            self.assertEqual(loader.load_files(plugins), 3)
+            self.assertEqual(
+                [apis[kind].kind_seen
+                 for kind in ("surface", "role", "interface")],
+                ["surface", "role", "interface"],
+            )
+            loader.close()
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [
+                    "setup surface",
+                    "setup role",
+                    "setup interface",
+                    "teardown interface",
+                    "teardown role",
+                    "teardown surface",
+                ],
+            )
+            self.assertEqual(closes, ["interface", "role", "surface"])
+            self.assertTrue(all(api.closed for api in apis.values()))
 
     def test_loader_registers_module_before_execution(self):
         """插件模块先进入 sys.modules，dataclass 等反射才能正常工作。"""
@@ -953,3 +1129,284 @@ class PluginHostTest(unittest.IsolatedAsyncioTestCase):
             schema["function"]["parameters"]["properties"]["steps"]["type"],
             "integer",
         )
+
+
+class PluginWorkTest(unittest.IsolatedAsyncioTestCase):
+    """派生工作的依赖、屏障、任务组与取消元数据。"""
+
+    async def test_dependencies_and_group_strategies(self):
+        """needs 等待依赖；all_settled 收异常，fail_fast 取消兄弟任务。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(PluginCountingProvider(), save_dir=directory)
+            api = h.pipeline.make_api()
+            gate = asyncio.Event()
+            order: list[str] = []
+
+            async def first():
+                """等待放行后记录顺序。"""
+                await gate.wait()
+                order.append("first")
+                return "first-result"
+
+            async def second():
+                """依赖完成后记录顺序。"""
+                order.append("second")
+                return "second-result"
+
+            dependency = api.spawn(first())
+            follower = api.spawn(second(), needs=(dependency,))
+            await asyncio.sleep(0)
+            self.assertFalse(follower.done())
+            gate.set()
+            self.assertEqual(await dependency, "first-result")
+            self.assertEqual(await follower, "second-result")
+            self.assertEqual(order, ["first", "second"])
+
+            async def boom():
+                """抛出一个可观察异常。"""
+                raise ValueError("boom")
+
+            async def ok():
+                """返回固定值。"""
+                return 7
+
+            settled = await api.spawn_group(
+                [boom(), ok()], strategy="all_settled"
+            )
+            self.assertIsInstance(settled[0], ValueError)
+            self.assertEqual(settled[1], 7)
+
+            sibling_started = asyncio.Event()
+
+            async def sibling():
+                """等待被 fail_fast 取消。"""
+                sibling_started.set()
+                await asyncio.Event().wait()
+
+            async def fail():
+                """等兄弟启动后失败。"""
+                await sibling_started.wait()
+                raise RuntimeError("fail-fast")
+
+            with self.assertRaises(RuntimeError):
+                await api.spawn_group(
+                    [sibling(), fail()], strategy="fail_fast"
+                )
+            await asyncio.sleep(0)
+            statuses = {
+                item["status"] for item in h.pipeline.runtime.plugins.work_snapshot()
+            }
+            self.assertIn("failed", statuses)
+            api.close()
+            await h.pipeline.close()
+
+    async def test_blocking_work_waits_before_next_turn(self):
+        """blocks_next_turn 的派生任务在 prepare 前阻塞下一次模型请求。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = PluginCountingProvider()
+            h = await build_scenario(provider, save_dir=directory)
+            api = h.pipeline.make_api()
+            gate = asyncio.Event()
+
+            async def settlement():
+                """模拟结算工作，等待测试放行。"""
+                await gate.wait()
+
+            api.spawn(settlement(), blocks_next_turn=True)
+            pending = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "开始"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            await asyncio.sleep(0.05)
+            self.assertEqual(provider.calls, 0)
+            gate.set()
+            result = await asyncio.wait_for(pending, timeout=2.0)
+            self.assertIsNotNone(result)
+            self.assertEqual(provider.calls, 1)
+            api.close()
+            await h.pipeline.close()
+
+    async def test_cancel_on_event_and_background_idle(self):
+        """cancel_on 在事件到达时撤销任务；background 不阻塞 wait_idle。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(PluginCountingProvider(), save_dir=directory)
+            api = h.pipeline.make_api()
+            started = asyncio.Event()
+
+            async def stale():
+                """等待回合完成事件撤销。"""
+                started.set()
+                await asyncio.Event().wait()
+
+            task = api.spawn(stale(), cancel_on="turn_completed")
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            result = await h.pipeline.perceive_role(
+                "blacksmith",
+                {"text": "结束"},
+                source_id="player",
+                message_role="user",
+            )
+            self.assertIsNotNone(result)
+            await asyncio.sleep(0.02)
+            self.assertTrue(task.cancelled())
+
+            background = api.spawn(
+                asyncio.Event().wait(), background=True
+            )
+            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=1.0)
+            self.assertFalse(background.done())
+            api.close()
+            await h.pipeline.close()
+            self.assertTrue(background.cancelled())
+
+    async def test_registration_conflict_keeps_first_plugin(self):
+        """同名注册点先注册者胜；关闭后可被下一个 API 占用。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(PluginCountingProvider(), save_dir=directory)
+            first = h.pipeline.make_api()
+            second = h.pipeline.make_api()
+            first.register_tool("shared_tool", lambda call, role_id: None)
+            second.register_tool("shared_tool", lambda call, role_id: None)
+            capabilities = h.pipeline.snapshot()["plugins"]
+            self.assertEqual(capabilities["registration_conflicts"], 1)
+            self.assertIn(
+                "shared_tool",
+                h.pipeline.runtime.plugins.tool_registry.names(),
+            )
+            first.close()
+            third = h.pipeline.make_api()
+            third.register_tool("shared_tool", lambda call, role_id: None)
+            self.assertIn(
+                "shared_tool",
+                h.pipeline.runtime.plugins.tool_registry.names(),
+            )
+            second.close()
+            third.close()
+            await h.pipeline.close()
+
+
+class PluginLoaderLifecycleTest(unittest.IsolatedAsyncioTestCase):
+    """manifest、启停持久化、热重载与同名冲突。"""
+
+    class API:
+        """记录关闭次数的插件 API 替身。"""
+
+        def __init__(self) -> None:
+            """初始化未关闭状态。"""
+            self.closed = 0
+
+        def close(self) -> None:
+            """记录关闭次数。"""
+            self.closed += 1
+
+    def _loader(self, directory: Path, state: Path | None = None):
+        """构造使用替身 API 的加载器。"""
+        return PluginLoader(
+            api_factory=self.API,
+            state_path=state or (directory / "plugin-state.json"),
+        )
+
+    def test_manifest_disable_persists_and_enable_reloads(self):
+        """禁用不 setup 且写入状态；新加载器按状态跳过，再启用可重新加载。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "lifecycle.txt"
+            plugin = root / "alpha.py"
+            plugin.write_text(
+                "from pathlib import Path\n"
+                f"LOG = Path({str(log)!r})\n"
+                "PLUGIN_MANIFEST = {'name': 'alpha', 'version': '1.0', "
+                "'kind': 'surface'}\n"
+                "def setup(api):\n"
+                "    with LOG.open('a', encoding='utf-8') as handle:\n"
+                "        handle.write('setup\\n')\n"
+                "def teardown():\n"
+                "    with LOG.open('a', encoding='utf-8') as handle:\n"
+                "        handle.write('teardown\\n')\n",
+                encoding="utf-8",
+            )
+            state = root / "plugins.json"
+            loader = self._loader(root, state)
+            self.assertEqual(loader.load_file(plugin), 1)
+            self.assertEqual(loader.loaded_names, ("alpha",))
+            self.assertTrue(loader.set_enabled("alpha", False))
+            self.assertEqual(loader.loaded_count, 0)
+            self.assertIn("teardown", log.read_text(encoding="utf-8"))
+            self.assertIn("alpha", state.read_text(encoding="utf-8"))
+            loader.close()
+
+            restored = self._loader(root, state)
+            self.assertEqual(restored.load_file(plugin), 0)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").count("setup"), 1
+            )
+            self.assertTrue(restored.set_enabled("alpha", True))
+            self.assertEqual(restored.loaded_count, 1)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").count("setup"), 2
+            )
+            restored.close()
+
+    def test_manifest_compatibility_and_name_conflict(self):
+        """版本不兼容跳过；同名插件先加载者胜。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            incompatible = root / "old.py"
+            incompatible.write_text(
+                "PLUGIN_MANIFEST = {'name': 'old', 'requires_host': '>=99.0'}\n"
+                "def setup(api):\n"
+                "    pass\n",
+                encoding="utf-8",
+            )
+            first = root / "first.py"
+            second = root / "second.py"
+            body = (
+                "PLUGIN_MANIFEST = {'name': 'same'}\n"
+                "def setup(api):\n"
+                "    pass\n"
+            )
+            first.write_text(body, encoding="utf-8")
+            second.write_text(body, encoding="utf-8")
+            loader = self._loader(root)
+            self.assertEqual(
+                loader.load_files([incompatible, first, second]), 1
+            )
+            self.assertEqual(loader.loaded_names, ("same",))
+            loader.close()
+
+    def test_reload_replaces_old_setup_and_module(self):
+        """热重载先 teardown 旧实例，再导入并 setup 新代码。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "reload.txt"
+            plugin = root / "reloadable.py"
+            template = (
+                "from pathlib import Path\n"
+                f"LOG = Path({str(log)!r})\n"
+                "PLUGIN_MANIFEST = {'name': 'reloadable'}\n"
+                "def setup(api):\n"
+                "    with LOG.open('a', encoding='utf-8') as handle:\n"
+                "        handle.write('setup {version}\\n')\n"
+                "def teardown():\n"
+                "    with LOG.open('a', encoding='utf-8') as handle:\n"
+                "        handle.write('teardown {version}\\n')\n"
+            )
+            plugin.write_text(
+                template.replace("{version}", "v1"), encoding="utf-8"
+            )
+            loader = self._loader(root)
+            self.assertEqual(loader.load_file(plugin), 1)
+            plugin.write_text(
+                template.replace("{version}", "v2"), encoding="utf-8"
+            )
+            self.assertTrue(loader.reload("reloadable"))
+            self.assertEqual(loader.loaded_count, 1)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                ["setup v1", "teardown v1", "setup v2"],
+            )
+            loader.close()

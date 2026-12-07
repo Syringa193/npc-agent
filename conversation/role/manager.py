@@ -2,11 +2,12 @@
 
 RoleStore 拥有角色记录的加载、重放与提交；Manager 只维护活动角色目录、调用
 Role 的字段事务并返回只读视图。card 与 history 固定，configs 是开放配置袋；
-关闭角色只释放活动对象，不额外落盘。
+关闭角色只释放活动对象并写一条派生检查点，不改变权威状态。
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -15,6 +16,7 @@ from .hooks import RoleHooks
 from .role import Role
 from .types import (
     HistoryEntry,
+    HistoryObservation,
     RoleCard,
     RolePatch,
     RoleViewOptions,
@@ -98,6 +100,29 @@ class RoleManager:
             raise RoleUpdateError(f"角色不存在: {role_id}")
         return role.apply_patch(patch)
 
+    def record_observation(
+        self,
+        role_id: str,
+        observation: HistoryObservation | HistoryEntry,
+    ) -> HistoryEntry:
+        """渲染并追加一条角色视角历史；返回实际提交的条目。"""
+        role = self._roles.get(role_id)
+        if role is None:
+            raise RoleUpdateError(f"角色不存在: {role_id}")
+        entry = role.render_history(observation)
+        patch = role.apply_patch(RolePatch.history_append(entry))
+        for update in patch.updates:
+            if update.field != "history":
+                continue
+            values = (
+                update.value
+                if isinstance(update.value, (list, tuple))
+                else (update.value,)
+            )
+            if values and isinstance(values[-1], HistoryEntry):
+                return values[-1]
+        return entry
+
     def view(
         self, role_id: str, options: RoleViewOptions | None = None
     ) -> "RoleView | None":
@@ -153,8 +178,28 @@ class RoleManager:
         return role.view()
 
     def close(self, role_id: str) -> bool:
-        """移除角色；所有变更已在写入时提交，关闭不额外落盘。"""
-        return self._roles.pop(role_id, None) is not None
+        """移除角色并写派生检查点；权威状态已在写入时提交。"""
+        role = self._roles.pop(role_id, None)
+        if role is None:
+            return False
+        self._write_checkpoint(role_id, role)
+        return True
+
+    def _write_checkpoint(self, role_id: str, role: Role) -> None:
+        """关闭时强制写派生快照；失败不影响关闭。"""
+        try:
+            self._role_store.checkpoint_if_due(
+                role_id,
+                card=role.card,
+                configs=role.configs,
+                history=role.history_snapshot(),
+                last_seq=role.last_seq,
+                force=True,
+            )
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "角色关闭检查点写入失败: %s", role_id
+            )
 
     def rebuild_history(self, role_id: str) -> tuple[HistoryEntry, ...]:
         """从 RoleStore 重放历史并恢复当前角色的内存投影。"""

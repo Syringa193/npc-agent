@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from conversation.role.agent.tools import ToolRegistry
 from conversation.role.protocols import (
     ContextProtocol,
@@ -41,6 +43,14 @@ def build_game_session(
     result_router: ResultRouter | None = None,
     preset: str | None = "standard",
     channel_permissions: dict | None = None,
+    recovery_policy=None,
+    recovery_cache_path: str | Path | None = None,
+    turn_timeout_seconds: float | None = None,
+    usage_pricer=None,
+    max_queued_turns: int | None = None,
+    queue_policy: str = "discard",
+    queue_timeout_seconds: float | None = None,
+    async_checkpoints: bool = False,
     **preset_overrides: bool | None,
 ) -> GameSession:
     """组合适配器、Pipeline 与可选默认栈，返回统一游戏会话。
@@ -68,6 +78,14 @@ def build_game_session(
         runtime_cls=runtime_cls,
         response_parser=response_parser,
         result_router=result_router,
+        recovery_policy=recovery_policy,
+        recovery_cache_path=recovery_cache_path,
+        turn_timeout_seconds=turn_timeout_seconds,
+        usage_pricer=usage_pricer,
+        max_queued_turns=max_queued_turns,
+        queue_policy=queue_policy,
+        queue_timeout_seconds=queue_timeout_seconds,
+        async_checkpoints=async_checkpoints,
     )
     stack = None
     if preset is not None:

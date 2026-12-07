@@ -1,7 +1,7 @@
 """阈值激活策略：把多条评分规则汇总成固定激活结论。
 
 评分规则只提供数值与可选原因，本模块负责求和、阈值映射与最终原因；分数
-不会进入 runtime 或插件 API，外部看到的仍是 activate/replace 两个布尔。
+不会进入 runtime 或插件 API，外部看到的仍是 activate 与固定强度。
 """
 
 from __future__ import annotations
@@ -11,10 +11,12 @@ import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from conversation.role.types import set_frozen_fields
 from conversation.types import (
     ActivationContext,
     ActivationDecision,
     ActivationStrategy,
+    ActivationStrength,
 )
 
 
@@ -34,7 +36,7 @@ class ActivationScore:
         value = float(self.value)
         if not math.isfinite(value):
             raise ValueError("ActivationScore.value 必须是有限数字")
-        object.__setattr__(self, "value", value)
+        set_frozen_fields(self, value=value)
         if not isinstance(self.reason, str):
             raise TypeError("ActivationScore.reason 必须是字符串")
 
@@ -78,21 +80,21 @@ def _threshold_reason(
 def threshold_activation(
     *rules: ScoreRule,
     activate_threshold: float = 0.6,
-    replace_threshold: float | None = None,
+    queued_threshold: float | None = None,
 ) -> ActivationStrategy:
-    """构造阈值策略：分数决定是否激活，达到更高阈值时直接顶替。
+    """构造阈值策略：分数决定是否激活，达到更高阈值时进入必排队强度。
 
     所有规则分值直接求和；规则可通过 ActivationScore.reason 提供原因。
-    activate_threshold 是激活线，replace_threshold 是可选的忙时顶替线，必须
+    activate_threshold 是激活线，queued_threshold 是可选的忙时必排队线，必须
     不低于激活线。最终仍返回 ActivationDecision，不暴露分数。
     """
     activate_threshold = _finite_value("activate_threshold", activate_threshold)
-    if replace_threshold is not None:
-        replace_threshold = _finite_value(
-            "replace_threshold", replace_threshold
+    if queued_threshold is not None:
+        queued_threshold = _finite_value(
+            "queued_threshold", queued_threshold
         )
-        if replace_threshold < activate_threshold:
-            raise ValueError("replace_threshold 不能低于 activate_threshold")
+        if queued_threshold < activate_threshold:
+            raise ValueError("queued_threshold 不能低于 activate_threshold")
 
     async def evaluate(context: ActivationContext) -> ActivationDecision:
         """汇总规则分值并映射为固定激活结论。"""
@@ -114,12 +116,12 @@ def threshold_activation(
                     "below", total, activate_threshold, details
                 ),
             )
-        if replace_threshold is not None and total >= replace_threshold:
+        if queued_threshold is not None and total >= queued_threshold:
             return ActivationDecision(
                 True,
-                replace=True,
+                strength=ActivationStrength.QUEUED,
                 reason=_threshold_reason(
-                    "replace", total, replace_threshold, details
+                    "queued", total, queued_threshold, details
                 ),
             )
         return ActivationDecision(

@@ -1,13 +1,17 @@
 """Agent loop 合同与执行：模型请求、格式解析、只读工具循环和降级。
 
 循环本身无状态，角色持久外壳与执行宿主通过参数传入。原生 function calling
-使用 assistant tool_calls + tool/tool_call_id 回填；JSON-in-text 保留文本工具
-信封。tools 只读，None 结果由 RoleAgent 补为空观察，状态变更走 actions。
+使用 assistant tool_calls + tool/tool_call_id 回填；JSON-in-text 的工具声明
+只序列化工具调用本身（tools-only 信封），台词与动作已经作为真实 step 输出
+提交到历史，transcript 不重复携带。tools 只读，None 结果由 RoleAgent 补为空
+观察，状态变更走 actions。
 
+每个模型响应是一个 step：解析后先交给 `on_step` 提交（say/actions/effects/
+role_updates），再执行该响应的 tool_calls 或结束循环。因此工具轮的台词与动作
+也是真实输出；`StepDecision.STOP` 让宿主在提交后停下（如世界视图过期）。
 每次模型请求独立执行 timeout；provider 拥有重试与增量格式，流式细节收在
-streaming.py，agent loop 只在完整请求与流式请求之间选择。模型超时、异常或输出
-不合法时，若已有台词流出则保留为部分结果，否则降级到角色 fallback 并发
-FallbackUsed 事实。
+streaming.py。模型超时、异常或输出不合法时，若已有台词流出则保留为部分 step，
+否则降级到角色 fallback 并发 FallbackUsed 事实。
 """
 
 from __future__ import annotations
@@ -17,8 +21,9 @@ import copy
 import logging
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
+from enum import Enum
 
 from conversation.role.protocols import (
     AgentTurnHost,
@@ -35,10 +40,12 @@ from conversation.role.types import (
     LLMRequestOptions,
     LLMResponse,
     LLMResponseReceived,
+    Message,
     ModelResponse,
     ResponseParseError,
     RoleCard,
     RoleHookContext,
+    StepMetrics,
     ToolCall,
     ToolCallContext,
     ToolCompleted,
@@ -54,20 +61,29 @@ from conversation.role.types import (
 from .streaming import StreamingCompletion
 from .tools import (
     assistant_tool_message,
-    text_tool_envelope,
+    tool_call_envelope,
     tool_result_message,
 )
 
 log = logging.getLogger(__name__)
 
 
+class StepDecision(str, Enum):
+    """一个已解析响应在提交后的走向：继续本 Turn 或在此停下。"""
+
+    CONTINUE = "continue"
+    STOP = "stop"
+
+
 @dataclass
 class AgentLoopResult:
-    """一次 agent 循环的产物：模型中间响应、provider 用量与内部耗时。"""
+    """一次 agent 循环的产物：模型中间响应、用量、耗时与本轮 transcript。"""
 
     response: ModelResponse
     usage: dict = field(default_factory=dict)
     timings_ms: dict[str, float] = field(default_factory=dict)
+    transcript: tuple[Message, ...] = ()
+    stopped: bool = False
 
 
 async def run_agent_loop(
@@ -87,8 +103,15 @@ async def run_agent_loop(
     max_tool_rounds: int = 0,
     max_tool_calls_per_round: int = 8,
     tool_timeout_seconds: float = 10.0,
+    request_provider: (
+        Callable[[list[Message]], Awaitable[LLMRequest]] | None
+    ) = None,
+    initial_transcript: Sequence[Message] | None = None,
+    on_step: (
+        Callable[[ModelResponse, StepMetrics], Awaitable[StepDecision]] | None
+    ) = None,
 ) -> AgentLoopResult:
-    """执行模型请求、解析与只读工具循环，直到最终响应或降级。
+    """执行模型请求、解析与只读工具循环，直到最终 step 或降级。
 
     文本 JSON 工具信封与原生 function calling 共用同一循环；每轮工具回填后
     重新请求模型，轮数、单批调用数、单次超时、白名单与闸门共同限制能力。
@@ -106,22 +129,57 @@ async def run_agent_loop(
             except Exception:
                 log.exception("[%s] 模型/工具记录失败", role_id)
 
-    messages = copy.deepcopy(request.messages)
+    transcript: list[Message] = copy.deepcopy(list(initial_transcript or ()))
+    if request_provider is None and not initial_transcript:
+        transcript = copy.deepcopy(list(request.messages))
     request_data = copy.deepcopy(request.data)
     usage: dict = {}
     request_total = 0.0
     parse_total = 0.0
     tool_total = 0.0
     rounds = 0
-    streaming = StreamingCompletion(provider, response_parser, say_stream, role_id)
+    current_streaming: StreamingCompletion | None = None
+
+    def finish(
+        response: ModelResponse,
+        timings: dict | None = None,
+        *,
+        stopped: bool = False,
+    ) -> AgentLoopResult:
+        """组装带 transcript 的循环结果。"""
+        return AgentLoopResult(
+            response,
+            dict(usage),
+            dict(timings or _timings(request_total, parse_total, tool_total, rounds)),
+            tuple(copy.deepcopy(transcript)),
+            stopped,
+        )
 
     async def check_abort() -> None:
         """检查回合是否已中止。"""
         role_runtime.raise_if_aborted()
 
-    def partial_result(reason: str) -> AgentLoopResult | None:
+    async def commit_result(
+        result: AgentLoopResult,
+        step_metrics: StepMetrics | None = None,
+    ) -> AgentLoopResult:
+        """提交最终、降级或部分响应；STOP 时把结果标记为停下。"""
+        if on_step is None:
+            return result
+        decision = await on_step(
+            copy.deepcopy(result.response),
+            step_metrics or StepMetrics(),
+        )
+        if decision is StepDecision.STOP:
+            result.stopped = True
+        return result
+
+    async def partial_result(
+        reason: str,
+        step_metrics: StepMetrics | None = None,
+    ) -> AgentLoopResult | None:
         """请求在已投影出台词后中断时，把已说部分作为本回合结果。"""
-        text = streaming.partial_say
+        text = current_streaming.partial_say if current_streaming else ""
         if not text:
             return None
         record(
@@ -133,15 +191,42 @@ async def run_agent_loop(
                 "say": text,
             },
         )
-        return AgentLoopResult(
-            ModelResponse(say=text),
-            dict(usage),
-            _timings(request_total, parse_total, tool_total, rounds),
+        return await commit_result(
+            AgentLoopResult(
+                ModelResponse(say=text),
+                dict(usage),
+                _timings(request_total, parse_total, tool_total, rounds),
+                tuple(copy.deepcopy(transcript)),
+            ),
+            step_metrics,
+        )
+
+    async def fallback_result(
+        reason: str,
+        timings: dict | None = None,
+        step_metrics: StepMetrics | None = None,
+    ) -> AgentLoopResult:
+        """生成降级台词并作为本步提交。"""
+        return await commit_result(
+            await _fallback(
+                role_card,
+                role_runtime,
+                events,
+                reason,
+                timings,
+                usage=usage,
+            ),
+            step_metrics,
         )
 
     while True:
-        current = copy.deepcopy(request)
-        current.messages = copy.deepcopy(messages)
+        if request_provider is None:
+            current = copy.deepcopy(request)
+            current.messages = list(copy.deepcopy(transcript))
+        else:
+            current = await request_provider(copy.deepcopy(transcript))
+            if not isinstance(current, LLMRequest):
+                raise TypeError("request_provider 必须返回 LLMRequest")
         current.data = copy.deepcopy(request_data)
         options = await role_hooks.before_llm_request(
             hook_context,
@@ -166,6 +251,9 @@ async def run_agent_loop(
         request_data = copy.deepcopy(current.data)
         role_runtime.advance_phase(TurnPhase.REQUESTING_LLM)
         await check_abort()
+        current_streaming = StreamingCompletion(
+            provider, response_parser, say_stream, role_id
+        )
 
         record(
             "model_request",
@@ -181,19 +269,25 @@ async def run_agent_loop(
             },
         )
         request_start = time.perf_counter()
-        use_stream = streaming.available and not current.tools
+        use_stream = current_streaming.available
         try:
-            call = streaming.run(current) if use_stream else provider.complete(current)
-            if current.timeout_seconds is not None:
+            if use_stream:
+                # 流式预算由 StreamingCompletion 按"等待模型块"逐块施加，
+                # 下游投影耗时不计入；这里不再整体包裹。
+                resp = await current_streaming.run(current)
+            elif current.timeout_seconds is not None:
                 resp = await asyncio.wait_for(
-                    call, timeout=current.timeout_seconds
+                    provider.complete(current),
+                    timeout=current.timeout_seconds,
                 )
             else:
-                resp = await call
+                resp = await provider.complete(current)
             if not isinstance(resp, LLMResponse):
                 raise TypeError("ProviderProtocol 必须返回 LLMResponse")
         except asyncio.TimeoutError:
-            request_total += (time.perf_counter() - request_start) * 1000
+            attempt_ms = (time.perf_counter() - request_start) * 1000
+            request_total += attempt_ms
+            step_metrics = StepMetrics(request_ms=round(attempt_ms, 2))
             record(
                 "model_error",
                 {
@@ -202,23 +296,22 @@ async def run_agent_loop(
                     "reason": "provider_timeout",
                 },
             )
-            partial = partial_result("provider_timeout")
+            partial = await partial_result("provider_timeout", step_metrics)
             if partial is not None:
                 log.warning("[%s] provider 超时 -> 保留已说台词", role_id)
                 return partial
             log.warning("[%s] provider 超时 -> 降级台词", role_id)
-            return await _fallback(
-                role_card,
-                role_runtime,
-                events,
+            return await fallback_result(
                 "provider_timeout",
                 _timings(request_total, parse_total, tool_total, rounds),
-                usage=usage,
+                step_metrics,
             )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            request_total += (time.perf_counter() - request_start) * 1000
+            attempt_ms = (time.perf_counter() - request_start) * 1000
+            request_total += attempt_ms
+            step_metrics = StepMetrics(request_ms=round(attempt_ms, 2))
             record(
                 "model_error",
                 {
@@ -228,20 +321,23 @@ async def run_agent_loop(
                     "error": str(exc),
                 },
             )
-            partial = partial_result("provider_error")
+            partial = await partial_result("provider_error", step_metrics)
             if partial is not None:
                 log.exception("[%s] provider 中断 -> 保留已说台词", role_id)
                 return partial
             log.exception("[%s] provider 调用失败 -> 降级台词", role_id)
-            return await _fallback(
-                role_card,
-                role_runtime,
-                events,
+            return await fallback_result(
                 "provider_error",
                 _timings(request_total, parse_total, tool_total, rounds),
-                usage=usage,
+                step_metrics,
             )
-        request_total += (time.perf_counter() - request_start) * 1000
+        attempt_ms = (time.perf_counter() - request_start) * 1000
+        request_total += attempt_ms
+        step_metrics = StepMetrics(
+            usage=copy.deepcopy(resp.usage),
+            model=resp.model,
+            request_ms=round(attempt_ms, 2),
+        )
         record(
             "model_response",
             {
@@ -250,7 +346,7 @@ async def run_agent_loop(
                 "response": resp,
             },
         )
-        _merge_usage(usage, resp.usage)
+        merge_usage(usage, resp.usage)
         await events.emit(copy.deepcopy(LLMResponseReceived(role_id, resp)))
         await check_abort()
 
@@ -260,32 +356,33 @@ async def run_agent_loop(
         try:
             response = response_parser.parse(raw, tuple(resp.tool_calls))
         except ResponseParseError:
-            parse_total += (time.perf_counter() - parse_start) * 1000
-            partial = partial_result("parse_error")
+            parse_ms = (time.perf_counter() - parse_start) * 1000
+            parse_total += parse_ms
+            step_metrics = replace(step_metrics, parse_ms=round(parse_ms, 2))
+            partial = await partial_result("parse_error", step_metrics)
             if partial is not None:
                 log.warning(
-                    "[%s] LLM 输出不完整 -> 保留已投影台词: %.100s",
+                    "[%s] LLM 输出不完整 -> 保留已投影台词（%d chars）",
                     role_id,
-                    resp.text,
+                    len(resp.text),
                 )
                 return partial
             log.warning(
-                "[%s] LLM 输出不合法 -> 降级台词: %.100s",
+                "[%s] LLM 输出不合法 -> 降级台词（%d chars）",
                 role_id,
-                resp.text,
+                len(resp.text),
             )
-            return await _fallback(
-                role_card,
-                role_runtime,
-                events,
+            return await fallback_result(
                 "parse_error",
                 _timings(request_total, parse_total, tool_total, rounds),
-                usage=usage,
+                step_metrics,
             )
         response = copy.deepcopy(
             await role_hooks.after_parse(hook_context, response)
         )
-        parse_total += (time.perf_counter() - parse_start) * 1000
+        parse_ms = (time.perf_counter() - parse_start) * 1000
+        parse_total += parse_ms
+        step_metrics = replace(step_metrics, parse_ms=round(parse_ms, 2))
         await check_abort()
         seen_call_ids: set[str] = set()
         for call in response.tool_calls:
@@ -295,12 +392,15 @@ async def run_agent_loop(
                 raise ValueError(f"after_parse 产生了重复工具调用 id: {call.call_id}")
             seen_call_ids.add(call.call_id)
 
-        if not response.tool_calls:
-            return AgentLoopResult(
-                response,
-                usage,
-                _timings(request_total, parse_total, tool_total, rounds),
+        if on_step is not None:
+            decision = await on_step(
+                copy.deepcopy(response), step_metrics
             )
+            if decision is StepDecision.STOP:
+                return finish(response, stopped=True)
+
+        if not response.tool_calls:
+            return finish(response)
 
         if tool_executor is None or rounds >= max_tool_rounds:
             reason = (
@@ -321,28 +421,20 @@ async def run_agent_loop(
                 )
             if response.say:
                 response.tool_calls = []
-                return AgentLoopResult(
-                    response,
-                    usage,
-                    _timings(request_total, parse_total, tool_total, rounds),
-                )
-            return await _fallback(
-                role_card,
-                role_runtime,
-                events,
+                return finish(response)
+            return await fallback_result(
                 reason,
                 _timings(request_total, parse_total, tool_total, rounds),
-                usage=usage,
             )
 
         rounds += 1
         native_transcript = bool(resp.tool_calls)
+        # step 的可见内容已提交到历史；原生工具消息只保留调用声明，避免
+        # 带文本的 tool_calls 响应把同一句台词在历史与 transcript 中重复两次。
         transcript_text = (
-            resp.text
-            if native_transcript
-            else text_tool_envelope(response)
+            "" if native_transcript else tool_call_envelope(response)
         )
-        messages.append(
+        transcript.append(
             assistant_tool_message(
                 transcript_text,
                 tuple(response.tool_calls) if native_transcript else (),
@@ -452,7 +544,7 @@ async def run_agent_loop(
             exchanges.append(ToolExchange(role_id, call, result))
             tool_total += (time.perf_counter() - tool_start) * 1000
             content = result.content if result.ok else {"error": result.error}
-            messages.append(
+            transcript.append(
                 tool_result_message(call, content, native=native_transcript)
             )
         await check_abort()
@@ -460,14 +552,10 @@ async def run_agent_loop(
             hook_context, ToolLoopState(response, tuple(exchanges))
         ):
             response.tool_calls = []
-            return AgentLoopResult(
-                response,
-                usage,
-                _timings(request_total, parse_total, tool_total, rounds),
-            )
+            return finish(response)
 
 
-def _merge_usage(total: dict, new: dict) -> None:
+def merge_usage(total: dict, new: dict) -> None:
     """把一次请求的用量累加进总计；非数值字段直接覆盖。"""
     for key, value in (new or {}).items():
         if isinstance(value, bool):

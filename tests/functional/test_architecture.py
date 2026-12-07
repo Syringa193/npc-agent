@@ -205,14 +205,17 @@ class ArchitectureTest(unittest.TestCase):
         )
 
     def test_role_subfolders_are_isolated(self):
-        """role 子域只依赖合同与显式允许的 hooks 注册入口。"""
+        """role 子域只依赖合同、显式允许的 hooks 注册入口与共享 token 工具。"""
         areas = {"agent", "context", "provider", "store", "hooks"}
+        # token_counter 是纯估算工具，宿主在 context 但被 agent/provider 共用。
+        shared_token_counter = "conversation.role.context.token_counter"
         allowed = {
             "agent": {
                 "conversation.role.hooks.api",
+                shared_token_counter,
             },
             "context": set(),
-            "provider": set(),
+            "provider": {shared_token_counter},
             "store": {"conversation.role.hooks.api"},
             "hooks": set(),
         }

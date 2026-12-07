@@ -21,29 +21,171 @@ from typing import Any, ClassVar
 
 # -- shared -----------------------------------------------------------------
 
+HISTORY_LANES = ("system", "user", "assistant", "tool")
+HISTORY_RELATIONS = ("self", "direct", "observer")
+
+
+def set_frozen_fields(obj: object, **values: Any) -> None:
+    """集中写入 frozen dataclass 的归一化字段；未知字段立即报错。"""
+    fields = getattr(obj, "__dataclass_fields__", {})
+    for name, value in values.items():
+        if name not in fields:
+            raise AttributeError(
+                f"{type(obj).__name__} 没有字段 {name}"
+            )
+        object.__setattr__(obj, name, value)
+
+
+class TrustLevel(str, Enum):
+    """上下文来源的信任级别；非 SYSTEM 内容会在渲染时加数据边界标记。"""
+
+    SYSTEM = "system"
+    GAME = "game"
+    AGENT = "agent"
+    UNTRUSTED = "untrusted"
+
+
+@dataclass(frozen=True)
+class HistoryObservation:
+    """投递层交给角色 history 的中性感知事件。
+
+    event_kind 描述发生了什么，modality 描述通过哪种感官感知，relation 是
+    目标角色与事件的关系。History 在写入时把它渲染成角色视角条目；本对象
+    不进入 Store，也不携带 provider 的 message role。
+    """
+
+    event_kind: str
+    content: Any = field(default_factory=dict)
+    modality: str = "system"
+    relation: str = "direct"
+    identified: bool = True
+    source_id: str | None = None
+    source_kind: str = "game"
+    trust: TrustLevel = TrustLevel.UNTRUSTED
+    turn_id: str = ""
+    step: int = 0
+    event_id: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """收敛来源、信任与开放内容，并校验固定关系枚举。"""
+        relation = str(self.relation or "direct")
+        if relation not in HISTORY_RELATIONS:
+            raise ValueError(f"HistoryObservation.relation 非法: {relation}")
+        set_frozen_fields(
+            self,
+            event_kind=str(self.event_kind or "message"),
+            modality=str(self.modality or "system"),
+            relation=relation,
+            identified=bool(self.identified),
+            source_id=str(self.source_id) if self.source_id else None,
+            source_kind=str(self.source_kind or "game"),
+            trust=_coerce_trust(self.trust),
+            step=max(0, int(self.step)),
+            event_id=str(self.event_id or ""),
+            content=copy.deepcopy(self.content),
+            meta=copy.deepcopy(self.meta),
+        )
+
 
 @dataclass(frozen=True)
 class HistoryEntry:
-    """角色交互历史条目；seq 就是对应 msg_append 的全局记录序号。"""
+    """角色视角下的已渲染历史条目；seq 对应 msg_append 的全局记录序号。
+
+    payload 保存渲染后的内容（通常是 {"text": ...}），text 只是它的只读投影，
+    不另存第二份。lane 是写入时已经决定的 LLM 消息通道；context 只负责组装，
+    不再根据 kind/source 重新判断 user/system。旧条目的 dialogue/observation
+    会在构造时推导出兼容的 lane/relation。
+    """
 
     kind: str
     payload: dict[str, Any] = field(default_factory=dict)
     source_id: str | None = None
-    message_role: str = "system"
     turn_id: str = ""
     recorded_at: float = 0.0
     seq: int = 0
     meta: dict[str, Any] = field(default_factory=dict)
+    lane: str = ""
+    source_kind: str = ""
+    trust: TrustLevel = TrustLevel.UNTRUSTED
+    relation: str = ""
+    identified: bool = True
+    modality: str = "system"
+    step: int = 0
+    event_id: str = ""
+    renderer: str = "legacy"
+    render_version: int = 0
+
+    def __post_init__(self) -> None:
+        """推导旧条目的 lane/relation，并隔离 payload/meta 的嵌套可变值。"""
+        kind = str(self.kind or "message")
+        relation = str(self.relation or "")
+        lane = str(self.lane or "")
+        if kind == "dialogue" and not relation:
+            relation = "self"
+        if not relation:
+            relation = "observer"
+        if relation not in HISTORY_RELATIONS:
+            raise ValueError(f"HistoryEntry.relation 非法: {relation}")
+        if not lane:
+            if relation == "self":
+                lane = "assistant"
+            elif kind in {"speech", "message", "dialogue"}:
+                lane = "user"
+            else:
+                lane = "system"
+        if lane not in HISTORY_LANES:
+            raise ValueError(f"HistoryEntry.lane 非法: {lane}")
+        set_frozen_fields(
+            self,
+            kind=kind,
+            relation=relation,
+            lane=lane,
+            payload=copy.deepcopy(dict(self.payload or {})),
+            meta=copy.deepcopy(dict(self.meta or {})),
+            source_id=str(self.source_id) if self.source_id else None,
+            source_kind=str(self.source_kind or ""),
+            trust=_coerce_trust(self.trust),
+            identified=bool(self.identified),
+            modality=str(self.modality or "system"),
+            step=max(0, int(self.step)),
+            event_id=str(self.event_id or ""),
+            renderer=str(self.renderer or "legacy"),
+            render_version=int(self.render_version),
+        )
+
+    @property
+    def text(self) -> str:
+        """返回已渲染文本；旧条目没有 text 时回退到 payload 投影。"""
+        value = self.payload.get("text")
+        if value is not None:
+            return str(value)
+        return trigger_text(self.payload)
+
+
+def _coerce_trust(value: TrustLevel | str) -> TrustLevel:
+    """把外部字符串信任级别收敛为枚举；非法值按 UNTRUSTED 处理。"""
+    if isinstance(value, TrustLevel):
+        return value
+    try:
+        return TrustLevel(str(value))
+    except (TypeError, ValueError):
+        return TrustLevel.UNTRUSTED
 
 
 @dataclass(frozen=True)
 class TurnToken:
-    """回合身份；turn_seq 用于观测排序，generation 用于失效校验。"""
+    """回合身份；turn_seq 用于观测排序，generation 用于失效校验。
+
+    trace_id 由触发 effect 的 meta 带出，只用于把同一因果链上的输入、回合、
+    动作、效果与派生任务关联起来；为空时仍可只靠 turn_id 追踪。
+    """
 
     turn_id: str
     role_id: str
     turn_seq: int
     generation: int
+    trace_id: str = ""
 
 
 class TurnPhase(Enum):
@@ -58,7 +200,7 @@ class TurnPhase(Enum):
     DELIVERING = "delivering"              # 交付动作/台词与节点效果
     SETTLING = "settling"                  # 收尾：关闭流、处理下一张票
     COMPLETED = "completed"                # 终态：正常结束（含降级）
-    ABORTED = "aborted"                    # 终态：被中止，未入历史未分发
+    ABORTED = "aborted"                    # 终态：被中止；已流出台词可能按部分 step 入历史
 
 
 class RoleError(Exception):
@@ -116,9 +258,21 @@ class RoleCard:
 
     def __post_init__(self) -> None:
         """把外部传入的列表/字典收敛成独立副本。"""
-        for name in ("goals", "secrets", "fallback_lines"):
-            object.__setattr__(self, name, tuple(getattr(self, name)))
-        object.__setattr__(self, "data", copy.deepcopy(self.data))
+        set_frozen_fields(
+            self,
+            **{
+                name: _tuple_field(getattr(self, name))
+                for name in self.TUPLE_FIELDS
+            },
+            data=copy.deepcopy(self.data),
+        )
+
+
+def _tuple_field(value: Any) -> tuple:
+    """收敛卡元组字段；裸字符串按单个元素处理，不逐字符拆分。"""
+    if isinstance(value, str):
+        return (value,) if value else ()
+    return tuple(value)
 
 
 @dataclass(frozen=True)
@@ -155,7 +309,7 @@ class RoleUpdate:
         """校验字段名并隔离可变值。"""
         if not isinstance(self.field, str) or not self.field:
             raise RoleUpdateError("RoleUpdate.field 必须是非空字符串")
-        object.__setattr__(self, "value", copy.deepcopy(self.value))
+        set_frozen_fields(self, value=copy.deepcopy(self.value))
 
 
 @dataclass(frozen=True)
@@ -370,6 +524,29 @@ class ModelResponse:
 
 
 @dataclass(frozen=True)
+class StepMetrics:
+    """一个 step 的模型观测：provider 用量、模型名与请求/解析耗时。
+
+    step 是独立提交/交付单位，用量也按 step 记录；中止回合中已提交的 step
+    仍有自己的用量账目，不依赖回合终态。
+    """
+
+    usage: dict[str, Any] = field(default_factory=dict)
+    model: str = ""
+    request_ms: float = 0.0
+    parse_ms: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出为 step 指标字典，嵌套用量深拷贝。"""
+        return {
+            "usage": copy.deepcopy(self.usage),
+            "model": self.model,
+            "request_ms": self.request_ms,
+            "parse_ms": self.parse_ms,
+        }
+
+
+@dataclass(frozen=True)
 class ResultRouteContext:
     """Role 层路由模型结果时可读取的完整只读上下文。"""
 
@@ -392,6 +569,8 @@ class AgentTurnOutcome:
     model_response: ModelResponse
     blocks: list[ContextBlock]
     metrics: dict[str, Any] = field(default_factory=dict)
+    knowledge_upto: int = 0
+    context_version: tuple = ()
 
 
 # -- context ---------------------------------------------------------------
@@ -413,11 +592,14 @@ class ContextBlock:
     source: str
     tier: StabilityTier
     messages: tuple[Message, ...]
+    trust: TrustLevel = TrustLevel.SYSTEM
 
     @property
     def content_hash(self) -> str:
         """返回块内容的短哈希，用于观测缓存前缀。"""
-        raw = "\n".join(m.role + ":" + m.content for m in self.messages)
+        raw = self.trust.value + "\n" + "\n".join(
+            m.role + ":" + m.content for m in self.messages
+        )
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
 
     @property
@@ -443,29 +625,71 @@ class AssembledContext:
 
 @dataclass(frozen=True)
 class ContextPolicy:
-    """角色组装上下文时的通用裁剪、来源选择与层内排序。"""
+    """角色组装上下文时的通用裁剪、来源选择、层内排序与刷新/压缩上限。"""
 
     max_prompt_chars: int | None = None
+    max_prompt_tokens: int | None = None
     allowed_sources: tuple[str, ...] | None = None
     source_order: tuple[str, ...] | None = None
+    max_refresh_rounds: int = 2
+    compact_trigger: float = 0.82
+    compact_keep_recent: float = 0.15
     options: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "ContextPolicy":
-        """从 JSON 配置解析通用裁剪、来源选择、层内顺序与开放选项。"""
+        """从 JSON 配置解析通用裁剪、来源选择、层内顺序与刷新上限。"""
         data = data or {}
         max_chars = data.get("max_prompt_chars")
-        return cls(
-            max_prompt_chars=(
+        max_tokens = data.get("max_prompt_tokens")
+        max_refresh = data.get("max_refresh_rounds", 2)
+        try:
+            max_refresh_value = max(0, int(max_refresh))
+        except (TypeError, ValueError):
+            max_refresh_value = 2
+        try:
+            trigger = min(1.0, max(0.0, float(data.get("compact_trigger", 0.82))))
+        except (TypeError, ValueError):
+            trigger = 0.82
+        try:
+            keep_recent = min(
+                0.3, max(0.0, float(data.get("compact_keep_recent", 0.15)))
+            )
+        except (TypeError, ValueError):
+            keep_recent = 0.15
+        try:
+            chars_value = (
                 max(0, int(max_chars)) if max_chars is not None else None
-            ),
+            )
+        except (TypeError, ValueError):
+            chars_value = None
+        try:
+            tokens_value = (
+                max(0, int(max_tokens)) if max_tokens is not None else None
+            )
+        except (TypeError, ValueError):
+            tokens_value = None
+        return cls(
+            max_prompt_chars=chars_value,
+            max_prompt_tokens=tokens_value,
             allowed_sources=_source_names(data.get("allowed_sources")),
             source_order=_source_names(data.get("source_order")),
+            max_refresh_rounds=max_refresh_value,
+            compact_trigger=trigger,
+            compact_keep_recent=keep_recent,
             options={
                 key: copy.deepcopy(value)
                 for key, value in data.items()
                 if key
-                not in {"max_prompt_chars", "allowed_sources", "source_order"}
+                not in {
+                    "max_prompt_chars",
+                    "max_prompt_tokens",
+                    "allowed_sources",
+                    "source_order",
+                    "max_refresh_rounds",
+                    "compact_trigger",
+                    "compact_keep_recent",
+                }
             },
         )
 
@@ -483,6 +707,19 @@ class Message:
     tool_call_id: str | None = None
 
 
+@dataclass(frozen=True)
+class ProviderCapabilities:
+    """Provider 可选声明的能力与模型预算；未声明时按未知处理。"""
+
+    model: str = ""
+    modalities: frozenset[str] = frozenset({"text"})
+    context_window: int | None = None
+
+    def supports(self, modality: str) -> bool:
+        """判断 provider 是否声明支持某类输入或工具调用。"""
+        return modality in self.modalities
+
+
 @dataclass
 class LLMRequest:
     """一次模型请求：消息、模型路由、采样、输出限额、超时与工具 schema。"""
@@ -491,7 +728,7 @@ class LLMRequest:
     model: str = ""
     temperature: float = 0.7
     max_tokens: int | None = None
-    # 本次模型请求的超时预算（秒）；整回合总预算尚未实现
+    # 本次模型请求的超时预算（秒）；整回合预算由 runtime 的 turn_timeout_seconds 控制
     timeout_seconds: float | None = None
     # 原生 function calling 的工具 schema（可选）；为空则走 JSON-in-text
     tools: list[dict] | None = None
@@ -547,6 +784,25 @@ class Record:
     seq: int
     kind: str
     data: Any
+
+
+class RecordCategory(Enum):
+    """记录用途分类：STATE 参与恢复，AUDIT 只泛读，DERIVED 可重建。"""
+
+    STATE = "state"
+    AUDIT = "audit"
+    DERIVED = "derived"
+
+
+@dataclass(frozen=True)
+class RecordKindSpec:
+    """一个记录 kind 的配对声明：域、分类、写入口与读取方。"""
+
+    kind: str
+    domain: str
+    category: RecordCategory
+    writer: str
+    reader: str
 
 
 # -- hooks -----------------------------------------------------------------
@@ -633,7 +889,10 @@ def strip_code_fence(raw: str) -> str:
     """剥掉 markdown 代码围栏，容忍本地模型常见的 JSON 包裹。"""
     text = raw.strip()
     if text.startswith("```"):
-        text = text.split("\n", 1)[-1]
+        if "\n" in text:
+            text = text.split("\n", 1)[-1]
+        else:
+            text = text[3:]
         if text.rstrip().endswith("```"):
             text = text.rstrip()[:-3]
     return text.strip()
@@ -649,6 +908,14 @@ def to_jsonable(value: Any) -> Any:
         return to_jsonable(asdict(value))
     if isinstance(value, dict):
         return {str(key): to_jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple, set, frozenset)):
+    if isinstance(value, (list, tuple)):
         return [to_jsonable(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        # 集合无序；按规范化 JSON 排序保证存档字节跨进程可复现。
+        return sorted(
+            (to_jsonable(item) for item in value),
+            key=lambda item: json.dumps(
+                item, ensure_ascii=False, sort_keys=True, default=str
+            ),
+        )
     return repr(value)

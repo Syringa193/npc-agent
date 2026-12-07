@@ -12,7 +12,12 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 
 from conversation.role.protocols import ProviderProtocol
-from conversation.role.types import LLMRequest, LLMResponse, LLMStreamChunk
+from conversation.role.types import (
+    LLMRequest,
+    LLMResponse,
+    LLMStreamChunk,
+    ProviderCapabilities,
+)
 
 
 class RoutingProvider:
@@ -29,6 +34,15 @@ class RoutingProvider:
         self._default = default
         self._routes = dict(routes or {})
         self._default_model = default_model
+
+    @property
+    def capabilities(self) -> ProviderCapabilities | None:
+        """透传默认 provider 的能力声明，供外层包装器裁剪。
+
+        路由目标能力异构时，装配方应按路由各自声明并裁剪；本属性只保证
+        再包装（如 RetryingProvider）时能力声明不丢失。
+        """
+        return getattr(self._default, "capabilities", None)
 
     def _select(
         self, request: LLMRequest

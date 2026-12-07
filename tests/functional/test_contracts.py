@@ -1,8 +1,10 @@
 """合同与静态结构测试：拓扑、输入、效果与响应 schema。"""
 
 
+import ast
 from dataclasses import dataclass
 import json
+import pathlib
 import unittest
 
 import time
@@ -17,14 +19,34 @@ from conversation.extension.meeting.meeting_policy import MeetingPolicy
 from conversation.graph import GraphScope
 from conversation.graph.edges import Edge, EdgeSet
 from conversation.graph.topology import GraphTopology
+from conversation.role.store.record_contract import (
+    AUDIT_KINDS,
+    RECORD_KINDS,
+)
+from conversation.redaction import REDACTED, Redactor
 from conversation.role.hooks.hook_bus import HookBus
 from conversation.response_parse import DefaultResponseParser
-from conversation.role.types import HistoryEntry, RolePatch, RoleUpdate, RoleView
+from conversation.role.types import (
+    HistoryEntry,
+    Record,
+    RecordCategory,
+    RolePatch,
+    RoleUpdate,
+    RoleView,
+)
+from conversation.runtime.recovery import (
+    fold_action_outbox,
+    fold_effect_outbox,
+    incomplete_turns,
+    outbox_effects,
+    project_turn_ledger,
+)
 from conversation.turn_events import HistoryCommitted
 from conversation.types import (
     Activation,
     ActivationContext,
     ActivationDecision,
+    ActivationStrength,
     Effect,
     EffectResult,
     merge_activation_decision,
@@ -294,29 +316,31 @@ class ActivationDecisionTest(unittest.IsolatedAsyncioTestCase):
             role=RoleView(make_card("x"), {}, 0),
         )
 
-    def test_replace_requires_activation(self):
-        """replace 只能在 activate=True 时出现。"""
-        decision = ActivationDecision(True, replace=True, reason="urgent")
+    def test_strength_is_typed(self):
+        """强度是固定枚举；激活结论与原因仍做类型校验。"""
+        decision = ActivationDecision(
+            True, strength=ActivationStrength.QUEUED, reason="urgent"
+        )
         self.assertTrue(decision.activate)
-        self.assertTrue(decision.replace)
-        with self.assertRaises(ValueError):
-            ActivationDecision(False, replace=True)
+        self.assertIs(decision.strength, ActivationStrength.QUEUED)
         with self.assertRaises(TypeError):
             ActivationDecision(1)
         with self.assertRaises(TypeError):
-            ActivationDecision(True, replace=1)
+            ActivationDecision(True, strength="queued")
 
-    def test_merge_keeps_deny_and_replace_precedence(self):
-        """链聚合中否决优先，其次顶替，普通允许不覆盖已提升的结论。"""
+    def test_merge_keeps_deny_and_strongest_strength(self):
+        """链聚合中否决优先，其次取更强强度，普通允许不覆盖已提升的结论。"""
         allow = ActivationDecision(True, reason="allow")
-        replace = ActivationDecision(True, replace=True, reason="urgent")
+        queued = ActivationDecision(
+            True, strength=ActivationStrength.QUEUED, reason="urgent"
+        )
         deny = ActivationDecision(False, reason="deny")
-        self.assertIs(merge_activation_decision(allow, replace), replace)
-        self.assertIs(merge_activation_decision(replace, allow), replace)
-        self.assertIs(merge_activation_decision(replace, deny), deny)
+        self.assertIs(merge_activation_decision(allow, queued), queued)
+        self.assertIs(merge_activation_decision(queued, allow), queued)
+        self.assertIs(merge_activation_decision(queued, deny), deny)
 
     async def test_threshold_maps_scores_to_fixed_decision(self):
-        """阈值策略对外只返回 activate/replace，不暴露分数。"""
+        """阈值策略对外只返回激活结论与强度，不暴露分数。"""
         context = self._context()
         below = await threshold_activation(
             lambda _: 0.2,
@@ -324,7 +348,7 @@ class ActivationDecisionTest(unittest.IsolatedAsyncioTestCase):
             activate_threshold=0.6,
         )(context)
         self.assertFalse(below.activate)
-        self.assertFalse(below.replace)
+        self.assertIs(below.strength, ActivationStrength.DEFER)
 
         above = await threshold_activation(
             lambda _: 0.4,
@@ -332,21 +356,21 @@ class ActivationDecisionTest(unittest.IsolatedAsyncioTestCase):
             activate_threshold=0.6,
         )(context)
         self.assertTrue(above.activate)
-        self.assertFalse(above.replace)
+        self.assertIs(above.strength, ActivationStrength.DEFER)
 
-        replacing = await threshold_activation(
+        queued = await threshold_activation(
             lambda _: 0.6,
             lambda _: ActivationScore(0.4, "urgent"),
             activate_threshold=0.6,
-            replace_threshold=1.0,
+            queued_threshold=1.0,
         )(context)
-        self.assertTrue(replacing.activate)
-        self.assertTrue(replacing.replace)
+        self.assertTrue(queued.activate)
+        self.assertIs(queued.strength, ActivationStrength.QUEUED)
 
     def test_threshold_configuration_is_validated(self):
-        """顶替阈值不能低于激活阈值，评分值必须是有限数字。"""
+        """排队阈值不能低于激活阈值，评分值必须是有限数字。"""
         with self.assertRaises(ValueError):
-            threshold_activation(activate_threshold=0.8, replace_threshold=0.5)
+            threshold_activation(activate_threshold=0.8, queued_threshold=0.5)
         with self.assertRaises(TypeError):
             ActivationScore(True)
         with self.assertRaises(ValueError):
@@ -510,3 +534,185 @@ class HookBusTest(unittest.IsolatedAsyncioTestCase):
         calls.clear()
         await bus.observe("event", None)
         self.assertEqual(calls, ["first", "late"])
+
+
+class RedactionTest(unittest.TestCase):
+    """敏感字段与已知秘密值的递归脱敏。"""
+
+    def test_redacts_sensitive_fields_and_known_secret_values(self):
+        """secrets 字段整段替换，同一负载中出现的秘密文本也替换。"""
+        payload = {
+            "card": {"secrets": ["塔钥匙"]},
+            "events": [{"text": "塔钥匙在钟楼"}],
+            "auth": {"authorization": "Bearer secret"},
+        }
+        result = Redactor().redact(payload)
+        self.assertEqual(result["card"]["secrets"], REDACTED)
+        self.assertEqual(result["auth"]["authorization"], REDACTED)
+        self.assertNotIn("塔钥匙", json.dumps(result, ensure_ascii=False))
+        self.assertEqual(payload["card"]["secrets"], ["塔钥匙"])
+
+
+def _written_kinds() -> set[str]:
+    """静态扫描生产代码，收集所有写入记录流的 kind 字面量。"""
+    root = pathlib.Path(__file__).resolve().parents[2]
+    writer_names = {"_append_record", "_record", "_record_effect", "record"}
+    store_attrs = {"_records", "_store", "records", "store"}
+    kinds: set[str] = set()
+    for dirname in (
+        "conversation", "pipeline", "studio", "outbound", "inbound", "interfaces"
+    ):
+        for path in (root / dirname).rglob("*.py"):
+            if "tests" in path.parts:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    func = node.func
+                    name = (
+                        func.attr
+                        if isinstance(func, ast.Attribute)
+                        else getattr(func, "id", "")
+                    )
+                    first = node.args[0] if node.args else None
+                    is_str = (
+                        isinstance(first, ast.Constant)
+                        and isinstance(first.value, str)
+                    )
+                    if name in writer_names and is_str:
+                        kinds.add(first.value)
+                    elif (
+                        name == "append"
+                        and isinstance(func, ast.Attribute)
+                        and is_str
+                    ):
+                        value = func.value
+                        vname = (
+                            value.attr
+                            if isinstance(value, ast.Attribute)
+                            else getattr(value, "id", "")
+                        )
+                        if vname in store_attrs:
+                            kinds.add(first.value)
+                if (
+                    path.name == "role_store.py"
+                    and isinstance(node, ast.Tuple)
+                    and node.elts
+                    and isinstance(node.elts[0], ast.Constant)
+                    and isinstance(node.elts[0].value, str)
+                ):
+                    kinds.add(node.elts[0].value)
+    return kinds
+
+
+class RecordContractTest(unittest.TestCase):
+    """记录配对规范：kind 登记、写读分类与状态往返。"""
+
+    def test_registry_consistency(self):
+        """每个登记项的 kind/domain/category/writer/reader 都合法。"""
+        domains = {"role", "runtime", "agent", "outbound", "meeting", "studio"}
+        for kind, item in RECORD_KINDS.items():
+            self.assertEqual(item.kind, kind)
+            self.assertIn(item.domain, domains)
+            self.assertIsInstance(item.category, RecordCategory)
+            self.assertTrue(item.writer)
+            self.assertTrue(item.reader)
+
+    def test_every_written_kind_is_registered(self):
+        """生产代码写出的每个 kind 都必须在注册表登记。"""
+        missing = _written_kinds() - set(RECORD_KINDS)
+        self.assertEqual(missing, set(), f"未登记的记录 kind: {missing}")
+
+    def test_recovery_consumes_no_audit_kind(self):
+        """恢复投影不得消费 AUDIT kind（审计只泛读，不参与状态重建）。"""
+        root = pathlib.Path(__file__).resolve().parents[2]
+        source = (
+            root / "conversation" / "runtime" / "recovery.py"
+        ).read_text(encoding="utf-8")
+        for kind in AUDIT_KINDS:
+            self.assertNotIn(f'"{kind}"', source, f"恢复投影消费了审计 kind: {kind}")
+
+    def test_effect_outbox_roundtrip_carries_payload(self):
+        """effect_intent 的载荷能重建 Effect；receipt 落地后清空 outbox。"""
+        intent = Record(1, "effect_intent", {
+            "role_id": "b",
+            "source_id": "a",
+            "kind": "perceive",
+            "turn_id": "t1",
+            "trace_id": "tr",
+            "idempotency_key": "k1",
+            "effect": {
+                "source_id": "a",
+                "target_id": "b",
+                "kind": "perceive",
+                "data": {"text": "hi"},
+                "message_role": "user",
+                "activation": Activation.AUTO.value,
+                "strength": ActivationStrength.QUEUED.value,
+                "reason": "",
+                "meta": {"trace_id": "tr"},
+                "idempotency_key": "k1",
+            },
+        })
+        effects = outbox_effects(fold_effect_outbox([intent]))
+        self.assertEqual(len(effects), 1)
+        rebuilt = effects[0].effect
+        self.assertIsNotNone(rebuilt)
+        self.assertEqual(rebuilt.target_id, "b")
+        self.assertEqual(rebuilt.data["text"], "hi")
+        self.assertIs(rebuilt.strength, ActivationStrength.QUEUED)
+        receipt = Record(2, "effect_receipt", {
+            "idempotency_key": "k1", "accepted": True, "reason": "",
+        })
+        self.assertEqual(fold_effect_outbox([intent, receipt]), {})
+
+    def test_action_outbox_roundtrip(self):
+        """action_intent 无 result 时留在 outbox，result 落地后清空。"""
+        intent = Record(1, "action_intent", {
+            "role_id": "a", "turn_id": "t1", "action_id": "t1:step:0:action:0",
+            "action_type": "Say", "action": {"text": "hello"},
+        })
+        actions = fold_action_outbox([intent])
+        self.assertIn("t1:step:0:action:0", actions)
+        result = Record(2, "action_result", {
+            "action_id": "t1:step:0:action:0", "ok": True,
+        })
+        self.assertEqual(fold_action_outbox([intent, result]), {})
+
+    def test_turn_ledger_terminal_clears_open_turn(self):
+        """turn_started 打开账本，role_patch_committed 标记提交，终态清空。"""
+        records = [
+            Record(1, "turn_started", {
+                "role_id": "a", "turn_id": "t1", "trigger": {},
+                "observation_seq": 0, "strength": "defer", "meta": {},
+            }),
+            Record(2, "role_patch_committed", {
+                "role_id": "a", "turn_id": "t1", "step": 0,
+            }),
+        ]
+        states = project_turn_ledger(records)
+        turns = incomplete_turns(states)
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(turns[0].status, "started_postcommit")
+        self.assertEqual(turns[0].steps_committed, 1)
+        terminal = Record(3, "turn_completed", {
+            "role_id": "a", "turn_id": "t1", "result": {},
+        })
+        states = project_turn_ledger([*records, terminal])
+        self.assertEqual(incomplete_turns(states), [])
+
+    def test_pending_restores_as_incomplete_work(self):
+        """activation_pending 恢复为未完成意图，cleared 后消失。"""
+        pending = Record(1, "activation_pending", {
+            "role_id": "a", "trigger": {}, "observation_seq": 5,
+            "required": True, "strength": "queued", "meta": {},
+        })
+        turns = incomplete_turns(project_turn_ledger([pending]))
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(turns[0].status, "pending")
+        cleared = Record(2, "activation_pending_cleared", {
+            "role_id": "a", "reason": "released",
+        })
+        self.assertEqual(
+            incomplete_turns(project_turn_ledger([pending, cleared])), []
+        )

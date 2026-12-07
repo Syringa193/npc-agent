@@ -10,6 +10,7 @@ from typing import Any
 
 from conversation.role.protocols import ContextContributor
 
+from .index import LorebookIndex
 from .service import MemoryService
 from .store import MemoryStore
 
@@ -21,8 +22,10 @@ def install(
     contributor: ContextContributor | None = None,
     max_records: int = 6,
     max_memory_chars: int = 1200,
+    max_tokens: int | None = None,
     include_dialogue: bool = False,
     view_provider: Callable[[str], dict[str, Any]] | None = None,
+    index: LorebookIndex | None = None,
 ) -> MemoryService | None:
     """注册记忆 contributor；自定义来源直接注入，默认路径返回服务。"""
     if contributor is not None:
@@ -33,8 +36,10 @@ def install(
         service.contributor(
             max_records=max_records,
             max_chars=max_memory_chars,
+            max_tokens=max_tokens,
             include_dialogue=include_dialogue,
             view_provider=view_provider,
+            index=index,
         )
     )
     return service

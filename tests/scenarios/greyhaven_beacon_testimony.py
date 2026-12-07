@@ -176,7 +176,7 @@ def _history_texts(pipeline, role_id: str) -> str:
     return "\n".join(
         str(entry.payload.get("text", ""))
         for entry in pipeline.get_role_history(role_id)
-        if entry.kind in {"observation", "dialogue"}
+        if entry.text
     )
 
 

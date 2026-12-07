@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import tempfile
 import threading
 import unittest
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from studio.project import load_project
 from studio.server import StudioHTTPServer, StudioService
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -16,6 +20,27 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 class ServiceValidationTests(unittest.IsolatedAsyncioTestCase):
     """服务边界校验：呈现方式与来源字段在进入运行时前拒绝。"""
+
+    async def test_service_save_awaits_runtime_save(self) -> None:
+        """服务层保存必须等待运行时原子写入完成。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "project.json"
+            shutil.copy(EXAMPLES / "story.json", path)
+            service = StudioService(path)
+            await service.start()
+            try:
+                await service.update_role(
+                    {
+                        "role_id": "lin",
+                        "updates": {"persona": "服务层保存测试"},
+                    }
+                )
+                await service.save()
+                saved = load_project(path)
+            finally:
+                await service.close()
+        role = next(item for item in saved.roles if item.id == "lin")
+        self.assertEqual(role.persona, "服务层保存测试")
 
     async def test_submit_rejects_invalid_presentation_fields(self) -> None:
         """message_role 只允许 user/system，source_id 必须非空。"""
@@ -72,6 +97,44 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 with urlopen(request, timeout=10) as response:
                     body = response.read().decode("utf-8")
                     self.assertIn(marker, body)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            await service.close()
+
+    async def test_http_rejects_non_json_and_foreign_host(self) -> None:
+        """跨站表单与 DNS rebinding 不能借本机工作台执行写操作。"""
+        service = StudioService(EXAMPLES / "story.json")
+        await service.start()
+        server = StudioHTTPServer(
+            ("127.0.0.1", 0), service, asyncio.get_running_loop()
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            host, port = server.server_address[:2]
+            base = f"http://{host}:{port}"
+            plain = Request(
+                base + "/api/submit",
+                data=json.dumps(
+                    {"audience": "lin", "text": "hello"}
+                ).encode("utf-8"),
+                headers={"Content-Type": "text/plain"},
+                method="POST",
+            )
+            with self.assertRaises(HTTPError) as non_json:
+                urlopen(plain, timeout=10)
+            self.assertEqual(non_json.exception.code, 400)
+
+            foreign = Request(
+                base + "/api/state",
+                headers={"Host": "evil.example"},
+                method="GET",
+            )
+            with self.assertRaises(HTTPError) as wrong_host:
+                urlopen(foreign, timeout=10)
+            self.assertEqual(wrong_host.exception.code, 403)
         finally:
             server.shutdown()
             server.server_close()

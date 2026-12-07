@@ -64,7 +64,7 @@ class GreyhavenCombinedSaveTest(unittest.IsolatedAsyncioTestCase):
                     for entry in history
                     if entry.payload.get("text") == "你看见谁上塔了吗？"
                 )
-                self.assertEqual(observation.kind, "observation")
+                self.assertEqual(observation.kind, "message")
                 self.assertEqual(observation.source_id, "player")
 
     async def test_load_clears_target_records(self):

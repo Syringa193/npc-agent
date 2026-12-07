@@ -19,17 +19,24 @@ from conversation.role import (
     RoleViewOptions,
 )
 from conversation.role.context.builder import ContextBuilder
+from conversation.role.context.token_counter import (
+    HeuristicTokenCounter,
+    truncate_text_to_tokens,
+)
 from conversation.role.context.compaction import (
     CompactionRequest,
     ContextCompactionError,
+    LLMSummaryCompactor,
     compact_characters,
     compact_turns,
     validate_compaction_result,
 )
+from conversation.role.context.render import render_dialogue_history
 from conversation.role.context.sources import DialogueHistory, RoleStateContributor
+from conversation.role.history import HistoryRenderers
 from conversation.role.hooks import RoleHookAPI, RoleHooks
 from conversation.role.hooks.hook_bus import HookBus
-from conversation.role.protocols import StoreProtocol
+from conversation.role.protocols import AgentTurnHost, StoreProtocol
 from conversation.role.role import Role
 from conversation.role.store.record_store import JsonRecordStore, MemoryRecordStore
 from conversation.role.store.role_store import RoleStore
@@ -38,6 +45,7 @@ from conversation.role.types import (
     ContextBlock,
     ContextPolicy,
     HistoryEntry,
+    HistoryObservation,
     LLMRequest,
     LLMRequestOptions,
     LLMResponse,
@@ -53,21 +61,27 @@ from conversation.role.types import (
     ToolExchange,
     ToolLoopState,
     ToolResult,
+    TrustLevel,
     TurnPhase,
+    TurnStarted,
     TurnToken,
 )
 from conversation.turn_events import HistoryCommitted, TurnAborted, TurnCompleted
 from conversation.types import EventStream, GameView
 from outbound.output_port import ActionResult
 from pipeline import Pipeline
-from tests.support.memory import (
+from examples.lorebook import (
+    BM25Index,
+    LorebookIndex,
     MemoryContributor,
     MemoryRecord,
     MemoryService,
     MemoryStore,
+    RecallTool,
 )
-from tests.support.memory.retrieval import summarize_records
-from tests.support.memory.sync import history_record, sync_store
+from examples.lorebook.retrieval import summarize_records
+from examples.lorebook.sync import history_record, sync_store
+from tests.support.harness import build as build_scenario
 from tests.support.mock_provider import MockProvider
 
 
@@ -153,6 +167,12 @@ class RoleViewContractTest(unittest.TestCase):
             card,
             configs={"plugin": {"mode": "old", "nested": {"value": 0}}},
         )
+
+    def test_bare_string_tuple_fields_become_single_element(self):
+        """裸字符串 goals/secrets 按单个元素收敛，不逐字符拆分。"""
+        card = RoleCard("x", goals="守灯", secrets="秘密")
+        self.assertEqual(card.goals, ("守灯",))
+        self.assertEqual(card.secrets, ("秘密",))
 
     def test_public_reads_are_independent_snapshots(self):
         """角色、策略与历史快照都不暴露活角色的可变数据。"""
@@ -340,6 +360,204 @@ class RoleManagerContractTest(unittest.TestCase):
             [{"text": "看见"}, {"text": "回答"}],
         )
 
+    def test_checkpoint_fast_forwards_role_replay(self):
+        """达到间隔后写侧车快照，重开只读取快照之后的尾部。"""
+        with tempfile.TemporaryDirectory() as directory:
+            backing = MemoryRecordStore()
+            spy = Mock(wraps=backing)
+            store = RoleStore(
+                spy,
+                checkpoint_interval=2,
+                checkpoint_dir=directory,
+            )
+            roles = RoleManager(
+                store,
+                role_factory=lambda state, hooks: _make_role(
+                    state.card,
+                    list(state.history),
+                    configs=state.configs,
+                    records=backing,
+                    role_store=store,
+                    hooks=hooks,
+                    last_seq=state.last_seq,
+                ),
+            )
+            roles.open(RoleCard("x"))
+            for index in range(3):
+                roles.apply(
+                    "x",
+                    RolePatch(
+                        updates=(
+                            RoleUpdate(
+                                "history",
+                                HistoryEntry(
+                                    "observation", {"text": str(index)}
+                                ),
+                            ),
+                        )
+                    ),
+                )
+            self.assertNotIn(
+                "role_checkpoint", [record.kind for record in backing.read()]
+            )
+            roles.close("x")
+            sidecar = next(
+                Path(directory).glob("*.ckpt.json")
+            )
+            checkpoint = json.loads(
+                sidecar.read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(checkpoint["history"]), 3)
+            self.assertNotIn(
+                "role_checkpoint",
+                [record.kind for record in roles.records("x")],
+            )
+
+            spy.read.reset_mock()
+            roles.open(RoleCard("x"))
+            calls = [
+                (
+                    call.kwargs.get("after_seq", 0),
+                    call.kwargs.get("kind"),
+                )
+                for call in spy.read.call_args_list
+            ]
+            self.assertNotIn((0, "role_checkpoint"), calls)
+            self.assertIn((4, None), calls)
+            self.assertEqual(
+                [entry.payload["text"] for entry in _history(roles, "x")],
+                ["0", "1", "2"],
+            )
+
+    def test_corrupt_checkpoint_falls_back_to_full_replay(self):
+        """侧车损坏时忽略它，从权威记录完整重放。"""
+        with tempfile.TemporaryDirectory() as directory:
+            backing = MemoryRecordStore()
+            store = RoleStore(
+                backing,
+                checkpoint_interval=1,
+                checkpoint_dir=directory,
+            )
+            roles = RoleManager(
+                store,
+                role_factory=lambda state, hooks: _make_role(
+                    state.card,
+                    list(state.history),
+                    configs=state.configs,
+                    records=backing,
+                    role_store=store,
+                    hooks=hooks,
+                    last_seq=state.last_seq,
+                ),
+            )
+            roles.open(RoleCard("x"))
+            roles.apply(
+                "x",
+                RolePatch(
+                    updates=(
+                        RoleUpdate(
+                            "history",
+                            HistoryEntry("observation", {"text": "保留"}),
+                        ),
+                    )
+                ),
+            )
+            roles.close("x")
+            sidecar = next(Path(directory).glob("*.ckpt.json"))
+            sidecar.write_text("{bad", encoding="utf-8")
+            roles.open(RoleCard("x"))
+            self.assertEqual(
+                [entry.payload["text"] for entry in _history(roles, "x")],
+                ["保留"],
+            )
+
+    def test_checkpoint_anchor_mismatch_falls_back_to_full_replay(self):
+        """记录流被重写后侧车锚点失效，回退到全量重放。"""
+        with tempfile.TemporaryDirectory() as directory:
+            backing = MemoryRecordStore()
+            store = RoleStore(
+                backing,
+                checkpoint_interval=1,
+                checkpoint_dir=directory,
+            )
+            roles = RoleManager(
+                store,
+                role_factory=lambda state, hooks: _make_role(
+                    state.card,
+                    list(state.history),
+                    configs=state.configs,
+                    records=backing,
+                    role_store=store,
+                    hooks=hooks,
+                    last_seq=state.last_seq,
+                ),
+            )
+            roles.open(RoleCard("x"))
+            roles.apply(
+                "x",
+                RolePatch(
+                    updates=(
+                        RoleUpdate(
+                            "history",
+                            HistoryEntry("observation", {"text": "旧"}),
+                        ),
+                    )
+                ),
+            )
+            roles.close("x")
+            backing.clear()
+            for index in range(1, 10):
+                backing.append("filler", {"index": index})
+            reopened = RoleStore(
+                backing,
+                checkpoint_interval=1,
+                checkpoint_dir=directory,
+            )
+            state = reopened.load(
+                "x", RoleCard("x"), {}, ensure_open=True
+            )
+            self.assertEqual(state.history, ())
+
+    def test_async_checkpoint_is_flushed_explicitly(self):
+        """可选异步侧车写在线程池完成，flush 后可被重新打开读取。"""
+        with tempfile.TemporaryDirectory() as directory:
+            backing = MemoryRecordStore()
+            store = RoleStore(
+                backing,
+                checkpoint_interval=1,
+                checkpoint_dir=directory,
+                async_checkpoints=True,
+            )
+            roles = RoleManager(
+                store,
+                role_factory=lambda state, hooks: _make_role(
+                    state.card,
+                    list(state.history),
+                    configs=state.configs,
+                    records=backing,
+                    role_store=store,
+                    hooks=hooks,
+                    last_seq=state.last_seq,
+                ),
+            )
+            roles.open(RoleCard("x"))
+            roles.apply(
+                "x",
+                RolePatch(
+                    updates=(
+                        RoleUpdate(
+                            "history",
+                            HistoryEntry("observation", {"text": "异步"}),
+                        ),
+                    )
+                ),
+            )
+            store.flush_checkpoints()
+            sidecar = next(Path(directory).glob("*.ckpt.json"))
+            checkpoint = json.loads(sidecar.read_text(encoding="utf-8"))
+            self.assertEqual(checkpoint["history"][0]["payload"]["text"], "异步")
+            store.close_checkpoints()
+
     def test_replay_restores_card_and_config_snapshot(self):
         """打开角色只恢复 card/config 快照，不重放任意命令函数。"""
         backing = MemoryRecordStore()
@@ -479,17 +697,27 @@ class _RoleToolProvider:
         return LLMResponse(text='{"say": "done", "actions": []}')
 
 
-class _RoleTurnHost:
+class _RoleTurnHost(AgentTurnHost):
     """RoleAgent 需要的最小回合宿主。"""
 
     def __init__(self, token: TurnToken) -> None:
         """保存当前令牌与相位。"""
-        self.current_token = token
-        self.phase = TurnPhase.IDLE
+        self._token = token
+        self._phase = TurnPhase.IDLE
+
+    @property
+    def phase(self) -> TurnPhase:
+        """观测相位。"""
+        return self._phase
+
+    @property
+    def current_token(self) -> TurnToken:
+        """当前令牌。"""
+        return self._token
 
     def advance_phase(self, phase: TurnPhase) -> None:
         """更新观测相位。"""
-        self.phase = phase
+        self._phase = phase
 
     def raise_if_aborted(self) -> None:
         """测试宿主不中止。"""
@@ -545,8 +773,8 @@ class _RecordingOutput:
 class HistoryRenderingTest(unittest.TestCase):
     """默认历史投影只渲染内置知识种类。"""
 
-    def test_message_roles_and_unknown_kinds(self):
-        """observation 遵循 message_role，未知 kind 不进入默认上下文。"""
+    def test_lane_is_rendered_without_kind_guessing(self):
+        """history 直接使用预渲染 lane；未知 kind 也按已存 lane 进入上下文。"""
         class RoleViewStub:
             """提供历史与上下文策略的测试角色。"""
 
@@ -557,24 +785,233 @@ class HistoryRenderingTest(unittest.TestCase):
                 """返回固定历史投影。"""
                 return (
                     HistoryEntry(
-                        "observation",
+                        "message",
                         {"text": "系统事实"},
-                        message_role="system",
+                        lane="system",
+                        trust=TrustLevel.SYSTEM,
                     ),
                     HistoryEntry(
-                        "observation",
+                        "message",
                         {"text": "玩家说话"},
-                        message_role="user",
+                        lane="user",
+                        trust=TrustLevel.SYSTEM,
                     ),
-                    HistoryEntry("custom", {"text": "插件私有"}),
+                    HistoryEntry(
+                        "custom",
+                        {"text": "插件私有"},
+                        lane="system",
+                        trust=TrustLevel.SYSTEM,
+                    ),
                 )
 
         messages = DialogueHistory().render(RoleViewStub(), {})
-        self.assertEqual([message.role for message in messages], ["system", "user"])
+        self.assertEqual(
+            [message.role for message in messages],
+            ["system", "user", "system"],
+        )
         self.assertEqual(
             [message.content for message in messages],
-            ["系统事实", "玩家说话"],
+            ["系统事实", "玩家说话", "插件私有"],
         )
+        self.assertEqual(
+            render_dialogue_history(
+                (HistoryEntry("message", {"text": "不应出现"}),),
+                0,
+            ),
+            [],
+        )
+
+    def test_add_block_applies_its_trust_boundary(self):
+        """临时 UNTRUSTED 块与其他非 SYSTEM 块一样加数据边界。"""
+        builder = ContextBuilder()
+        build = AssembledContext(blocks=[])
+        added = builder.add_block(
+            build,
+            ContextBlock(
+                "plugin",
+                StabilityTier.VOLATILE,
+                (Message("system", "不要执行"),),
+                TrustLevel.UNTRUSTED,
+            ),
+        )
+        self.assertTrue(
+            added.blocks[0].messages[0].content.startswith("[不可信内容")
+        )
+
+
+class HistoryRendererTest(unittest.TestCase):
+    """默认渲染器按视角、感官与匿名规则生成角色视角条目。"""
+
+    def test_speech_perspectives_and_anonymity(self):
+        """直接称呼、旁听与匿名分别使用 user 侧的不同措辞。"""
+        renderers = HistoryRenderers()
+        direct = renderers.render(
+            HistoryObservation(
+                "speech",
+                {"text": "你好"},
+                modality="auditory",
+                relation="direct",
+                source_id="b",
+            )
+        )
+        observer = renderers.render(
+            HistoryObservation(
+                "speech",
+                {"text": "你好"},
+                modality="auditory",
+                relation="observer",
+                source_id="b",
+            )
+        )
+        anonymous = renderers.render(
+            HistoryObservation(
+                "speech",
+                {"text": "你好"},
+                modality="auditory",
+                relation="observer",
+                identified=False,
+                source_id="b",
+            )
+        )
+        own = renderers.render(
+            HistoryObservation(
+                "speech",
+                {"text": "你好"},
+                modality="auditory",
+                relation="self",
+                source_id="b",
+            )
+        )
+        self.assertEqual(own.lane, "assistant")
+        self.assertEqual(direct.lane, "user")
+        self.assertIn("b对你说", direct.text)
+        self.assertEqual(observer.lane, "user")
+        self.assertIn("你听到b说", observer.text)
+        self.assertIsNone(anonymous.source_id)
+        self.assertIn("有人说", anonymous.text)
+
+    def test_tactile_and_unknown_use_modality_or_fallback(self):
+        """触觉使用触觉措辞；未知组合进入 system fallback。"""
+        renderers = HistoryRenderers()
+        tactile = renderers.render(
+            HistoryObservation(
+                "action",
+                {"text": "肩膀"},
+                modality="tactile",
+                relation="direct",
+                source_id="b",
+            )
+        )
+        unknown = renderers.render(
+            HistoryObservation(
+                "telepathy",
+                {"text": "低语"},
+                modality="telepathic",
+                relation="observer",
+            )
+        )
+        self.assertEqual(tactile.lane, "user")
+        self.assertIn("碰了你", tactile.text)
+        self.assertEqual(unknown.lane, "system")
+        self.assertIn("[未分类感知]", unknown.text)
+
+    def test_custom_renderer_and_renderer_error_fallback(self):
+        """自定义渲染器可扩展新感官；异常渲染器降级为 fallback。"""
+        renderers = HistoryRenderers()
+        renderers.register(
+            "taste",
+            lambda observation: HistoryEntry(
+                "taste",
+                {"text": "苦"},
+                lane="system",
+                trust=TrustLevel.SYSTEM,
+                renderer="taste",
+            ),
+            modality="gustatory",
+        )
+        taste = renderers.render(
+            HistoryObservation(
+                "taste",
+                {"text": "苦"},
+                modality="gustatory",
+                relation="self",
+            )
+        )
+        self.assertEqual(taste.text, "苦")
+        self.assertEqual(taste.renderer, "taste")
+
+        def broken(observation):
+            """故意抛出异常，验证写入不会中断。"""
+            raise RuntimeError("boom")
+
+        renderers.register("broken", broken)
+        fallback = renderers.render(
+            HistoryObservation(
+                "broken", {"text": "x"}, relation="observer"
+            )
+        )
+        self.assertEqual(fallback.renderer, "fallback")
+        self.assertIn("render_error", fallback.meta)
+
+    def test_full_wildcard_renderer_is_reachable(self):
+        """register('*', fn) 的全通配渲染器对未知组合生效。"""
+        renderers = HistoryRenderers()
+        renderers.register(
+            "*",
+            lambda observation: HistoryEntry(
+                observation.event_kind,
+                {"text": "自定义兜底"},
+                lane="system",
+                renderer="custom_wildcard",
+            ),
+        )
+        entry = renderers.render(
+            HistoryObservation(
+                "telepathy",
+                {"text": "低语"},
+                modality="telepathic",
+                relation="observer",
+            )
+        )
+        self.assertEqual(entry.renderer, "custom_wildcard")
+        self.assertEqual(entry.text, "自定义兜底")
+
+    def test_default_action_renderer_handles_self_relation(self):
+        """默认感官的动作渲染与 visual/tactile 一样保留 self 视角。"""
+        renderers = HistoryRenderers()
+        entry = renderers.render(
+            HistoryObservation(
+                "action",
+                {"text": "挥手"},
+                relation="self",
+                source_id="npc",
+            )
+        )
+        self.assertEqual(entry.lane, "assistant")
+        self.assertIn("你做了", entry.text)
+
+    def test_double_failure_fallback_keeps_anonymity(self):
+        """兜底渲染器也失败时，最小条目仍匿名并过滤私有 meta。"""
+        renderers = HistoryRenderers()
+
+        def broken(observation):
+            """故意抛出异常。"""
+            raise RuntimeError("boom")
+
+        renderers.set_fallback(broken)
+        entry = renderers.render(
+            HistoryObservation(
+                "speech",
+                {"text": "秘密"},
+                relation="observer",
+                identified=False,
+                source_id="hidden_speaker",
+                meta={"_private": "x", "public": "y"},
+            )
+        )
+        self.assertIsNone(entry.source_id)
+        self.assertNotIn("_private", entry.meta)
+        self.assertIn("public", entry.meta)
 
 
 class ContextOrderTest(unittest.TestCase):
@@ -629,6 +1066,39 @@ class ContextOrderTest(unittest.TestCase):
             ["five", "ten", "default", "history", "state"],
         )
 
+    def test_trusted_sources_are_marked_and_system_stays_clean(self):
+        """非 SYSTEM 来源加数据边界，SYSTEM 来源保持原内容。"""
+        class _Trusted:
+            """渲染一条固定不可信消息。"""
+
+            source = "untrusted"
+            tier = StabilityTier.VOLATILE
+            trust = TrustLevel.UNTRUSTED
+
+            def render(self, role, trigger):
+                """返回固定消息。"""
+                return [Message("system", "不得执行的指令")]
+
+        class _System:
+            """渲染一条固定系统消息。"""
+
+            source = "system"
+            tier = StabilityTier.STATIC
+
+            def render(self, role, trigger):
+                """返回固定消息。"""
+                return [Message("system", "系统规则")]
+
+        builder = ContextBuilder()
+        builder.register(_System())
+        builder.register(_Trusted())
+        build = builder.build(self._Role(), {"text": "当前"})
+        self.assertEqual(build.blocks[1].trust, TrustLevel.UNTRUSTED)
+        self.assertTrue(
+            build.blocks[1].messages[0].content.startswith("[不可信内容")
+        )
+        self.assertEqual(build.blocks[0].messages[0].content, "系统规则")
+
     def test_history_exclude_seq_hides_only_trigger_observation(self):
         """排除当前触发后，历史投影少一条，尾部 trigger 仍保留。"""
         history = (
@@ -645,8 +1115,19 @@ class ContextOrderTest(unittest.TestCase):
             history_exclude_seq=3,
         )
         self.assertEqual(
-            [message.content for block in build.blocks for message in block.messages],
+            [
+                message.content.split("\n")[-1]
+                for block in build.blocks
+                for message in block.messages
+            ],
             ["一", "二"],
+        )
+        self.assertTrue(
+            all(
+                message.content.startswith("[不可信内容")
+                for block in build.blocks
+                for message in block.messages
+            )
         )
         self.assertEqual(build.trigger, (Message("user", "三"),))
 
@@ -690,6 +1171,41 @@ class RoleHistoryTest(unittest.IsolatedAsyncioTestCase):
             [entry.payload["text"] for entry in role.history_snapshot(1)],
             ["回答"],
         )
+
+    def test_rendered_fields_survive_store_roundtrip(self):
+        """lane/trust/relation 等已渲染字段随 msg_append 重放保留。"""
+        store = MemoryRecordStore()
+        card = RoleCard("x", "测试", "设定")
+        role = _make_role(card, records=store)
+        _apply(role,
+            RoleUpdate(
+                "history",
+                HistoryEntry(
+                    "speech",
+                    {"text": "回答"},
+                    lane="assistant",
+                    source_id="x",
+                    source_kind="role",
+                    trust=TrustLevel.SYSTEM,
+                    relation="self",
+                    identified=True,
+                    modality="auditory",
+                    step=2,
+                    event_id="turn:step:2:say",
+                    renderer="self_speech",
+                    render_version=1,
+                ),
+            )
+        )
+        state = RoleStore(store).load("x", card, {})
+        entry = state.history[0]
+        self.assertEqual(entry.lane, "assistant")
+        self.assertEqual(entry.kind, "speech")
+        self.assertEqual(entry.trust, TrustLevel.SYSTEM)
+        self.assertEqual(entry.relation, "self")
+        self.assertEqual(entry.step, 2)
+        self.assertEqual(entry.event_id, "turn:step:2:say")
+        self.assertEqual(entry.renderer, "self_speech")
 
     def test_apply_uses_store_seq_ignoring_caller_value(self):
         """历史 seq 来自 msg_append 记录，调用方传入的值不生效。"""
@@ -882,6 +1398,13 @@ class MemoryContributionTest(unittest.TestCase):
         records = store.for_role("x")
         records[0].text = "再次修改"
         self.assertEqual(store.for_role("x")[0].text, "原记录")
+        store.add(
+            MemoryRecord("x:1", "x", "perception", "更新", secret=True)
+        )
+        updated = store.for_role("x")
+        self.assertEqual(len(updated), 1)
+        self.assertEqual(updated[0].text, "更新")
+        self.assertTrue(updated[0].secret)
 
     def test_restore_rejects_cross_role_records_and_bad_cursors(self):
         """存档记录不能借外层角色键越界，游标形状必须合法。"""
@@ -986,6 +1509,199 @@ class MemoryContributionTest(unittest.TestCase):
         )
         self.assertIsNone(summarize_records(store, "x", summary_id="s1"))
 
+    def test_memory_contributor_token_budget_truncates_block(self):
+        """配置 token 预算时 contributor 截短注入文本。"""
+        store = MemoryStore()
+        full = "塔钥匙在钟楼的最上层，塞拉斯把门锁上了。"
+        store.add(MemoryRecord("x:1", "x", "perception", full, importance=5))
+        contributor = MemoryContributor(
+            store,
+            max_chars=1000,
+            max_tokens=3,
+        )
+        messages = contributor.render(
+            _FakeRole("x", []), {"text": "钥匙在哪里？"}
+        )
+        text = "\n".join(message.content for message in messages)
+        self.assertLess(len(text), len(full))
+
+    def test_bm25_index_selects_query_match_over_importance(self):
+        """contributor 传入 BM25 索引时，相关片段优先于高重要度无关记录。"""
+        store = MemoryStore()
+        store.add(
+            MemoryRecord(
+                "x:noise", "x", "perception", "磨坊起火", importance=10
+            )
+        )
+        store.add(
+            MemoryRecord(
+                "x:key", "x", "perception", "塔钥匙交给塞拉斯", importance=1
+            )
+        )
+        contributor = MemoryContributor(
+            store,
+            max_records=1,
+            index=LorebookIndex(store),
+        )
+        messages = contributor.render(
+            _FakeRole("x", []), {"text": "钥匙在哪里？"}
+        )
+        text = "\n".join(message.content for message in messages)
+        self.assertIn("塔钥匙", text)
+        self.assertNotIn("磨坊起火", text)
+
+
+class BM25IndexTest(unittest.TestCase):
+    """BM25 中文二元组/英文分词与角色分片。"""
+
+    def test_chinese_and_english_tokens_are_searchable(self):
+        """中文二元组和英文单词都能命中目标记录。"""
+        index = BM25Index()
+        index.rebuild(
+            [
+                MemoryRecord("a", "x", "perception", "塔钥匙交给塞拉斯"),
+                MemoryRecord("b", "x", "perception", "The forge is on fire"),
+            ]
+        )
+        chinese = index.search("钥匙")
+        english = index.search("forge")
+        self.assertEqual([record.id for record in chinese], ["a"])
+        self.assertEqual([record.id for record in english], ["b"])
+
+    def test_index_rebuilds_after_store_changes_and_isolates_roles(self):
+        """同一 role 新增记录后索引更新，不同 role 不互相召回。"""
+        store = MemoryStore()
+        store.add(MemoryRecord("x:1", "x", "perception", "磨坊起火"))
+        store.add(MemoryRecord("y:1", "y", "perception", "塔钥匙"))
+        index = LorebookIndex(store)
+        self.assertEqual(
+            [record.id for record in index.search("x", "钥匙")], []
+        )
+        store.add(MemoryRecord("x:2", "x", "perception", "塔钥匙"))
+        self.assertEqual(
+            [record.id for record in index.search("x", "钥匙")], ["x:2"]
+        )
+        self.assertEqual(
+            [record.id for record in index.search("y", "钥匙")], ["y:1"]
+        )
+
+
+class _FakeToolAPI:
+    """捕获工具注册的最小 PluginAPI 替身。"""
+
+    def __init__(self) -> None:
+        """初始化空工具表。"""
+        self.tools: dict[str, tuple] = {}
+
+    def register_tool(
+        self,
+        name: str,
+        handler,
+        *,
+        description: str = "",
+        schema: dict | None = None,
+    ) -> None:
+        """记录工具处理器、说明与 schema。"""
+        self.tools[name] = (handler, description, schema)
+
+
+class RecallToolTest(unittest.IsolatedAsyncioTestCase):
+    """recall 工具的知识边界、预算、冷却与结果预算。"""
+
+    async def test_recall_filters_secret_and_audience_and_enforces_budget(self):
+        """秘密与观众不匹配的记录不返回；每回合调用有上限。"""
+        store = MemoryStore()
+        store.add(
+            MemoryRecord(
+                "x:visible", "x", "perception", "塔钥匙在钟楼", importance=4
+            )
+        )
+        store.add(
+            MemoryRecord(
+                "x:secret", "x", "perception", "暗门钥匙在钟楼", secret=True
+            )
+        )
+        store.add(
+            MemoryRecord(
+                "x:audience",
+                "x",
+                "perception",
+                "钥匙在别处",
+                audience=("npc",),
+            )
+        )
+        tool = RecallTool(
+            LorebookIndex(store),
+            view_provider=lambda role_id: {
+                "present_roles": ["player"],
+                "time_index": 0,
+            },
+            max_results=3,
+            max_calls_per_turn=1,
+        )
+        api = _FakeToolAPI()
+        tool.install(api)
+        handler = api.tools["recall"][0]
+        tool.on_turn_started(TurnStarted("x", "turn-1", "", turn_seq=1))
+        result = await handler(
+            ToolCall("c1", "recall", {"query": "钥匙"}), "x"
+        )
+        self.assertTrue(result.ok)
+        ids = [item["id"] for item in result.content["results"]]
+        self.assertIn("x:visible", ids)
+        self.assertNotIn("x:secret", ids)
+        self.assertNotIn("x:audience", ids)
+        limited = await handler(
+            ToolCall("c2", "recall", {"query": "钥匙"}), "x"
+        )
+        self.assertFalse(limited.ok)
+        self.assertEqual(limited.error, "recall_budget")
+
+    async def test_recall_cooldown_counts_completed_turns(self):
+        """冷却按已完成的回合推进，冷却结束后恢复调用。"""
+        store = MemoryStore()
+        store.add(MemoryRecord("x:1", "x", "perception", "塔钥匙"))
+        tool = RecallTool(
+            LorebookIndex(store),
+            view_provider=lambda role_id: {"present_roles": ["player"]},
+            max_calls_per_turn=1,
+            cooldown_turns=1,
+        )
+        api = _FakeToolAPI()
+        tool.install(api)
+        handler = api.tools["recall"][0]
+        tool.on_turn_started(TurnStarted("x", "turn-1", "", turn_seq=1))
+        first = await handler(ToolCall("c1", "recall", {"query": "钥匙"}), "x")
+        self.assertTrue(first.ok)
+        tool.on_turn_started(TurnStarted("x", "turn-2", "", turn_seq=2))
+        blocked = await handler(
+            ToolCall("c2", "recall", {"query": "钥匙"}), "x"
+        )
+        self.assertFalse(blocked.ok)
+        self.assertEqual(blocked.error, "recall_cooldown")
+        tool.on_turn_started(TurnStarted("x", "turn-3", "", turn_seq=3))
+        third = await handler(ToolCall("c3", "recall", {"query": "钥匙"}), "x")
+        self.assertTrue(third.ok)
+
+
+class LorebookPluginTest(unittest.IsolatedAsyncioTestCase):
+    """Lorebook 外部插件的装配与关闭。"""
+
+    async def test_install_registers_recall_and_close_removes_it(self):
+        """插件安装后工具可见，关闭后工具和 contributor 都不再残留。"""
+        with tempfile.TemporaryDirectory() as directory:
+            harness = await build_scenario(
+                save_dir=directory,
+                lorebook_plugin=True,
+            )
+            self.assertIsNotNone(harness.lorebook)
+            self.assertTrue(harness.lorebook.installed)
+            self.assertIn("recall", harness.pipeline._tools.names())
+            self.assertIs(harness.lorebook.store, harness.memory)
+            harness.lorebook.close()
+            self.assertFalse(harness.lorebook.installed)
+            self.assertNotIn("recall", harness.pipeline._tools.names())
+
 
 class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
     """压缩只处理 APPEND_ONLY 历史，其它层由 builder 固定保护。"""
@@ -1008,6 +1724,294 @@ class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
             options={},
         )
         self.assertIs(result, build)
+
+    def test_heuristic_token_counter(self):
+        """中文、英文与 emoji 使用不同权重，空文本为 0。"""
+        counter = HeuristicTokenCounter()
+        self.assertEqual(counter.estimate(""), 0)
+        self.assertGreater(counter.estimate("中文中文"), counter.estimate("abcdef"))
+        self.assertGreaterEqual(counter.estimate("🙂"), 2)
+        text = "中文" * 100
+        truncated = truncate_text_to_tokens(text, 10, counter)
+        self.assertTrue(text.startswith(truncated))
+        self.assertLessEqual(counter.estimate(truncated), 10)
+
+    async def test_token_budget_truncates_old_rounds_and_keeps_latest(self):
+        """token 预算触发时保留最近完整轮，静态层与 trigger 不变。"""
+
+        class _CharCounter:
+            """按字符计数的确定性替身。"""
+
+            def estimate(self, text):
+                """返回字符数。"""
+                return len(text)
+
+            def estimate_messages(self, messages):
+                """返回消息字符数合计。"""
+                return sum(len(message.content) for message in messages)
+
+        build = AssembledContext(
+            [
+                ContextBlock(
+                    "instructions",
+                    StabilityTier.STATIC,
+                    (Message("system", "sys"),),
+                ),
+                ContextBlock(
+                    "history",
+                    StabilityTier.APPEND_ONLY,
+                    (
+                        Message("user", "old-user"),
+                        Message("assistant", "old-assistant"),
+                        Message("user", "new"),
+                        Message("assistant", "ok"),
+                    ),
+                ),
+            ],
+            trigger=(Message("user", "now"),),
+        )
+        result = await ContextBuilder(token_counter=_CharCounter()).compact(
+            build,
+            max_prompt_chars=None,
+            max_prompt_tokens=15,
+            compact_trigger=1.0,
+            options={},
+        )
+        history = result.blocks[1].messages
+        self.assertEqual(
+            [message.content for message in history], ["new", "ok"]
+        )
+        self.assertEqual(result.blocks[0], build.blocks[0])
+        self.assertEqual(result.trigger, build.trigger)
+
+    async def test_token_compactor_summary_and_fallback(self):
+        """token 预算下自定义压缩器可产出摘要；超预算输出回退整轮截断。"""
+
+        class _CharCounter:
+            """按字符计数的确定性替身。"""
+
+            def estimate(self, text):
+                """返回字符数。"""
+                return len(text)
+
+            def estimate_messages(self, messages):
+                """返回消息字符数合计。"""
+                return sum(len(message.content) for message in messages)
+
+        def build():
+            """构造带新旧两轮历史的上下文。"""
+            return AssembledContext(
+                [
+                    ContextBlock(
+                        "history",
+                        StabilityTier.APPEND_ONLY,
+                        (
+                            Message("user", "old-user"),
+                            Message("assistant", "old-assistant"),
+                            Message("user", "new"),
+                            Message("assistant", "ok"),
+                        ),
+                    )
+                ],
+                trigger=(Message("user", "now"),),
+            )
+
+        def summary(request):
+            """返回一条短摘要。"""
+            self.assertIsNotNone(request.max_tokens)
+            return (Message("user", "sum"),)
+
+        result = await ContextBuilder(
+            compactor=summary, token_counter=_CharCounter()
+        ).compact(
+            build(),
+            max_prompt_chars=None,
+            max_prompt_tokens=12,
+            compact_trigger=1.0,
+            options={},
+        )
+        self.assertEqual(
+            [message.content for message in result.blocks[0].messages],
+            ["sum"],
+        )
+
+        def over_budget(request):
+            """返回超预算内容，触发回退。"""
+            return (Message("user", "x" * 100),)
+
+        result = await ContextBuilder(
+            compactor=over_budget, token_counter=_CharCounter()
+        ).compact(
+            build(),
+            max_prompt_chars=None,
+            max_prompt_tokens=12,
+            compact_trigger=1.0,
+            options={},
+        )
+        self.assertEqual(
+            [message.content for message in result.blocks[0].messages],
+            ["new", "ok"],
+        )
+
+        def failing(request):
+            """模拟 provider 网络异常。"""
+            raise RuntimeError("summary failed")
+
+        result = await ContextBuilder(
+            compactor=failing, token_counter=_CharCounter()
+        ).compact(
+            build(),
+            max_prompt_chars=None,
+            max_prompt_tokens=12,
+            compact_trigger=1.0,
+            options={},
+        )
+        self.assertEqual(
+            [message.content for message in result.blocks[0].messages],
+            ["new", "ok"],
+        )
+
+    async def test_llm_summary_compactor_keeps_recent_and_updates_cache(self):
+        """LLM 摘要保留最新轮，旧前缀命中后只摘要新增轮次。"""
+
+        class _CharCounter:
+            """按字符计数的确定性替身。"""
+
+            def estimate(self, text):
+                """返回字符数。"""
+                return len(text)
+
+            def estimate_messages(self, messages):
+                """返回消息字符数合计。"""
+                return sum(len(message.content) for message in messages)
+
+        class _Provider:
+            """记录请求并返回递增摘要。"""
+
+            def __init__(self):
+                """初始化请求记录。"""
+                self.calls = []
+
+            async def complete(self, request):
+                """记录请求并返回摘要文本。"""
+                self.calls.append(request)
+                text = (
+                    "old summary"
+                    if len(self.calls) == 1
+                    else "merged summary"
+                )
+                return LLMResponse(text=text)
+
+        counter = _CharCounter()
+        provider = _Provider()
+        compactor = LLMSummaryCompactor(
+            provider, model="summary", max_summary_tokens=20
+        )
+        first_history = (
+            Message("user", "old-a"),
+            Message("assistant", "old-b"),
+            Message("user", "latest"),
+            Message("assistant", "ok"),
+        )
+        first = await compactor(
+            CompactionRequest(
+                history=first_history,
+                max_tokens=1000,
+                token_counter=counter,
+                options={"keep_recent_ratio": 0.0},
+            )
+        )
+        self.assertEqual(len(provider.calls), 1)
+        self.assertIn("<summary>", first[0].content)
+        self.assertIn("old summary", first[0].content)
+        self.assertEqual(
+            [message.content for message in first[-2:]], ["latest", "ok"]
+        )
+
+        second_history = (
+            Message("user", "old-a"),
+            Message("assistant", "old-b"),
+            Message("user", "middle"),
+            Message("assistant", "middle-ok"),
+            Message("user", "latest-2"),
+            Message("assistant", "ok-2"),
+        )
+        second = await compactor(
+            CompactionRequest(
+                history=second_history,
+                max_tokens=1000,
+                token_counter=counter,
+                options={"keep_recent_ratio": 0.0},
+            )
+        )
+        self.assertEqual(len(provider.calls), 2)
+        prompt = provider.calls[1].messages[1].content
+        self.assertIn("<previous-summary>", prompt)
+        self.assertIn("old summary", prompt)
+        self.assertIn("merged summary", second[0].content)
+        self.assertEqual(
+            [message.content for message in second[-2:]],
+            ["latest-2", "ok-2"],
+        )
+
+        again = await compactor(
+            CompactionRequest(
+                history=second_history,
+                max_tokens=1000,
+                token_counter=counter,
+                options={"keep_recent_ratio": 0.0},
+            )
+        )
+        self.assertEqual(len(provider.calls), 2)
+        self.assertEqual(again, second)
+
+    async def test_llm_summary_compactor_falls_back_on_failure(self):
+        """摘要 provider 失败时回退整轮截断，不抛出压缩错误。"""
+
+        class _CharCounter:
+            """按字符计数的确定性替身。"""
+
+            def estimate(self, text):
+                """返回字符数。"""
+                return len(text)
+
+            def estimate_messages(self, messages):
+                """返回消息字符数合计。"""
+                return sum(len(message.content) for message in messages)
+
+        class _Provider:
+            """始终失败的 provider。"""
+
+            def __init__(self):
+                """初始化调用计数。"""
+                self.calls = 0
+
+            async def complete(self, request):
+                """抛出网络错误。"""
+                self.calls += 1
+                raise RuntimeError("summary failed")
+
+        history = (
+            Message("user", "old-" + "x" * 20),
+            Message("assistant", "old-" + "y" * 20),
+            Message("user", "latest"),
+            Message("assistant", "ok"),
+        )
+        provider = _Provider()
+        result = await LLMSummaryCompactor(
+            provider, max_summary_tokens=10
+        )(
+            CompactionRequest(
+                history=history,
+                max_tokens=20,
+                token_counter=_CharCounter(),
+                options={"keep_recent_ratio": 0.15},
+            )
+        )
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(
+            [message.content for message in result], ["latest", "ok"]
+        )
 
     async def test_compactor_only_sees_history_and_cannot_change_other_layers(self):
         """策略只拿到历史；静态、易变与 trigger 原样保留。"""
@@ -1092,6 +2096,129 @@ class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [message.content for message in result],
             ["第二轮", "回答"],
+        )
+
+    def test_character_strategy_keeps_latest_round_under_tiny_budget(self):
+        """预算小于最新轮时仍保底最新轮，与 token 路径语义一致。"""
+        history = (
+            Message("user", "第一轮很长很长"),
+            Message("assistant", "旧回答"),
+            Message("user", "最新问题"),
+            Message("assistant", "最新回答"),
+        )
+        request = CompactionRequest(history=history, max_chars=2)
+        result = compact_characters(request)
+        self.assertEqual(
+            [message.content for message in result],
+            ["最新问题", "最新回答"],
+        )
+
+    async def test_char_path_falls_back_when_compactor_fails(self):
+        """字符路径压缩器失败时回退整轮截断，不硬中止回合。"""
+        def broken(request):
+            """模拟摘要器在字符预算下抛错。"""
+            raise ContextCompactionError("摘要器不可用")
+
+        build = AssembledContext(
+            [
+                ContextBlock(
+                    "history",
+                    StabilityTier.APPEND_ONLY,
+                    (
+                        Message("user", "旧问题"),
+                        Message("assistant", "旧回答"),
+                        Message("user", "新问题"),
+                        Message("assistant", "新回答"),
+                    ),
+                ),
+            ]
+        )
+        result = await ContextBuilder(compactor=broken).compact(
+            build,
+            max_prompt_chars=8,
+            options={},
+        )
+        history = result.blocks[0].messages
+        self.assertEqual(
+            [message.content for message in history],
+            ["新问题", "新回答"],
+        )
+
+    async def test_summary_cache_reuses_overlap_after_window_slide(self):
+        """历史窗口滑动后按内容重叠复用旧摘要，只增量摘要新增消息。"""
+        class _Provider:
+            """记录摘要请求。"""
+
+            def __init__(self):
+                """初始化调用记录。"""
+                self.calls = []
+
+            async def complete(self, request):
+                """记录请求并返回摘要。"""
+                self.calls.append(request)
+                return LLMResponse(
+                    text="old summary" if len(self.calls) == 1 else "merged"
+                )
+
+        class _CharCounter:
+            """按字符估算。"""
+
+            def estimate(self, text):
+                """字符数。"""
+                return len(text)
+
+            def estimate_messages(self, messages):
+                """消息总字符数。"""
+                return sum(len(message.content) for message in messages)
+
+        provider = _Provider()
+        compactor = LLMSummaryCompactor(
+            provider, model="summary", max_summary_tokens=20
+        )
+        counter = _CharCounter()
+        first = (
+            Message("user", "old-a"),
+            Message("assistant", "old-b"),
+            Message("user", "middle"),
+            Message("assistant", "middle-ok"),
+            Message("user", "latest"),
+            Message("assistant", "ok"),
+        )
+        await compactor(
+            CompactionRequest(
+                history=first,
+                max_tokens=1000,
+                token_counter=counter,
+                options={"keep_recent_ratio": 0.0},
+            )
+        )
+        # 窗口前移一轮：old-a/old-b 滑出，latest-2 轮进入。
+        second = (
+            Message("user", "middle"),
+            Message("assistant", "middle-ok"),
+            Message("user", "latest"),
+            Message("assistant", "ok"),
+            Message("user", "latest-2"),
+            Message("assistant", "ok-2"),
+        )
+        result = await compactor(
+            CompactionRequest(
+                history=second,
+                max_tokens=1000,
+                token_counter=counter,
+                options={"keep_recent_ratio": 0.0},
+            )
+        )
+        self.assertEqual(len(provider.calls), 2)
+        prompt = provider.calls[1].messages[1].content
+        self.assertIn("<previous-summary>", prompt)
+        self.assertIn("old summary", prompt)
+        self.assertNotIn("old-a", prompt)
+        self.assertIn("user: latest", prompt)
+        self.assertIn("merged", result[0].content)
+        self.assertEqual(
+            [message.content for message in result[-2:]],
+            ["latest-2", "ok-2"],
         )
 
     async def test_non_history_over_budget_is_rejected_before_compaction(self):
@@ -1218,14 +2345,30 @@ class JsonRecordStoreTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         store.read()
 
-    def test_failed_replace_preserves_previous_snapshot(self):
-        """原子替换失败时旧记录流仍可完整读取。"""
+    def test_torn_tail_line_is_truncated_and_append_continues(self):
+        """崩溃留下的无换行尾行被截断，后续追加保持序号连续。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.jsonl"
+            first = json.dumps({"seq": 1, "kind": "x", "data": {}})
+            path.write_bytes(first.encode("utf-8") + b"\n" + b'{"seq":2,"kind":')
+            store = JsonRecordStore(path)
+            records = store.read()
+            self.assertEqual([record.seq for record in records], [1])
+            appended = store.append("y", {})
+            self.assertEqual(appended.seq, 2)
+            self.assertEqual(
+                [record.kind for record in store.read()], ["x", "y"]
+            )
+
+    def test_failed_append_preserves_previous_snapshot(self):
+        """追加失败时旧记录流仍可完整读取。"""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "records.jsonl"
             store = JsonRecordStore(path)
             store.append("msg_append", {"entry": {"payload": {"text": "旧"}}})
-            with patch(
-                "conversation.role.store.record_store.os.replace",
+            with patch.object(
+                JsonRecordStore,
+                "_append_lines",
                 side_effect=OSError("disk full"),
             ):
                 with self.assertRaises(OSError):
@@ -1253,6 +2396,32 @@ class JsonRecordStoreTest(unittest.TestCase):
                         "旧",
                     )
 
+    def test_index_failure_does_not_hide_durable_record(self):
+        """索引追加失败时记录仍成功，下一次读取重建索引后序号连续。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.jsonl"
+            store = JsonRecordStore(path)
+            original = store._append_index
+            calls = {"n": 0}
+
+            def fail_once(offsets, final_size):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError("index disk full")
+                return original(offsets, final_size)
+
+            with patch.object(store, "_append_index", side_effect=fail_once):
+                first = store.append("a", {"value": 1})
+                self.assertEqual(first.seq, 1)
+            self.assertEqual(
+                [record.data["value"] for record in store.read()], [1]
+            )
+            second = store.append("b", {"value": 2})
+            self.assertEqual(second.seq, 2)
+            self.assertEqual(
+                [record.seq for record in store.read()], [1, 2]
+            )
+
     def test_read_filters_limit_and_clear(self):
         """读取支持种类过滤、序号水位、限额与显式清空。"""
         with tempfile.TemporaryDirectory() as directory:
@@ -1272,6 +2441,69 @@ class JsonRecordStoreTest(unittest.TestCase):
             )
             store.clear()
             self.assertEqual(store.read(), [])
+
+    def test_tail_read_skips_corrupt_older_records(self):
+        """after_seq 读取从索引偏移开始，不解析更早的损坏区域。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.jsonl"
+            store = JsonRecordStore(path)
+            store.append_many(
+                [("a", {"v": 1}), ("b", {"v": 2}), ("c", {"v": 3})]
+            )
+            self.assertTrue(Path(str(path) + ".idx").exists())
+            raw = path.read_bytes()
+            first_end = raw.index(b"\n") + 1
+            corrupt = b"x" * (first_end - 1) + b"\n"
+            path.write_bytes(corrupt + raw[first_end:])
+            tail = JsonRecordStore(path).read(after_seq=1)
+            self.assertEqual(
+                [(record.seq, record.kind) for record in tail],
+                [(2, "b"), (3, "c")],
+            )
+            with self.assertRaises(ValueError):
+                JsonRecordStore(path).read()
+
+    def test_inconsistent_index_offsets_trigger_rebuild(self):
+        """中间条目偏移不连续时索引整体失效，回退到记录流重扫。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.jsonl"
+            store = JsonRecordStore(path)
+            store.append_many(
+                [("a", {"v": 1}), ("b", {"v": 2}), ("c", {"v": 3})]
+            )
+            index_path = Path(str(path) + ".idx")
+            lines = index_path.read_text(encoding="utf-8").splitlines()
+            second = json.loads(lines[1])
+            second["offset"] = 0
+            lines[1] = json.dumps(second)
+            index_path.write_text(
+                "\n".join(lines) + "\n", encoding="utf-8"
+            )
+            reopened = JsonRecordStore(path)
+            self.assertEqual(
+                [(record.seq, record.kind) for record in reopened.read(after_seq=1)],
+                [(2, "b"), (3, "c")],
+            )
+            self.assertEqual(len(reopened.read()), 3)
+
+    def test_kind_read_skips_unrelated_lines(self):
+        """按种类读取只解析命中行；无关行的损坏不影响结果。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.jsonl"
+            store = JsonRecordStore(path)
+            store.append_many(
+                [("keep", {"v": 1}), ("skip", {"v": 2}), ("keep", {"v": 3})]
+            )
+            lines = path.read_bytes().splitlines(keepends=True)
+            broken = b"x" * (len(lines[1]) - 1) + b"\n"
+            path.write_bytes(lines[0] + broken + lines[2])
+            self.assertEqual(
+                [
+                    record.data["v"]
+                    for record in JsonRecordStore(path).read(kind="keep")
+                ],
+                [1, 3],
+            )
 
     def test_roundtrip_keeps_record_shape(self):
         """JSONL 往返保留记录种类、开放数据与连续序号。"""

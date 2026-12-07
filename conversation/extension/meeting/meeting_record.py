@@ -60,14 +60,21 @@ def build_act(
     动作深拷贝后再存入 Act，避免响应观察者污染会议记录。
     """
     lines = [
-        str(entry.payload["text"])
+        entry.text
         for entry in _history_entries(event)
-        if entry.kind == "dialogue" and entry.payload.get("text")
+        if entry.lane == "assistant"
+        and entry.kind in {"speech", "dialogue"}
+        and entry.text
     ]
     say = "\n".join(lines) if lines else None
     kind = "speech" if say is not None else "action" if actions else "silence"
+    act_id = (
+        scope.current_act_id
+        if event.step_index == 0
+        else f"{scope.current_act_id}:step:{event.step_index}"
+    )
     return MeetingAct(
-        act_id=scope.current_act_id,
+        act_id=act_id,
         meeting_id=scope.meeting_id,
         turn_id=event.turn_id,
         ordinal=len(scope.acts) + 1,
@@ -78,6 +85,7 @@ def build_act(
         audience=scope.current_audience,
         visible_to=scope.current_visible_to,
         actions=copy.deepcopy(actions),
+        step_index=event.step_index,
     )
 
 
@@ -142,10 +150,12 @@ class MeetingRecorder:
         scope = self._sessions.for_role(event.role_id)
         if scope is None or scope.current_speaker != event.role_id:
             return
-        scope.current_turn_id = event.turn_id
         scope.current_actions = tuple(
             action_data(action) for action in event.response.actions
         )
+        scope.current_actions_step = event.step_index
+        scope.current_has_tools = bool(event.has_tools)
+        scope.current_tools_step = event.step_index
 
     async def _on_history_committed(self, event: HistoryCommitted) -> None:
         """把当前话轮的提交结果投影为 Act，落记录并发布深拷贝事件。
@@ -158,7 +168,20 @@ class MeetingRecorder:
             return
         if event.role_id != scope.current_speaker:
             return
-        act = build_act(scope, event, scope.current_actions)
+        actions = (
+            scope.current_actions
+            if not event.partial
+            and scope.current_actions_step == event.step_index
+            else ()
+        )
+        act = build_act(scope, event, actions)
+        if (
+            act.kind == "silence"
+            and scope.current_tools_step == event.step_index
+            and scope.current_has_tools
+        ):
+            # 纯工具步是内部动作，不应在会议转录里留下一次“沉默”。
+            return
         if scope.append_act(act):
             self.record_act(act)
             await self._events.emit(MeetingActCommitted(copy.deepcopy(act)))
@@ -219,15 +242,44 @@ class MeetingRecorder:
         )
 
     def record_finished(self, snapshot: MeetingSnapshot) -> None:
-        """记录会议终态与原因。"""
+        """记录会议终态、原因与最终轮次。"""
         self._record(
             "meeting_finished",
             {
                 "meeting_id": snapshot.meeting_id,
                 "status": snapshot.status,
                 "reason": snapshot.reason,
+                "round_no": snapshot.round_no,
             },
         )
+
+    def record_recovered(self, meeting_id: str, status: str) -> None:
+        """记录启动对账结论，避免未完结会议被重复上报。"""
+        self._record(
+            "meeting_recovered",
+            {
+                "meeting_id": meeting_id,
+                "status": status,
+                "reason": "startup_reconcile",
+            },
+        )
+
+    def unfinished_meetings(self) -> list[str]:
+        """按记录投影返回已开启但未结束、也未对账的会议 id。"""
+        opened = {
+            str(record.data.get("meeting_id", ""))
+            for record in self._records.read(kind="meeting_opened")
+            if isinstance(record.data, dict)
+        }
+        closed = {
+            str(record.data.get("meeting_id", ""))
+            for kind in ("meeting_finished", "meeting_recovered")
+            for record in self._records.read(kind=kind)
+            if isinstance(record.data, dict)
+        }
+        opened.discard("")
+        closed.discard("")
+        return sorted(opened - closed)
 
     def _record(self, kind: str, data: dict[str, Any]) -> None:
         """尽力落一条会议记录；失败只记日志，不阻断会议。"""
@@ -238,23 +290,38 @@ class MeetingRecorder:
 
     # -- 投影读取与重放 ----------------------------------------------------
     def records(self, meeting_id: str) -> list[Record]:
-        """返回属于指定会议的全部记录（审计用）。"""
-        return [
+        """返回属于指定会议的全部记录（审计用）。
+
+        按 meeting_* kind 走索引读取再按 seq 归并，不全量解析记录流。
+        """
+        selected = [
             record
-            for record in self._records.read()
-            if record.kind.startswith("meeting_")
-            and isinstance(record.data, dict)
+            for kind in (
+                "meeting_opened",
+                "meeting_member",
+                "meeting_edge",
+                "meeting_act",
+                "meeting_finished",
+                "meeting_recovered",
+            )
+            for record in self._records.read(kind=kind)
+            if isinstance(record.data, dict)
             and record.data.get("meeting_id") == meeting_id
         ]
+        selected.sort(key=lambda record: record.seq)
+        return selected
 
     def rebuild(self, meeting_id: str) -> MeetingSnapshot | None:
         """按记录流重放会议快照；无创建记录时返回 None。
 
-        折叠 opened/member/edge/act/finished 重建成员、私有边、转录与终态；
-        attempted/requested 与当前话轮是瞬时 floor 状态，不在重放中恢复。
+        折叠 opened/member/edge/act/finished/recovered 重建成员、私有边、
+        转录与终态；attempted/requested 与当前话轮是瞬时 floor 状态，不在
+        重放中恢复。round_no 优先取终态记录值（空轮不产生 Act，从 Act 推导
+        会少计）；被对账补偿的悬空会议重放为 interrupted，不伪装仍开放。
         """
         opened: dict[str, Any] | None = None
         finished: dict[str, Any] | None = None
+        recovered: dict[str, Any] | None = None
         acts: list[MeetingAct] = []
         members: list[str] = []
         graph: GraphScope | None = None
@@ -282,20 +349,38 @@ class MeetingRecorder:
                 acts.append(_act_from_data(data["act"]))
             elif record.kind == "meeting_finished":
                 finished = data
+            elif record.kind == "meeting_recovered":
+                recovered = data
         if opened is None or graph is None:
             return None
+        recorded_round = (finished or {}).get("round_no")
+        round_no = (
+            recorded_round
+            if isinstance(recorded_round, int)
+            and not isinstance(recorded_round, bool)
+            else max((act.round_no for act in acts), default=1)
+        )
+        if finished is not None:
+            status, reason = finished["status"], finished["reason"]
+        elif recovered is not None:
+            status, reason = "interrupted", str(
+                recovered.get("reason", "startup_reconcile")
+            )
+        else:
+            status, reason = "open", ""
         return MeetingSnapshot(
             meeting_id=meeting_id,
             topic=opened["topic"],
             members=tuple(members),
             acts=tuple(acts),
-            round_no=max((act.round_no for act in acts), default=1),
+            round_no=round_no,
             attempted=(),
             requested=(),
-            status=finished["status"] if finished else "open",
-            reason=finished["reason"] if finished else "",
+            status=status,
+            reason=reason,
             limits=MeetingLimits(**opened.get("limits", {})),
             edges=graph.edges(),
+            priority=int(opened.get("priority", 0)),
         )
 
 
@@ -313,6 +398,7 @@ def _act_from_data(data: dict[str, Any]) -> MeetingAct:
         audience=tuple(data.get("audience", ())),
         visible_to=tuple(data.get("visible_to", ())),
         actions=tuple(data.get("actions", ())),
+        step_index=int(data.get("step_index", 0)),
     )
 
 

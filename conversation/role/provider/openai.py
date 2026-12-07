@@ -8,9 +8,11 @@
 
 from __future__ import annotations
 
+import copy
+import inspect
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from typing import Any
 
 from conversation.role.types import (
@@ -18,6 +20,7 @@ from conversation.role.types import (
     LLMResponse,
     LLMStreamChunk,
     Message,
+    ProviderCapabilities,
     ToolCall,
 )
 
@@ -48,12 +51,22 @@ class OpenAICompatProvider:
         api_key: str,
         model: str,
         json_mode: bool = False,
+        *,
+        modalities: Iterable[str] | None = None,
+        context_window: int | None = None,
     ) -> None:
-        """创建客户端；环境代理配置异常时退回忽略代理。"""
+        """创建客户端；环境代理配置异常时退回忽略代理。
+
+        默认声明文本与原生工具能力；不支持工具的兼容服务应显式传入
+        `modalities={"text"}`，工具历史会在请求前降级。
+        """
         from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
         try:
-            self._client = AsyncOpenAI(base_url=base_url, api_key=api_key)
+            # 重试唯一收口到 RetryingProvider；SDK 隐藏重试会绕过框架分类。
+            self._client = AsyncOpenAI(
+                base_url=base_url, api_key=api_key, max_retries=0
+            )
         except Exception as exc:
             # NO_PROXY 含 [::1] 等 IPv6 写法时，HTTPX 会抛出 InvalidURL。
             if type(exc).__name__ != "InvalidURL":
@@ -62,11 +75,21 @@ class OpenAICompatProvider:
             self._client = AsyncOpenAI(
                 base_url=base_url,
                 api_key=api_key,
+                max_retries=0,
                 http_client=DefaultAsyncHttpxClient(trust_env=False),
             )
         self._model = model
         # 部分本地服务不支持 response_format，默认关闭，靠提示词 + 解析降级兜底
         self._json_mode = json_mode
+        self.capabilities = ProviderCapabilities(
+            model=model,
+            modalities=(
+                frozenset(modalities)
+                if modalities is not None
+                else frozenset({"text", "tool_use"})
+            ),
+            context_window=context_window,
+        )
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """调用 chat completions，并把 wire 响应转换回内部合同。
@@ -84,12 +107,19 @@ class OpenAICompatProvider:
         usage = resp.usage.model_dump() if resp.usage else {}
         if not resp.choices:
             raise ValueError("OpenAI 返回空 choices")
-        message = resp.choices[0].message
+        choice = resp.choices[0]
+        message = choice.message
+        finish_reason = getattr(choice, "finish_reason", None)
         return LLMResponse(
             text=message.content or "",
             model=resp.model or model,
             usage=usage,
             tool_calls=self._parse_tool_calls(message),
+            data=(
+                {"finish_reason": str(finish_reason)}
+                if finish_reason is not None
+                else {}
+            ),
         )
 
     async def stream(self, request: LLMRequest) -> AsyncIterator[LLMStreamChunk]:
@@ -104,44 +134,60 @@ class OpenAICompatProvider:
             messages=[self._to_wire(m) for m in request.messages],
             temperature=request.temperature,
             stream=True,
-            **self._request_kwargs(request),
+            **self._request_kwargs(request, streaming=True),
         )
         text_parts: list[str] = []
         tool_buffers: dict[int, dict[str, str]] = {}
         response_model = model
         usage: dict[str, Any] = {}
-        async for chunk in response:
-            if getattr(chunk, "model", None):
-                response_model = chunk.model
-            if getattr(chunk, "usage", None):
-                usage = chunk.usage.model_dump()
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta
-            content = getattr(delta, "content", None)
-            if content:
-                text_parts.append(content)
-                yield LLMStreamChunk(text=content)
-            for item in getattr(delta, "tool_calls", None) or []:
-                index = item.index if isinstance(item.index, int) else 0
-                buffer = tool_buffers.setdefault(
-                    index, {"id": "", "name": "", "arguments": ""}
-                )
-                if item.id:
-                    buffer["id"] = item.id
-                function = getattr(item, "function", None)
-                if function is None:
+        finish_reason = None
+        try:
+            async for chunk in response:
+                if getattr(chunk, "model", None):
+                    response_model = chunk.model
+                if getattr(chunk, "usage", None):
+                    usage = chunk.usage.model_dump()
+                if not chunk.choices:
                     continue
-                if function.name:
-                    buffer["name"] += function.name
-                if function.arguments:
-                    buffer["arguments"] += function.arguments
+                choice = chunk.choices[0]
+                if getattr(choice, "finish_reason", None) is not None:
+                    finish_reason = choice.finish_reason
+                delta = choice.delta
+                content = getattr(delta, "content", None)
+                if content:
+                    text_parts.append(content)
+                    yield LLMStreamChunk(text=content)
+                for item in getattr(delta, "tool_calls", None) or []:
+                    index = item.index if isinstance(item.index, int) else 0
+                    buffer = tool_buffers.setdefault(
+                        index, {"id": "", "name": "", "arguments": ""}
+                    )
+                    if item.id:
+                        buffer["id"] = item.id
+                    function = getattr(item, "function", None)
+                    if function is None:
+                        continue
+                    if function.name:
+                        buffer["name"] += function.name
+                    if function.arguments:
+                        buffer["arguments"] += function.arguments
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                closed = close()
+                if inspect.isawaitable(closed):
+                    await closed
         yield LLMStreamChunk(
             response=LLMResponse(
                 text="".join(text_parts),
                 model=response_model,
                 usage=usage,
                 tool_calls=self._parse_tool_buffers(tool_buffers),
+                data=(
+                    {"finish_reason": str(finish_reason)}
+                    if finish_reason is not None
+                    else {}
+                ),
             )
         )
 
@@ -149,7 +195,9 @@ class OpenAICompatProvider:
         """关闭底层 HTTP 客户端。"""
         await self._client.close()
 
-    def _request_kwargs(self, request: LLMRequest) -> dict[str, Any]:
+    def _request_kwargs(
+        self, request: LLMRequest, *, streaming: bool = False
+    ) -> dict[str, Any]:
         """把可选参数转换成 chat completions 关键字；稳定字段不被 data 覆盖。"""
         kwargs = {
             key: value
@@ -165,6 +213,13 @@ class OpenAICompatProvider:
             kwargs["max_tokens"] = request.max_tokens
         if request.timeout_seconds is not None:
             kwargs["timeout"] = request.timeout_seconds
+        if streaming:
+            options = request.data.get("stream_options")
+            kwargs["stream_options"] = (
+                copy.deepcopy(options)
+                if isinstance(options, dict)
+                else {"include_usage": True}
+            )
         return kwargs
 
     @staticmethod

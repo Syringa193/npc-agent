@@ -7,9 +7,11 @@ Studio 只写自己的 kinds：`submission_started` / `submission_completed` 记
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from typing import Any
 
+from conversation.redaction import Redactor
 from conversation.role.protocols import StoreProtocol
 from conversation.role.types import to_jsonable
 
@@ -138,16 +140,74 @@ class StudioRecorder:
         先读取 `after_seq` 之后的全部记录以获得准确总数，再保留末尾
         EVENT_WINDOW 条；UI 只需最近事件，完整记录仍由导出提供。
         """
-        records = self._store.read(after_seq=after_seq)
+        all_records = self._store.read()
+        records = [
+            record for record in all_records if record.seq > after_seq
+        ]
+        redactor = Redactor()
+        for record in all_records:
+            redactor.learn(record.data)
         return (
             [
                 {
                     "sequence": record.seq,
                     "name": record.kind,
                     "type": record.kind,
-                    "data": to_jsonable(record.data),
+                    "data": redactor.redact(to_jsonable(record.data)),
                 }
                 for record in records[-EVENT_WINDOW:]
             ],
             len(records),
         )
+
+    def steps(self, limit: int = 200) -> tuple[list[dict[str, Any]], int]:
+        """从 turn_completed 记录投影 step 摘要，供 Studio 分步展示。
+
+        每条完成记录携带聚合结果与 steps；旧记录没有 steps 时退化为该结果
+        本身。只保留展示所需字段，避免把上下文块与完整动作复制进快照。
+        """
+        steps: list[dict[str, Any]] = []
+        for record in self._store.read():
+            if record.kind not in {"turn_completed", "turn_aborted"}:
+                continue
+            data = record.data if isinstance(record.data, dict) else {}
+            result = data.get("result")
+            if isinstance(result, dict):
+                entries = result.get("steps") or (result,)
+            elif record.kind == "turn_aborted":
+                entries = data.get("steps") or ()
+            else:
+                continue
+            for step in entries:
+                if not isinstance(step, dict):
+                    continue
+                metrics = (
+                    step.get("metrics")
+                    if isinstance(step.get("metrics"), dict)
+                    else {}
+                )
+                response = (
+                    step.get("response")
+                    if isinstance(step.get("response"), dict)
+                    else {}
+                )
+                steps.append(
+                    {
+                        "turn_id": step.get("turn_id", ""),
+                        "turn_seq": step.get("turn_seq", 0),
+                        "role_id": step.get("role_id", ""),
+                        "step_index": step.get("step_index", 0),
+                        "say": response.get("say"),
+                        "spoke": bool(step.get("spoke", False)),
+                        "partial": metrics.get("partial", ""),
+                        "action_count": len(step.get("executed") or ()),
+                        "effect_count": len(step.get("effects") or ()),
+                        "usage": copy.deepcopy(metrics.get("usage") or {}),
+                        "model": metrics.get("model", ""),
+                        "trace_id": metrics.get(
+                            "trace_id", data.get("trace_id", "")
+                        ),
+                        "aborted": record.kind == "turn_aborted",
+                    }
+                )
+        return steps[-limit:], len(steps)

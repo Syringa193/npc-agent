@@ -51,6 +51,7 @@ from conversation.runtime import SingleRuntime
 from conversation.role.types import Record
 from conversation.scheduler.causal import CausalPolicy
 from conversation.scheduler.priority import AgingRule, PriorityRule
+from conversation.turn_events import CompensationNeeded
 from conversation.types import (
     Activation,
     Effect,
@@ -85,6 +86,7 @@ class MeetingRuntime(SingleRuntime):
         self._meeting_tasks: set[asyncio.Task] = set()
         self._meeting_ids = itertools.count(1)
         self._closing = False
+        self._meetings_reconciled = False
         self._default_policy = meeting_policy or MeetingPolicy()
         self._default_limits = meeting_limits or MeetingLimits()
         self._policies = {"default": self._default_policy}
@@ -138,6 +140,34 @@ class MeetingRuntime(SingleRuntime):
         if task is not None and task is not asyncio.current_task():
             await asyncio.gather(asyncio.shield(task), return_exceptions=True)
         return copy.deepcopy(self._terminal.get(meeting_id, scope.snapshot()))
+
+    async def _ensure_recovered(self) -> None:
+        """在回合对账后补会议级对账：未完结会议只补偿一次，不重开。"""
+        await super()._ensure_recovered()
+        if self._meetings_reconciled:
+            return
+        self._meetings_reconciled = True
+        reported = {
+            str(turn.ticket_meta.get("meeting_id") or "")
+            for turn in self.recovery_report.turns
+            if turn.ticket_meta.get("meeting_id")
+        }
+        for meeting_id in self._recorder.unfinished_meetings():
+            self._recorder.record_recovered(meeting_id, "interrupted")
+            if meeting_id in reported:
+                continue
+            await self.events.emit(
+                CompensationNeeded(
+                    role_id="",
+                    turn_id="",
+                    kind="meeting_interrupted",
+                    reason="startup_reconcile",
+                    payload={
+                        "meeting_id": meeting_id,
+                        "status": "unfinished",
+                    },
+                )
+            )
 
     async def cut_meeting_edge(
         self, meeting_id: str, source_id: str, target_id: str, reason: str = ""
@@ -347,8 +377,10 @@ class MeetingRuntime(SingleRuntime):
             try:
                 result = await self._run_meeting_turn(scope, turn, act_id)
             except TimeoutError:
+                await self._deliver_acts(scope, first_new_act, None)
                 return await self._finish_scope(scope, "canceled", "timeout")
             if result is None:
+                await self._deliver_acts(scope, first_new_act, None)
                 return await self._finish_scope(scope, "failed", "turn_failed")
             scope.end_act()
             await self._deliver_acts(scope, first_new_act, result)
@@ -379,7 +411,7 @@ class MeetingRuntime(SingleRuntime):
             self.perceive_role(
                 turn.speaker_id,
                 payload,
-                source_id="meeting",
+                source_id="",
                 activation=Activation.FORCE,
                 meta={
                     "meeting_id": scope.meeting_id,
@@ -403,7 +435,7 @@ class MeetingRuntime(SingleRuntime):
         }
         await self.deliver_effect(
             Effect(
-                source_id="meeting",
+                source_id="",
                 target_id=role_id,
                 kind="perceive",
                 data=payload,
@@ -414,18 +446,35 @@ class MeetingRuntime(SingleRuntime):
         )
 
     async def _deliver_acts(
-        self, scope: MeetingScope, start: int, result: TurnResult
+        self, scope: MeetingScope, start: int, result: TurnResult | None
     ) -> None:
-        """把真实交付的行为按受众与可见性投影给其他成员。"""
-        executed_actions = tuple(
-            action_data(action)
-            for action in result.executed
-            if not isinstance(action, Say)
+        """把每个 step 的真实交付行为按受众与可见性投影给其他成员。
+
+        result 为 None 表示回合中途中止/超时：已提交 step 的 Act 仍按
+        act.say/act.actions 回退投影，成员知识不与转录分叉。
+        """
+        steps = (
+            {
+                step.step_index: step
+                for step in (result.steps or (result,))
+            }
+            if result is not None
+            else {}
         )
         for act in scope.acts[start:]:
-            if act.turn_id != result.turn_id:
+            if result is not None and act.turn_id != result.turn_id:
                 continue
-            delivered_say = result.response.say if result.spoke else None
+            step = steps.get(act.step_index)
+            if step is not None:
+                delivered_say = step.response.say if step.spoke else None
+                executed_actions = tuple(
+                    action_data(action)
+                    for action in step.executed
+                    if not isinstance(action, Say)
+                )
+            else:
+                delivered_say = act.say
+                executed_actions = tuple(act.actions)
             if not delivered_say and not executed_actions and act.kind != "silence":
                 continue
             delivered_kind = (
@@ -444,11 +493,22 @@ class MeetingRuntime(SingleRuntime):
             for role_id in act.audience:
                 if role_id == act.speaker_id:
                     continue
+                # 剪边阻断全部通信，匿名投影也不例外；否则收件人仍能
+                # 推断被剪来源发言/动作的发生与次序。
+                if not scope.has_edge(act.speaker_id, role_id):
+                    continue
                 visible = role_id in act.visible_to
                 payload = act_payload(delivered, visible)
+                event_kind = (
+                    "speech"
+                    if delivered.kind == "speech"
+                    else "action"
+                    if delivered.kind == "action"
+                    else "silence"
+                )
                 await self.deliver_effect(
                     Effect(
-                        source_id=act.speaker_id if visible else "meeting",
+                        source_id=act.speaker_id if visible else "",
                         target_id=role_id,
                         kind="perceive",
                         data=payload,
@@ -457,6 +517,22 @@ class MeetingRuntime(SingleRuntime):
                             "meeting_id": scope.meeting_id,
                             "_meeting_token": scope.token,
                             "act_id": act.act_id,
+                            "event_kind": event_kind,
+                            "modality": (
+                                "auditory"
+                                if event_kind == "speech"
+                                else "visual"
+                                if event_kind == "action"
+                                else "system"
+                            ),
+                            "relation": "observer",
+                            "identified": visible,
+                            "source_kind": "role",
+                            "trust": "untrusted",
+                            "event_id": (
+                                f"meeting:{scope.meeting_id}:{act.act_id}"
+                            ),
+                            "step": act.step_index,
                         },
                     ),
                     wait=False,
@@ -506,7 +582,7 @@ class MeetingRuntime(SingleRuntime):
             snapshot = self._terminal.get(meeting_id)
             if snapshot is None:
                 raise MeetingError("unknown_meeting")
-            return snapshot
+            return copy.deepcopy(snapshot)
         if scope.status != "open":
             return copy.deepcopy(self._terminal.get(meeting_id, scope.snapshot()))
         scope.cancel_reason = reason
@@ -569,7 +645,7 @@ class MeetingRuntime(SingleRuntime):
             scope = self._sessions.for_token(trusted_token)
             if scope is None:
                 return EffectDrop(routed, "session_closed")
-            if routed.source_id != "meeting" and routed.source_id not in scope.members:
+            if routed.source_id and routed.source_id not in scope.members:
                 return EffectDrop(routed, "outside_session")
             if routed.target_id not in scope.members:
                 return EffectDrop(routed, "outside_session")
@@ -616,7 +692,7 @@ class MeetingRuntime(SingleRuntime):
                 )
                 continue
             await super().wait_idle()
-            if not self._meeting_tasks:
+            if not [task for task in self._meeting_tasks if task is not current]:
                 return
 
     async def close(self, reason: str = "runtime_closed") -> None:

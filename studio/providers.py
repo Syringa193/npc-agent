@@ -22,7 +22,7 @@ class StudioMockProvider:
         """按最后一条输入生成合法 JSON；工具结果直接转成文本。"""
         messages = request.messages
         if any(m.content.startswith("[工具结果") for m in messages):
-            return self._envelope("（看了看）没什么异常。")
+            return self._envelope("（看了看）没什么异常。", request)
         last = messages[-1] if messages else None
         last_user = next(
             (m.content for m in reversed(messages) if m.role == "user"), ""
@@ -50,14 +50,24 @@ class StudioMockProvider:
             say = "嗯，我听见了。"
         else:
             say = "（沉默）"
-        return self._envelope(say)
+        return self._envelope(say, request)
 
     @staticmethod
-    def _envelope(say: str) -> LLMResponse:
-        """生成纯文本响应信封。"""
+    def _envelope(say: str, request: LLMRequest) -> LLMResponse:
+        """生成纯文本响应信封，并附带可演示的估算 usage。"""
+        prompt_tokens = max(
+            1,
+            sum(len(message.content) for message in request.messages) // 4,
+        )
+        completion_tokens = max(1, len(say) // 4)
         return LLMResponse(
             text=json.dumps({"say": say, "actions": []}, ensure_ascii=False),
             model="studio-mock",
+            usage={
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
         )
 
 
@@ -149,6 +159,60 @@ class ConfiguredProvider:
         return await self._inner.complete(request)
 
 
+def build_usage_pricer(pricing: dict[str, dict[str, float]]):
+    """把 Studio 项目价格表转换为 runtime 的 usage 计费函数。
+
+    价格表键是模型名或 `default`/`*`；未命中模型时返回 0。OpenAI 风格的
+    prompt_tokens 包含缓存读取，需要先扣除缓存命中再按输入价计费。
+    """
+    if not pricing:
+        return None
+    default = dict(pricing.get("default") or pricing.get("*") or {})
+
+    def price(model: str, usage: dict[str, Any]) -> float:
+        """按每百万 token 价格换算一次请求成本。"""
+        table = pricing.get(model) or default
+        if not table:
+            return 0.0
+        prompt = float(
+            usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0
+        )
+        completion = float(
+            usage.get(
+                "completion_tokens", usage.get("output_tokens", 0)
+            )
+            or 0
+        )
+        cache_read = float(
+            usage.get(
+                "cache_read_input_tokens",
+                usage.get("cache_read_tokens", 0),
+            )
+            or 0
+        )
+        cache_write = float(
+            usage.get(
+                "cache_creation_input_tokens",
+                usage.get("cache_write_tokens", 0),
+            )
+            or 0
+        )
+        uncached = (
+            max(0.0, prompt - cache_read)
+            if "prompt_tokens" in usage
+            else prompt
+        )
+        total = (
+            uncached * float(table.get("input_per_million", 0.0))
+            + completion * float(table.get("output_per_million", 0.0))
+            + cache_read * float(table.get("cache_read_per_million", 0.0))
+            + cache_write * float(table.get("cache_write_per_million", 0.0))
+        )
+        return round(max(0.0, total) / 1_000_000, 8)
+
+    return price
+
+
 def build_provider(spec: ProviderSpec, *, speech_only: bool = False) -> ProviderProtocol:
     """按项目配置构造 provider；真实密钥只从环境变量读取。"""
     if spec.kind == "mock":
@@ -173,6 +237,8 @@ def build_provider(spec: ProviderSpec, *, speech_only: bool = False) -> Provider
                     api_key=api_key,
                     model=model,
                     json_mode=True,
+                    modalities=spec.modalities or None,
+                    context_window=spec.context_window,
                 )
             ),
             model=spec.model if spec.model != "mock" else "",

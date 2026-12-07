@@ -24,7 +24,12 @@ from tests.support.assets import (
     load_role_configs,
     load_world,
 )
-from tests.support.memory import MemoryContributor, MemoryStore
+from examples.lorebook import (
+    LorebookPlugin,
+    MemoryContributor,
+    MemoryStore,
+    install_lorebook,
+)
 from tests.support.text_game import TextGame
 from conversation.types import EventStreamView
 from conversation.role.types import ToolCall, ToolResult
@@ -96,6 +101,7 @@ class Harness:
     cards: list
     configs: dict
     memory: MemoryStore
+    lorebook: LorebookPlugin | None = None
 
 
 async def build(
@@ -110,6 +116,11 @@ async def build(
     runtime_cls: type | None = None,
     response_parser: ResponseParser | None = None,
     result_router: ResultRouter | None = None,
+    usage_pricer=None,
+    max_queued_turns: int | None = None,
+    queue_policy: str = "discard",
+    queue_timeout_seconds: float | None = None,
+    lorebook_plugin: bool = False,
 ) -> Harness:
     """按内容目录装配一个可直接运行的离线场景。"""
     root = (
@@ -153,14 +164,27 @@ async def build(
         runtime_cls=runtime_cls or SingleRuntime,
         response_parser=response_parser,
         result_router=result_router,
+        recovery_cache_path=Path(save_dir) / "recovery-cache.json",
+        usage_pricer=usage_pricer,
+        max_queued_turns=max_queued_turns,
+        queue_policy=queue_policy,
+        queue_timeout_seconds=queue_timeout_seconds,
     )
     stack = install_preset(pipeline)
     pipeline.enable_channel_permissions(channels.permissions)
     await apply_channel_plan(pipeline, channels)
     memory = memory_store or MemoryStore()
-    pipeline.register_context_source(
-        MemoryContributor(memory, view_provider=game.get_memory_view)
-    )
+    lorebook = None
+    if lorebook_plugin:
+        lorebook = install_lorebook(
+            pipeline,
+            store=memory,
+            view_provider=game.get_memory_view,
+        )
+    else:
+        pipeline.register_context_source(
+            MemoryContributor(memory, view_provider=game.get_memory_view)
+        )
 
     for card in cards:
         await pipeline.open_role(card, configs=configs.get(card.id) or {})
@@ -175,4 +199,5 @@ async def build(
         cards=cards,
         configs=configs,
         memory=memory,
+        lorebook=lorebook,
     )

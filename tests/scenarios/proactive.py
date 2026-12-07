@@ -1,7 +1,7 @@
 """主动发起场景：目标来自角色卡 → 场景激活策略 → 角色自主发起。全离线。
 
 机会规划不内置：目标由游戏/插件作为普通感知交给角色，场景自行注册人格自检
-策略；框架只保留输入三态、固定 activate/replace 结论与开放 payload。
+策略；框架只保留输入三态、固定 activate/strength 结论与开放 payload。
 """
 
 import tempfile

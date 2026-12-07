@@ -10,7 +10,12 @@ from collections.abc import Callable
 from typing import Any
 
 from conversation.role.protocols import ContextContributor, ContextRolePort
-from conversation.role.types import ContextPolicy, Message, StabilityTier
+from conversation.role.types import (
+    ContextPolicy,
+    Message,
+    StabilityTier,
+    TrustLevel,
+)
 
 from .render import (
     render_dialogue_history,
@@ -78,6 +83,7 @@ class SystemInstructions:
 
     source = "system_instructions"
     tier = StabilityTier.STATIC
+    trust = TrustLevel.SYSTEM
     order = 0
 
     def render(
@@ -94,6 +100,7 @@ class WorldLore:
 
     source = "world_lore"
     tier = StabilityTier.STATIC
+    trust = TrustLevel.GAME
     order = 10
 
     def __init__(self, lore: str) -> None:
@@ -114,6 +121,7 @@ class RolePersona:
 
     source = "role_card"
     tier = StabilityTier.STATIC
+    trust = TrustLevel.SYSTEM
     order = 20
 
     def render(
@@ -131,6 +139,7 @@ class RoleSecrets:
 
     source = "role_secrets"
     tier = StabilityTier.STATIC
+    trust = TrustLevel.SYSTEM
     order = 30
 
     def render(
@@ -147,6 +156,7 @@ class RoleGoals:
 
     source = "role_goals"
     tier = StabilityTier.STATIC
+    trust = TrustLevel.SYSTEM
     order = 40
 
     def render(
@@ -159,10 +169,15 @@ class RoleGoals:
 
 
 class DialogueHistory:
-    """把最近的中立历史条目渲染为消息，窗口由角色上下文策略决定。"""
+    """把最近的角色视角历史组装为消息，窗口由角色上下文策略决定。
+
+    每条历史在写入时已经确定 lane/text/trust；这里只做窗口裁剪与组装，
+    信任边界由 render_history 按条目应用，块自身保持 SYSTEM 避免二次加前缀。
+    """
 
     source = "history"
     tier = StabilityTier.APPEND_ONLY
+    trust = TrustLevel.SYSTEM
     order = 0
 
     def render(
@@ -179,7 +194,7 @@ class DialogueHistory:
                 )
             ),
         )
-        return render_dialogue_history(role.history_snapshot(), role.id, limit)
+        return render_dialogue_history(role.history_snapshot(), limit)
 
 
 class GameViewContributor:
@@ -187,6 +202,7 @@ class GameViewContributor:
 
     source = "game_view"
     tier = StabilityTier.VOLATILE
+    trust = TrustLevel.GAME
     order = 0
 
     def render(
@@ -194,7 +210,7 @@ class GameViewContributor:
         role: ContextRolePort,
         trigger: dict[str, Any],
     ) -> list[Message]:
-        """渲染 trigger 中的角色已知游戏视图，跳过插件私有键。"""
+        """渲染 trigger 中的角色已知游戏视图；可见性过滤由游戏负责。"""
         return render_game_view(trigger)
 
 
@@ -207,6 +223,7 @@ class RoleStateContributor(ContextContributor):
 
     source = "role_state"
     tier = StabilityTier.VOLATILE
+    trust = TrustLevel.GAME
     order = 30
 
     def __init__(self, *, max_chars: int = 800) -> None:

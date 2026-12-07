@@ -9,6 +9,7 @@ from .protocols import RoleStoreProtocol, StoreProtocol
 from .types import (
     ContextPolicy,
     HistoryEntry,
+    ProviderCapabilities,
     Record,
     RoleCard,
     RolePatch,
@@ -18,11 +19,13 @@ from .types import (
     RoleView,
     RoleViewOptions,
     ToolPolicy,
+    TrustLevel,
 )
 
 __all__ = [
     "ContextPolicy",
     "HistoryEntry",
+    "ProviderCapabilities",
     "Record",
     "RoleCard",
     "RoleManager",
@@ -35,4 +38,5 @@ __all__ = [
     "RoleViewOptions",
     "StoreProtocol",
     "ToolPolicy",
+    "TrustLevel",
 ]

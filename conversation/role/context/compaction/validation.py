@@ -32,6 +32,12 @@ def validate_compaction_result(
         raise ContextCompactionError(
             f"历史压缩后仍有 {total} 字符，超过预算 {request.max_chars}"
         )
+    if request.max_tokens is not None and request.token_counter is not None:
+        tokens = request.token_counter.estimate_messages(adapted)
+        if tokens > request.max_tokens:
+            raise ContextCompactionError(
+                f"历史压缩后仍有 {tokens} token，超过预算 {request.max_tokens}"
+            )
     return copy.deepcopy(adapted)
 
 

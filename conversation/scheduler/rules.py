@@ -11,7 +11,7 @@ import logging
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from conversation.turn_events import HistoryCommitted, TurnAborted
+from conversation.turn_events import TurnAborted, TurnCompleted
 
 from .causal import CausalPolicy
 from .priority import AgingRule, PriorityRule
@@ -100,9 +100,9 @@ class CompositeRule:
 
 
 def install_causal(api: Any) -> None:
-    """安装因果 READY、环防护与提交后唤醒。"""
+    """安装因果 READY、环防护与回合完成后唤醒。"""
     policy = CausalPolicy(wake=api.views.scheduler.wake)
-    api.on_event(HistoryCommitted, policy.on_history_committed)
+    api.on_event(TurnCompleted, policy.on_turn_completed)
     api.on_event(TurnAborted, policy.on_turn_aborted)
     api.register_route_middleware(policy.route)
     api.register_scheduler_readiness(policy.is_ready)

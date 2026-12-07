@@ -125,14 +125,20 @@ class OutputGateway:
                 token.turn_seq,
             )
         )
+        streamed_prefix = output.streamed_say
+        if not streamed_prefix and output.say_already_streamed:
+            streamed_prefix = response.say or ""
         streamed_say = (
-            Say(response.say)
-            if output.say_already_streamed and response.say
+            Say(streamed_prefix)
+            if streamed_prefix and response.say
             else None
         )
         dispatch_response = copy.deepcopy(response)
         if streamed_say is not None:
-            dispatch_response.say = None
+            if response.say == streamed_prefix:
+                dispatch_response.say = None
+            elif response.say.startswith(streamed_prefix):
+                dispatch_response.say = response.say[len(streamed_prefix):]
             await self._events.emit(
                 ActionExecuted(
                     role_id=role_id,
@@ -144,7 +150,11 @@ class OutputGateway:
             )
         try:
             executed = await self._output_sink.dispatch(
-                role_id, dispatch_response, turn_id=token.turn_id
+                role_id,
+                dispatch_response,
+                turn_id=token.turn_id,
+                step=result.step_index,
+                trace_id=token.trace_id,
             )
         except Exception as exc:
             log.exception("[%s] 输出交付失败", role_id)

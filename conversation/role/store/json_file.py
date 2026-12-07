@@ -37,6 +37,18 @@ def atomic_write_json(path: str | Path, payload: Any) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_path, path)
+        _fsync_parent(path.parent)
     finally:
         if temp_path.exists():
             temp_path.unlink()
+
+
+def _fsync_parent(directory: Path) -> None:
+    """POSIX 上 fsync 父目录，确保 rename 本身掉电不丢；Windows 跳过。"""
+    if os.name != "posix":
+        return
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)

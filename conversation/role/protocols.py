@@ -17,6 +17,7 @@ from conversation.role.types import (
     ContextBlock,
     ContextPolicy,
     HistoryEntry,
+    HistoryObservation,
     LLMRequest,
     LLMRequestOptions,
     LLMResponse,
@@ -38,6 +39,7 @@ from conversation.role.types import (
     TurnPhase,
     TurnProduct,
     TurnToken,
+    TrustLevel,
 )
 
 # -- shared -----------------------------------------------------------------
@@ -53,6 +55,14 @@ class EventSink(ABC):
 
 
 # -- agent -----------------------------------------------------------------
+
+
+class HistoryRendererPort(Protocol):
+    """把中性感知事件渲染成角色视角历史条目的窄接口。"""
+
+    def render(self, observation: HistoryObservation) -> HistoryEntry:
+        """返回已经决定 lane/text/trust 的历史条目。"""
+        ...
 
 
 class SayProjector(Protocol):
@@ -137,6 +147,31 @@ class AgentTurnHost(ABC):
         """若令牌已被新激活取代则抛出失效异常。"""
         ...
 
+    def refresh_trigger(self) -> dict:
+        """返回下一次请求使用的触发载荷；默认不刷新。"""
+        return {}
+
+    def state_version(self) -> tuple:
+        """返回下一次请求前的上下文版本；默认无版本。"""
+        return ()
+
+    async def commit_step(
+        self,
+        product: TurnProduct,
+        *,
+        blocks: tuple[ContextBlock, ...] | list[ContextBlock],
+        context_version: tuple,
+        knowledge_upto: int = 0,
+        metrics: dict[str, Any] | None = None,
+        has_tools: bool = False,
+    ) -> bool:
+        """提交并交付一个 step；返回 False 表示本步因世界视图过期而停下。
+
+        默认实现不做逐 step 提交（只返回 True 让循环继续），供最小测试宿主
+        使用；真实宿主必须覆盖本方法，否则多 step 回合只有最终产物被提交。
+        """
+        return True
+
 
 class ResultRouter(ABC):
     """结果路由合同：决定本地修改与交给 Runtime 的命令。"""
@@ -195,6 +230,7 @@ class ContextContributor(ABC):
 
     source: str
     tier: StabilityTier
+    trust: TrustLevel = TrustLevel.SYSTEM
     order: int | None = None
 
     @abstractmethod
@@ -232,6 +268,9 @@ class ContextProtocol(Protocol):
         build: AssembledContext,
         *,
         max_prompt_chars: int | None,
+        max_prompt_tokens: int | None = None,
+        compact_trigger: float = 0.82,
+        compact_keep_recent: float = 0.15,
         options: dict,
     ) -> AssembledContext:
         """在显式压缩相位只处理 APPEND_ONLY 历史；其它层与 trigger 不变。"""
@@ -289,6 +328,11 @@ class StoreProtocol(Protocol):
         """按序号升序读取记录，可按种类过滤。"""
         ...
 
+    @property
+    def latest_seq(self) -> int:
+        """返回记录流末端序号；空流为 0。"""
+        ...
+
 
 class RoleStoreProtocol(Protocol):
     """角色仓储：加载/重放角色投影，并原子提交卡、配置与历史记录。"""
@@ -316,8 +360,25 @@ class RoleStoreProtocol(Protocol):
         """原子写入字段审计、历史追加与最新快照，返回已提交历史。"""
         ...
 
+    def checkpoint_due(self, role_id: str) -> bool:
+        """判断角色累计新增记录是否达到检查点间隔。"""
+        ...
+
+    def checkpoint_if_due(
+        self,
+        role_id: str,
+        *,
+        card: RoleCard,
+        configs: dict[str, Any],
+        history: tuple[HistoryEntry, ...],
+        last_seq: int,
+        force: bool = False,
+    ) -> bool:
+        """达到间隔或 force 时写派生侧车检查点；失败不影响权威提交。"""
+        ...
+
     def records(self, role_id: str) -> list[Record]:
-        """返回属于指定角色的全部记录。"""
+        """返回属于指定角色的权威记录。"""
         ...
 
 

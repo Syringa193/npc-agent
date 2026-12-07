@@ -41,8 +41,9 @@ def _split_rounds(history: CompactedHistory) -> list[list[Message]]:
 def compact_characters(request: CompactionRequest) -> CompactedHistory:
     """在历史字符预算内保留最近轮次，不拆分工具调用与结果。
 
-    没有预算或已经满足时原样返回；预算不足时可以从最旧轮次一直删到空历史。
-    非历史上下文由 builder 单独保证，不进入本策略。
+    没有预算或已经满足时原样返回；预算不足时从最旧轮次开始删除，但永远
+    保留最新一轮——宁可超预算也不让模型看不到最近一次交换，与 token 路径
+    的保底语义一致。非历史上下文由 builder 单独保证，不进入本策略。
     """
     limit = request.max_chars
     if limit is None or _history_chars(request.history) <= limit:
@@ -51,7 +52,7 @@ def compact_characters(request: CompactionRequest) -> CompactedHistory:
     rounds = _split_rounds(request.history)
     total = _history_chars(request.history)
     kept_rounds = list(rounds)
-    while kept_rounds and total > limit:
+    while len(kept_rounds) > 1 and total > limit:
         dropped = kept_rounds.pop(0)
         total -= _history_chars(tuple(dropped))
     kept = tuple(
@@ -60,6 +61,29 @@ def compact_characters(request: CompactionRequest) -> CompactedHistory:
         for message in round_messages
     )
     return copy.deepcopy(kept)
+
+
+def truncate_history_to_tokens(
+    history: CompactedHistory,
+    max_tokens: int,
+    counter,
+) -> CompactedHistory:
+    """按 token 预算保留最近完整轮次；最新一轮永远保留。"""
+    if max_tokens is None or max_tokens < 0:
+        return copy.deepcopy(history)
+    rounds = _split_rounds(history)
+    kept: list[list[Message]] = []
+    total = 0
+    for round_messages in reversed(rounds):
+        round_tokens = counter.estimate_messages(round_messages)
+        if kept and total + round_tokens > max_tokens:
+            break
+        kept.append(round_messages)
+        total += round_tokens
+    kept.reverse()
+    return copy.deepcopy(
+        tuple(message for round_messages in kept for message in round_messages)
+    )
 
 
 def compact_turns(request: CompactionRequest) -> CompactedHistory:
@@ -78,4 +102,9 @@ def compact_turns(request: CompactionRequest) -> CompactedHistory:
     return copy.deepcopy(kept)
 
 
-__all__ = ["MAX_TURNS_OPTION", "compact_characters", "compact_turns"]
+__all__ = [
+    "MAX_TURNS_OPTION",
+    "compact_characters",
+    "compact_turns",
+    "truncate_history_to_tokens",
+]

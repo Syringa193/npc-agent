@@ -30,10 +30,13 @@ from conversation.role.types import (
     AssembledContext,
     ContextBuilt,
     LLMRequest,
+    Message,
+    ModelResponse,
     ResultRouteContext,
     RoleHookContext,
+    RolePatch,
+    StepMetrics,
     ToolCall,
-    ToolPolicy,
     ToolResult,
     TurnAbortedError,
     TurnPhase,
@@ -43,7 +46,7 @@ from conversation.role.types import (
     trigger_text,
 )
 
-from .agent_loop import run_agent_loop
+from .agent_loop import StepDecision, merge_usage, run_agent_loop
 
 if TYPE_CHECKING:
     from conversation.role.role import Role
@@ -91,15 +94,14 @@ class RoleAgent:
     ) -> AgentTurnOutcome:
         """完成 BUILD→模型/工具→ResultRouter→READY，返回未提交产物。
 
-        先构建并压缩上下文，再执行上下文 hook 与 generation 校验；解析、路由和
-        工具调用都只在本角色回合内准备数据。history_exclude_seq 让本轮历史投影
-        跳过触发观察，避免与尾部 trigger 重复。say_stream 只投影提交前的台词
-        增量；工具启用时缓冲完整响应，避免工具循环期间的半成品外泄。历史提交、
-        effect 投递和输出交付由外层 Turn 执行。
+        每次模型请求前都从活角色重建上下文（历史、卡/配置、GameView）与工具
+        声明，并把本轮 transcript（工具交换与已流出的台词前缀）追加在后面；
+        工具白名单逐调用实时校验，数值预算在单轮工具循环内稳定。最后响应之后
+        若版本变化且未超过刷新上限，再请求一轮。已流出的前缀不撤回，续写只追加。
+        history_exclude_seq 让历史投影跳过触发观察；历史提交、effect 投递与
+        输出交付仍由外层 Turn 执行。
         """
-        role_card = role.card
-        role_id = role_card.id
-        turn_start = time.perf_counter()
+        role_id = role.id
         trigger = copy.deepcopy(trigger)
 
         role_runtime.advance_phase(TurnPhase.BUILDING_CONTEXT)
@@ -113,48 +115,75 @@ class RoleAgent:
         )
 
         hook_context = RoleHookContext(token)
-        assembled_context = self._context_builder.build(
-            role,
-            trigger,
-            message_role,
-            history_exclude_seq=history_exclude_seq,
-        )
-        role_runtime.raise_if_token_invalid(token)
-        assembled_context = await self._context_builder.compact(
-            assembled_context,
-            max_prompt_chars=role.context_policy.max_prompt_chars,
-            options=role.context_policy.options,
-        )
-        assembled_context = await self._role_hooks.after_context_build(
-            hook_context, assembled_context
-        )
-        if not isinstance(assembled_context, AssembledContext):
-            raise TypeError("ContextProtocol 必须返回 AssembledContext")
-        assembled_context = copy.deepcopy(assembled_context)
-        role_runtime.raise_if_token_invalid(token)
-        log.info(
-            "[%s] 上下文: %s",
-            role_id,
-            " | ".join(
-                f"{b.source}#{b.content_hash}({b.char_count}字)"
-                for b in assembled_context.blocks
-            ),
-        )
-        await self._events.emit(
-            ContextBuilt(
-                role_id,
-                blocks=copy.deepcopy(tuple(assembled_context.blocks)),
-                message_count=len(assembled_context.messages),
-                char_count=sum(b.char_count for b in assembled_context.blocks),
-            )
-        )
-        role_runtime.raise_if_token_invalid(token)
+        build_state: dict[str, Any] = {
+            "assembled": None,
+            "knowledge_upto": 0,
+            "context_ms": 0.0,
+            "version": (),
+        }
 
-        context_done = time.perf_counter()
-        llm_start = time.perf_counter()
-        tool_policy: ToolPolicy = role.tool_policy
-        tool_schemas = role.tool_schemas()
-        use_tools = bool(tool_schemas)
+        def host_version() -> tuple:
+            """读取宿主当前上下文版本。"""
+            return role_runtime.state_version()
+
+        async def build_request(transcript: list[Message]) -> LLMRequest:
+            """按当前活视图重建基础上下文并追加本轮 transcript。"""
+            refreshed = role_runtime.refresh_trigger()
+            trigger_payload = refreshed or trigger
+            started = time.perf_counter()
+            assembled = self._context_builder.build(
+                role,
+                trigger_payload,
+                message_role,
+                history_exclude_seq=history_exclude_seq,
+            )
+            role_runtime.raise_if_token_invalid(token)
+            # 在异步压缩/钩子之前固定上下文实际看到的水位与版本；否则期间到达的
+            # 观察会被误当作模型已看过，导致 pending 合并且不刷新。
+            build_state["knowledge_upto"] = role.last_seq
+            build_state["version"] = host_version()
+            live_policy = role.context_policy
+            assembled = await self._context_builder.compact(
+                assembled,
+                max_prompt_chars=live_policy.max_prompt_chars,
+                max_prompt_tokens=live_policy.max_prompt_tokens,
+                compact_trigger=live_policy.compact_trigger,
+                compact_keep_recent=live_policy.compact_keep_recent,
+                options=live_policy.options,
+            )
+            assembled = await self._role_hooks.after_context_build(
+                hook_context, assembled
+            )
+            if not isinstance(assembled, AssembledContext):
+                raise TypeError("ContextProtocol 必须返回 AssembledContext")
+            assembled = copy.deepcopy(assembled)
+            role_runtime.raise_if_token_invalid(token)
+            build_state["assembled"] = assembled
+            build_state["context_ms"] += (
+                time.perf_counter() - started
+            ) * 1000
+            log.info(
+                "[%s] 上下文: %s",
+                role_id,
+                " | ".join(
+                    f"{b.source}#{b.content_hash}({b.char_count}字)"
+                    for b in assembled.blocks
+                ),
+            )
+            await self._events.emit(
+                ContextBuilt(
+                    role_id,
+                    blocks=copy.deepcopy(tuple(assembled.blocks)),
+                    message_count=len(assembled.messages),
+                    char_count=sum(b.char_count for b in assembled.blocks),
+                )
+            )
+            role_runtime.raise_if_token_invalid(token)
+            return LLMRequest(
+                messages=list(assembled.messages) + list(transcript),
+                timeout_seconds=self._llm_timeout_seconds,
+                tools=role.tool_schemas() or None,
+            )
 
         async def execute_tool(call: ToolCall) -> ToolResult:
             """执行一次只读工具，并在回合失效时直接拒绝。
@@ -177,60 +206,139 @@ class RoleAgent:
                 raise TypeError("ToolGateway 必须返回 ToolResult 或 None")
             return result
 
-        loop_result = await run_agent_loop(
-            LLMRequest(
-                messages=assembled_context.messages,
-                timeout_seconds=self._llm_timeout_seconds,
-                tools=tool_schemas or None,
-            ),
-            self._llm_provider,
-            self._role_hooks,
-            self._events,
-            role_card,
-            role_runtime,
-            records=self._records,
-            hook_context=hook_context,
-            response_parser=self._response_parser,
-            say_stream=say_stream if not use_tools else None,
-            tool_executor=execute_tool if use_tools else None,
-            allow_tool=tool_policy.allows,
-            max_tool_rounds=tool_policy.max_rounds if use_tools else 0,
-            max_tool_calls_per_round=tool_policy.max_calls_per_round,
-            tool_timeout_seconds=tool_policy.timeout_seconds,
-        )
-        llm_done = time.perf_counter()
-        response = loop_result.response
-        role_runtime.raise_if_token_invalid(token)
-        route_context = ResultRouteContext(
-            token=token,
-            trigger=trigger,
-            role_view=role.view(),
-            assembled_context=assembled_context,
-        )
-        product = self._result_router.route(route_context, response)
-        if inspect.isawaitable(product):
-            product = await product
-        if not isinstance(product, TurnProduct):
-            raise TypeError("ResultRouter 必须返回 TurnProduct")
-        role_runtime.raise_if_token_invalid(token)
+        llm_start = time.perf_counter()
+        transcript: list[Message] = []
+        usage: dict[str, Any] = {}
+        timings_ms: dict[str, float] = {
+            "request_ms": 0.0,
+            "parse_ms": 0.0,
+            "tool_ms": 0.0,
+            "tool_rounds": 0.0,
+        }
+        response = None
+        last_product: TurnProduct | None = None
+        refresh_rounds = 0
+        refresh_needed = False
 
+        async def commit_response(
+            parsed: ModelResponse, step_metrics: StepMetrics
+        ) -> StepDecision:
+            """路由一个模型响应并交给宿主提交；返回本 Turn 是否继续。"""
+            nonlocal last_product, refresh_needed
+            assembled = build_state["assembled"]
+            if assembled is None:
+                raise RuntimeError("AgentLoop 响应前缺少上下文")
+            route_context = ResultRouteContext(
+                token=token,
+                trigger=trigger,
+                role_view=role.view(),
+                assembled_context=assembled,
+            )
+            product = self._result_router.route(route_context, parsed)
+            if inspect.isawaitable(product):
+                product = await product
+            if not isinstance(product, TurnProduct):
+                raise TypeError("ResultRouter 必须返回 TurnProduct")
+            last_product = product
+            if tuple(host_version()) != tuple(build_state["version"]):
+                refresh_needed = True
+            accepted = await role_runtime.commit_step(
+                product,
+                blocks=assembled.blocks,
+                context_version=build_state["version"],
+                knowledge_upto=build_state["knowledge_upto"],
+                metrics=step_metrics.to_dict(),
+                has_tools=bool(parsed.tool_calls),
+            )
+            return (
+                StepDecision.CONTINUE
+                if accepted
+                else StepDecision.STOP
+            )
+
+        while True:
+            refresh_needed = False
+            # 工具声明与白名单每次请求/调用实时读活配置；数值预算在本轮
+            # 工具循环内保持稳定，刷新轮重新读取。
+            loop_policy = role.tool_policy
+            loop_result = await run_agent_loop(
+                LLMRequest(
+                    messages=[],
+                    timeout_seconds=self._llm_timeout_seconds,
+                ),
+                self._llm_provider,
+                self._role_hooks,
+                self._events,
+                role.card,
+                role_runtime,
+                records=self._records,
+                hook_context=hook_context,
+                response_parser=self._response_parser,
+                say_stream=say_stream,
+                tool_executor=execute_tool,
+                allow_tool=lambda name: role.tool_policy.allows(name),
+                max_tool_rounds=loop_policy.max_rounds,
+                max_tool_calls_per_round=loop_policy.max_calls_per_round,
+                tool_timeout_seconds=loop_policy.timeout_seconds,
+                request_provider=build_request,
+                initial_transcript=transcript,
+                on_step=commit_response,
+            )
+            merge_usage(usage, loop_result.usage)
+            for key, value in loop_result.timings_ms.items():
+                timings_ms[key] = timings_ms.get(key, 0.0) + float(value)
+            response = loop_result.response
+            transcript = list(loop_result.transcript)
+            if loop_result.stopped:
+                if refresh_rounds >= role.context_policy.max_refresh_rounds:
+                    raise TurnAbortedError(
+                        "世界视图已过期",
+                        reason="stale_game_view",
+                        phase=TurnPhase.READY,
+                    )
+                refresh_rounds += 1
+                role_runtime.raise_if_token_invalid(token)
+                continue
+            if (
+                not refresh_needed
+                or refresh_rounds >= role.context_policy.max_refresh_rounds
+            ):
+                break
+            refresh_rounds += 1
+            role_runtime.raise_if_token_invalid(token)
+
+        llm_done = time.perf_counter()
+        role_runtime.raise_if_token_invalid(token)
+        if response is None:
+            raise RuntimeError("AgentLoop 没有返回响应")
+        if last_product is None:
+            last_product = TurnProduct(RolePatch())
+        assembled_context = build_state["assembled"]
         role_runtime.advance_phase(TurnPhase.READY)
 
-        timings_ms = {
-            "context_ms": round((context_done - turn_start) * 1000, 2),
-            "llm_ms": round((llm_done - llm_start) * 1000, 2),
-        }
-        timings_ms.update(loop_result.timings_ms)
+        timings_ms["context_ms"] = round(build_state["context_ms"], 2)
+        timings_ms["llm_ms"] = round((llm_done - llm_start) * 1000, 2)
+        counter = getattr(self._context_builder, "token_counter", None)
+        prompt_tokens = (
+            counter.estimate_messages(assembled_context.messages)
+            if counter is not None
+            else 0
+        )
         metrics = {
             **timings_ms,
-            "prompt_chars": sum(len(m.content) for m in assembled_context.messages),
+            "prompt_chars": sum(
+                len(m.content) for m in assembled_context.messages
+            ),
+            "prompt_tokens": prompt_tokens,
             "block_count": len(assembled_context.blocks),
-            "usage": loop_result.usage,
+            "usage": usage,
+            "refresh_rounds": refresh_rounds,
         }
-
         return AgentTurnOutcome(
-            product=product,
+            product=last_product,
             model_response=response,
-            blocks=assembled_context.blocks,
+            blocks=list(assembled_context.blocks),
             metrics=metrics,
+            knowledge_upto=build_state["knowledge_upto"],
+            context_version=build_state["version"],
         )

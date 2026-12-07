@@ -15,8 +15,18 @@ from conversation.role.protocols import (
     ContextContributor,
     ContextRolePort,
 )
-from conversation.role.types import Message, StabilityTier, trigger_text
+from conversation.role.context.token_counter import (
+    HeuristicTokenCounter,
+    truncate_text_to_tokens,
+)
+from conversation.role.types import (
+    Message,
+    StabilityTier,
+    TrustLevel,
+    trigger_text,
+)
 
+from .index import LorebookIndex
 from .records import SecretRecord
 from .retrieval import query_text, score_record
 from .store import MemoryStore
@@ -53,6 +63,7 @@ class MemoryContributor(ContextContributor):
 
     source = "long_term_memory"
     tier = StabilityTier.VOLATILE
+    trust = TrustLevel.UNTRUSTED
     order = 20
 
     def __init__(
@@ -61,15 +72,20 @@ class MemoryContributor(ContextContributor):
         *,
         max_records: int = 6,
         max_chars: int = 1200,
+        max_tokens: int | None = None,
         include_dialogue: bool = False,
         view_provider: Callable[[str], dict[str, Any]] | None = None,
+        index: LorebookIndex | None = None,
     ) -> None:
-        """保存记忆存储、检索参数与显式渲染上下文来源。"""
+        """保存记忆存储、检索参数、可选 BM25 索引与视图来源。"""
         self._store = store
         self._max_records = max_records
         self._max_chars = max_chars
+        self._max_tokens = max_tokens
         self._include_dialogue = include_dialogue
         self._view_provider = view_provider or (lambda role_id: {})
+        self._index = index
+        self._token_counter = HeuristicTokenCounter()
 
     def render(
         self,
@@ -84,7 +100,12 @@ class MemoryContributor(ContextContributor):
         self._render_memories(role, trigger_text(trigger), view, lines)
         if not lines:
             return []
-        return [Message("system", "\n".join(lines)[: self._max_chars])]
+        text = "\n".join(lines)
+        if self._max_tokens is not None:
+            text = truncate_text_to_tokens(
+                text, self._max_tokens, self._token_counter
+            )
+        return [Message("system", text[: self._max_chars])]
 
     def _render_secrets(
         self, role_id: str, view: dict, lines: list[str]
@@ -153,20 +174,30 @@ class MemoryContributor(ContextContributor):
             str(goal.get("text", "")) if isinstance(goal, dict) else str(goal)
             for goal in (view.get("goals") or ())
         )
-        ranked = sorted(
-            enumerate(records),
-            key=lambda item: score_record(
-                item[1],
-                item[0],
-                len(records),
-                query,
-                query_entities,
-                goals,
-                current_index,
-            ),
-            reverse=True,
-        )
-        selected = [record for _, record in ranked[: self._max_records]]
+        if self._index is not None:
+            allowed = {record.id: record for record in records}
+            selected = [
+                record
+                for record in self._index.search(
+                    role.id, query, limit=self._max_records * 2
+                )
+                if record.id in allowed
+            ][: self._max_records]
+        else:
+            ranked = sorted(
+                enumerate(records),
+                key=lambda item: score_record(
+                    item[1],
+                    item[0],
+                    len(records),
+                    query,
+                    query_entities,
+                    goals,
+                    current_index,
+                ),
+                reverse=True,
+            )
+            selected = [record for _, record in ranked[: self._max_records]]
         if not selected:
             return
         lines.append("[你记得]")

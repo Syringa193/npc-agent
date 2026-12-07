@@ -32,8 +32,11 @@ class ProviderSpec:
 
     kind: str = "mock"
     model: str = "mock"
+    modalities: tuple[str, ...] = ()
+    context_window: int | None = None
     responses: tuple[str, ...] = ()
     temperature: float = 0.7
+    pricing: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -216,17 +219,23 @@ class StudioProject:
 
     def to_dict(self) -> dict[str, Any]:
         """导出为可编辑的 JSON 兼容字典。"""
+        provider = {
+            "kind": self.provider.kind,
+            "model": self.provider.model,
+            "responses": list(self.provider.responses),
+            "temperature": self.provider.temperature,
+            "pricing": copy.deepcopy(self.provider.pricing),
+        }
+        if self.provider.modalities:
+            provider["modalities"] = list(self.provider.modalities)
+        if self.provider.context_window is not None:
+            provider["context_window"] = self.provider.context_window
         return {
             "name": self.name,
             "mode": self.mode,
             "profile": self.profile,
             "description": self.description,
-            "provider": {
-                "kind": self.provider.kind,
-                "model": self.provider.model,
-                "responses": list(self.provider.responses),
-                "temperature": self.provider.temperature,
-            },
+            "provider": provider,
             "lore": self.lore,
             "state": copy.deepcopy(self.state),
             "role_views": copy.deepcopy(self.role_views),
@@ -336,6 +345,8 @@ def save_project(project: StudioProject, path: str | Path) -> None:
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, target)
     finally:
         if os.path.exists(temporary):
@@ -380,18 +391,88 @@ def _provider(value: Any) -> ProviderSpec:
     kind = _text(data.get("kind", "mock"), "provider.kind")
     if kind not in {"mock", "scripted", "openai"}:
         raise ValueError(f"未知 provider: {kind}")
+    modalities = _text_tuple(data.get("modalities", []), "provider.modalities")
+    unknown_modalities = set(modalities) - {
+        "text",
+        "image",
+        "audio",
+        "tool_use",
+    }
+    if unknown_modalities:
+        raise ValueError(
+            f"provider.modalities 含未知能力: {sorted(unknown_modalities)}"
+        )
+    raw_window = data.get("context_window")
+    if raw_window is None:
+        context_window = None
+    elif (
+        isinstance(raw_window, bool)
+        or not isinstance(raw_window, int)
+        or raw_window <= 0
+    ):
+        raise ValueError("provider.context_window 必须是正整数")
+    else:
+        context_window = raw_window
     responses = _text_tuple(data.get("responses", []), "provider.responses")
     if kind == "scripted" and not responses:
         raise ValueError("scripted provider 至少需要一条 responses")
-    temperature = float(data.get("temperature", 0.7))
+    raw_temperature = data.get("temperature", 0.7)
+    if isinstance(raw_temperature, bool) or not isinstance(
+        raw_temperature, (int, float)
+    ):
+        raise ValueError("provider.temperature 必须是数字")
+    temperature = float(raw_temperature)
     if not 0.0 <= temperature <= 2.0:
         raise ValueError("provider.temperature 必须在 0 到 2 之间")
     return ProviderSpec(
         kind=kind,
-        model=_text(data.get("model", kind), "provider.model"),
+        model=_text(
+            data.get("model", "" if kind == "openai" else kind),
+            "provider.model",
+        ),
+        modalities=modalities,
+        context_window=context_window,
         responses=responses,
         temperature=temperature,
+        pricing=_pricing(data.get("pricing", {})),
     )
+
+
+def _pricing(value: Any) -> dict[str, dict[str, float]]:
+    """解析按模型划分的每百万 token 价格表；空表表示不计算成本。"""
+    data = _dict(value, "provider.pricing")
+    prices: dict[str, dict[str, float]] = {}
+    allowed = {
+        "input_per_million",
+        "output_per_million",
+        "cache_read_per_million",
+        "cache_write_per_million",
+    }
+    for model, raw in data.items():
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("provider.pricing 的模型名必须是非空字符串")
+        if not isinstance(raw, dict):
+            raise ValueError(f"provider.pricing[{model}] 必须是对象")
+        unknown = set(raw) - allowed
+        if unknown:
+            raise ValueError(
+                f"provider.pricing[{model}] 含未知字段: {sorted(unknown)}"
+            )
+        entry: dict[str, float] = {}
+        for key, amount in raw.items():
+            if isinstance(amount, bool) or not isinstance(
+                amount, (int, float)
+            ):
+                raise ValueError(
+                    f"provider.pricing[{model}].{key} 必须是非负数"
+                )
+            if amount < 0:
+                raise ValueError(
+                    f"provider.pricing[{model}].{key} 必须是非负数"
+                )
+            entry[key] = float(amount)
+        prices[model] = entry
+    return prices
 
 
 def _role(value: Any) -> RoleSpec:
@@ -452,6 +533,27 @@ def _scene(value: Any) -> SceneSpec:
     scene_id = _text(data.get("id"), "scene.id")
     _safe_id(scene_id, "scene.id")
     name = _text(data.get("name", scene_id), f"scene {scene_id}.name")
+    event = _dict(data.get("event", {}), f"scene {scene_id}.event")
+    if "message_role" in event:
+        message_role = _text(
+            event["message_role"], f"scene {scene_id}.event.message_role"
+        )
+        if message_role not in {"user", "system"}:
+            raise ValueError(
+                f"scene {scene_id}.event.message_role 必须是 user 或 system"
+            )
+    if "source_id" in event:
+        source_id = _text(
+            event["source_id"], f"scene {scene_id}.event.source_id"
+        )
+        if not source_id:
+            raise ValueError(
+                f"scene {scene_id}.event.source_id 不能为空"
+            )
+    if "activation" in event:
+        parse_activation(
+            event["activation"], f"scene {scene_id}.event.activation"
+        )
     return SceneSpec(
         id=scene_id,
         name=name,
@@ -461,7 +563,7 @@ def _scene(value: Any) -> SceneSpec:
         participants=_text_tuple(
             data.get("participants", []), f"scene {scene_id}.participants"
         ),
-        event=_dict(data.get("event", {}), f"scene {scene_id}.event"),
+        event=event,
         reveals=_text_tuple(data.get("reveals", []), f"scene {scene_id}.reveals"),
     )
 
@@ -473,13 +575,19 @@ def _script_step(value: Any) -> ScriptStep:
     text = _text(data.get("text"), "script.text")
     if not text:
         raise ValueError("script.text 不能为空")
+    message_role = _text(
+        data.get("message_role", "user"), "script.message_role"
+    )
+    if message_role not in {"user", "system"}:
+        raise ValueError("script.message_role 必须是 user 或 system")
+    source_id = _text(data.get("source_id", "player"), "script.source_id")
+    if not source_id:
+        raise ValueError("script.source_id 不能为空")
     return ScriptStep(
         audience=audience,
         text=text,
-        message_role=_text(
-            data.get("message_role", "user"), "script.message_role"
-        ),
-        source_id=_text(data.get("source_id", "player"), "script.source_id"),
+        message_role=message_role,
+        source_id=source_id,
         activation=parse_activation(
             data.get("activation", "auto"), "script.activation"
         ),

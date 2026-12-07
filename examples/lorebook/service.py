@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .contributor import MemoryContributor
+from .index import LorebookIndex
 from .store import MemoryStore
 
 
@@ -26,16 +27,20 @@ class MemoryService:
         *,
         max_records: int = 6,
         max_chars: int = 1200,
+        max_tokens: int | None = None,
         include_dialogue: bool = False,
         view_provider: Callable[[str], dict[str, Any]] | None = None,
+        index: LorebookIndex | None = None,
     ) -> MemoryContributor:
-        """创建绑定当前 store 的上下文来源。"""
+        """创建绑定当前 store 与可选 BM25 索引的上下文来源。"""
         return MemoryContributor(
             self._store,
             max_records=max_records,
             max_chars=max_chars,
+            max_tokens=max_tokens,
             include_dialogue=include_dialogue,
             view_provider=view_provider,
+            index=index,
         )
 
 

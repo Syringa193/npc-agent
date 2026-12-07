@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import itertools
 import logging
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from conversation.actions import ActionRegistry
@@ -28,6 +31,40 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+class WorkDependencyError(RuntimeError):
+    """依赖任务失败或取消时，当前派生任务不再执行。"""
+
+
+@dataclass(frozen=True)
+class WorkSpec:
+    """派生工作的可查询元数据。
+
+    needs 是必须先落地的任务句柄；blocks_next_turn 让 host 在下一轮 prepare
+    前等待；cancel_on 是事件名（如 turn_completed/role_closed）；background
+    任务不参与 wait_idle，但关闭时仍会被取消。
+    """
+
+    owner: str = ""
+    needs: tuple[asyncio.Future, ...] = ()
+    blocks_next_turn: bool = False
+    cancel_on: str = ""
+    background: bool = False
+    trace_id: str = ""
+
+
+@dataclass
+class _WorkItem:
+    """宿主内部的任务记录，只用于等待、取消与观测。"""
+
+    task_id: str
+    spec: WorkSpec
+    task: asyncio.Future | None = None
+    status: str = "pending"
+    error: str = ""
+    created_at: float = field(default_factory=time.monotonic)
+    finished_at: float = 0.0
+
+
 class PluginHost:
     """表层插件的注册中心与固定相位执行器。"""
 
@@ -41,6 +78,7 @@ class PluginHost:
         precommit_policy: PrecommitChain,
         effects: EffectRegistry,
         action_registry: ActionRegistry,
+        next_turn_barrier_timeout: float | None = 30.0,
     ) -> None:
         """保存 runtime 组件并初始化各类注册表。"""
         self.events = events
@@ -54,7 +92,16 @@ class PluginHost:
         self._scheduler_orders: list[Callable] = []
         self._scheduler_readiness: list[Callable] = []
         self._scheduler_restore: Callable[[], None] | None = None
-        self._background_tasks: set[asyncio.Future] = set()
+        self._work: dict[str, _WorkItem] = {}
+        self._work_seq = itertools.count(1)
+        self._cancel_unsubscribers: dict[str, Callable[[], None]] = {}
+        self._next_turn_barrier_timeout = (
+            max(0.0, float(next_turn_barrier_timeout))
+            if next_turn_barrier_timeout is not None
+            else None
+        )
+        self._registration_claims: dict[tuple[str, str], object] = {}
+        self._registration_conflicts = 0
 
     # -- 注册 ------------------------------------------------------------
     def register_route_middleware(
@@ -140,24 +187,247 @@ class PluginHost:
             register_route_middleware=self.register_route_middleware,
             deliver_effect=self.runtime.deliver_effect,
             spawn=self.spawn,
+            spawn_group=self.spawn_group,
+            claim_registration=self._claim_registration,
         )
+
+    def _claim_registration(
+        self, kind: str, name: str, owner: object
+    ) -> Callable[[], None] | None:
+        """同一注册点只允许一个插件 API 先占；内置件仍可被首个插件替换。"""
+        key = (kind, name)
+        current = self._registration_claims.get(key)
+        if current is not None and current is not owner:
+            self._registration_conflicts += 1
+            log.warning(
+                "插件注册冲突（先注册者胜）: %s:%s", kind, name
+            )
+            return None
+        self._registration_claims[key] = owner
+
+        def release() -> None:
+            """撤销本 API 的占用，允许重载后的插件重新注册。"""
+            if self._registration_claims.get(key) is owner:
+                self._registration_claims.pop(key, None)
+
+        return release
 
     # -- runtime 相位调用 ------------------------------------------------
     def _background_done(self, task: asyncio.Future) -> None:
-        """清理后台任务，并记录被隔离的异常。"""
-        self._background_tasks.discard(task)
-        if task.cancelled():
+        """记录任务终态，并隔离未被等待的异常。"""
+        item = self._find_work(task)
+        if item is None:
             return
-        exc = task.exception()
-        if exc is not None:
-            log.error("插件后台任务异常（已隔离）", exc_info=exc)
+        if task.cancelled():
+            item.status = "cancelled"
+        elif item.status in {"pending", "waiting", "running"}:
+            exc = task.exception()
+            if exc is None:
+                item.status = "succeeded"
+            else:
+                item.status = "failed"
+                item.error = str(exc)
+                log.error("插件后台任务异常（已隔离）", exc_info=exc)
+        item.finished_at = time.monotonic()
+        self._prune_work()
 
-    def spawn(self, awaitable: Awaitable[Any]) -> asyncio.Future:
-        """跟踪一个插件后台协程；wait_idle 会等待它落地。"""
-        task = asyncio.ensure_future(awaitable)
-        self._background_tasks.add(task)
+    def _find_work(self, task: asyncio.Future) -> _WorkItem | None:
+        """按底层 task 查找工作记录。"""
+        for item in self._work.values():
+            if item.task is task:
+                return item
+        return None
+
+    def _prune_work(self) -> None:
+        """只保留最近完成的任务记录，避免无限增长。"""
+        done = [
+            item
+            for item in self._work.values()
+            if item.task.done()
+        ]
+        if len(done) <= 200:
+            return
+        for item in sorted(done, key=lambda entry: entry.finished_at)[:-100]:
+            self._work.pop(item.task_id, None)
+
+    async def _run_work(
+        self, item: _WorkItem, awaitable: Awaitable[Any]
+    ) -> Any:
+        """等待 needs 后执行任务；依赖失败时不再执行正文。"""
+        needs = item.spec.needs
+        if needs:
+            item.status = "waiting"
+            await asyncio.gather(*needs, return_exceptions=True)
+            failed = next(
+                (
+                    need.exception()
+                    for need in needs
+                    if need.done()
+                    and not need.cancelled()
+                    and need.exception() is not None
+                ),
+                None,
+            )
+            if any(need.cancelled() for need in needs):
+                raise WorkDependencyError("依赖任务已取消")
+            if failed is not None:
+                raise WorkDependencyError(
+                    f"依赖任务失败: {failed}"
+                ) from failed
+        item.status = "running"
+        return await awaitable
+
+    def spawn(
+        self,
+        awaitable: Awaitable[Any],
+        *,
+        spec: WorkSpec | None = None,
+        owner: str = "",
+        needs: Iterable[asyncio.Future] = (),
+        blocks_next_turn: bool = False,
+        cancel_on: str = "",
+        background: bool = False,
+        trace_id: str = "",
+    ) -> asyncio.Future:
+        """跟踪一个派生任务；可声明依赖、下一轮屏障与取消事件。"""
+        if spec is None:
+            spec = WorkSpec(
+                owner=owner,
+                needs=tuple(needs),
+                blocks_next_turn=blocks_next_turn,
+                cancel_on=cancel_on,
+                background=background,
+                trace_id=trace_id,
+            )
+        if spec.cancel_on:
+            self._bind_cancel_event(spec.cancel_on)
+        task_id = f"work:{next(self._work_seq)}"
+        item = _WorkItem(task_id=task_id, spec=spec)
+        task = asyncio.ensure_future(self._run_work(item, awaitable))
+        item.task = task
+        self._work[task_id] = item
         task.add_done_callback(self._background_done)
         return task
+
+    def _bind_cancel_event(self, name: str) -> None:
+        """按事件名绑定一次取消监听。"""
+        if name in self._cancel_unsubscribers:
+            return
+        unsubscribe = self.events.on_observe(
+            name,
+            lambda event: self.cancel_on_event(name),
+        )
+        self._cancel_unsubscribers[name] = unsubscribe
+
+    def cancel_on_event(self, name: str) -> list[str]:
+        """取消所有声明了该 cancel_on 事件的未完成任务。"""
+        canceled: list[str] = []
+        for item in list(self._work.values()):
+            if item.spec.cancel_on != name or item.task.done():
+                continue
+            item.task.cancel()
+            canceled.append(item.task_id)
+        return canceled
+
+    def spawn_group(
+        self,
+        awaitables: Iterable[Awaitable[Any]],
+        *,
+        strategy: str = "all_settled",
+        owner: str = "",
+        blocks_next_turn: bool = False,
+        cancel_on: str = "",
+        background: bool = False,
+        trace_id: str = "",
+    ) -> asyncio.Future:
+        """把一组任务作为一个可跟踪工作；all_settled 或 fail_fast。"""
+        if strategy not in {"all_settled", "fail_fast"}:
+            raise ValueError("strategy 必须是 all_settled/fail_fast")
+        tasks = [asyncio.ensure_future(item) for item in awaitables]
+
+        async def run_group() -> list[Any]:
+            """执行组内任务；fail_fast 在首个失败时取消其余任务。"""
+            try:
+                return await asyncio.gather(
+                    *tasks,
+                    return_exceptions=strategy == "all_settled",
+                )
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+        return self.spawn(
+            run_group(),
+            owner=owner,
+            blocks_next_turn=blocks_next_turn,
+            cancel_on=cancel_on,
+            background=background,
+            trace_id=trace_id,
+        )
+
+    async def wait_before_next_turn(
+        self, timeout: float | None = None
+    ) -> bool:
+        """在下一轮 prepare 前等待 blocking 派生工作；超时只记录并放行。"""
+        timeout = (
+            self._next_turn_barrier_timeout if timeout is None else timeout
+        )
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        while True:
+            pending = [
+                item.task
+                for item in self._work.values()
+                if item.spec.blocks_next_turn and not item.task.done()
+            ]
+            if not pending:
+                return True
+            remaining = (
+                None if deadline is None else deadline - loop.time()
+            )
+            if remaining is not None and remaining <= 0:
+                log.warning(
+                    "下一轮屏障超时，仍有 %s 个派生任务未完成",
+                    len(pending),
+                )
+                return False
+            if remaining is None:
+                await asyncio.gather(
+                    *pending, return_exceptions=True
+                )
+            else:
+                # asyncio.wait 超时不取消未完成任务：blocking 工作继续跑，
+                # 屏障只记录并放行，与 docstring 承诺一致。
+                _, unfinished = await asyncio.wait(
+                    pending, timeout=remaining
+                )
+                if unfinished:
+                    log.warning(
+                        "下一轮屏障超时，仍有 %s 个派生任务未完成",
+                        len(unfinished),
+                    )
+                    return False
+
+    def work_snapshot(self) -> list[dict[str, Any]]:
+        """返回派生任务的只读元数据，供观测与测试。"""
+        return [
+            {
+                "task_id": item.task_id,
+                "status": item.status,
+                "owner": item.spec.owner,
+                "blocks_next_turn": item.spec.blocks_next_turn,
+                "cancel_on": item.spec.cancel_on,
+                "background": item.spec.background,
+                "trace_id": item.spec.trace_id,
+                "error": item.error,
+                "needs": len(item.spec.needs),
+            }
+            for item in self._work.values()
+        ]
 
     async def route(self, effect: Effect) -> Effect | EffectDrop | None:
         """按注册顺序应用路由中间件；EffectDrop/None 表示丢弃。"""
@@ -179,6 +449,12 @@ class PluginHost:
                 return result
             if result is None:
                 return None
+            if not isinstance(result, Effect):
+                log.error(
+                    "效果路由中间件返回非法值（丢弃效果）: %s",
+                    type(result).__name__,
+                )
+                return EffectDrop(effect, "route_middleware_invalid")
             effect = result
         return effect
 
@@ -196,20 +472,47 @@ class PluginHost:
             "effect_kinds": list(self.effects.kinds()),
             "declarable_effects": list(self.effects.declarable_kinds()),
             "actions": list(self.action_registry.names()),
+            "work_pending": sum(
+                1
+                for item in self._work.values()
+                if item.task is not None and not item.task.done()
+            ),
+            "work_background": sum(
+                1
+                for item in self._work.values()
+                if item.spec.background
+                and item.task is not None
+                and not item.task.done()
+            ),
+            "registration_conflicts": self._registration_conflicts,
         }
 
     async def wait_idle(self) -> None:
-        """等待所有已 spawn 的插件后台任务完成。"""
-        while self._background_tasks:
-            await asyncio.gather(
-                *list(self._background_tasks), return_exceptions=True
-            )
+        """等待非 background 派生任务完成；background 只在关闭时取消。"""
+        while True:
+            pending = [
+                item.task
+                for item in self._work.values()
+                if not item.spec.background
+                and item.task is not None
+                and not item.task.done()
+            ]
+            if not pending:
+                return
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def close(self) -> None:
-        """取消并等待所有插件后台任务，避免 Runtime 关闭后继续投递。"""
-        tasks = list(self._background_tasks)
+        """取消并等待所有派生任务与取消监听，避免 Runtime 关闭后继续投递。"""
+        tasks = [
+            item.task
+            for item in self._work.values()
+            if item.task is not None and not item.task.done()
+        ]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        self._background_tasks.clear()
+        for unsubscribe in self._cancel_unsubscribers.values():
+            unsubscribe()
+        self._cancel_unsubscribers.clear()
+        self._work.clear()

@@ -13,14 +13,16 @@ Effect 到达 `receive_effect`，由注册的 handler 执行；每节点接收�
 from __future__ import annotations
 
 import asyncio
-import copy
 import logging
 import time
-from typing import TYPE_CHECKING, Any
+from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from conversation.effects import EffectRegistry
+from conversation.scheduler import QueueFullError
 from conversation.role.types import (
     HistoryEntry,
+    HistoryObservation,
     RoleCard,
     RolePatch,
     TurnPhase,
@@ -42,6 +44,7 @@ from conversation.types import (
     Activation,
     ActivationContext,
     ActivationDecision,
+    ActivationStrength,
     AdmissionTicket,
     Effect,
     EffectReceipt,
@@ -49,7 +52,9 @@ from conversation.types import (
     EventStream,
     PendingActivation,
     SlotState,
+    TurnAbortOutcome,
     TurnResult,
+    max_strength,
 )
 
 from .turn import Turn
@@ -100,10 +105,8 @@ class RoleRuntime:
         self._pending: PendingActivation | None = None
         self._ticket: AdmissionTicket | None = None
         self._cancelled_tickets: dict[str, str] = {}
-        self._replacing = False
         self._active_turn: Turn | None = None
         self._last_turn: Turn | None = None
-        self._deferred_card_updates: list[dict[str, Any]] = []
         self._ticket_tasks: set[asyncio.Task] = set()
         self._knowledge_upto = 0
 
@@ -196,28 +199,34 @@ class RoleRuntime:
         return effect.data
 
     async def _decide_activation(
-        self, effect: Effect
+        self, effect: Effect, *, recheck: bool = False
     ) -> ActivationDecision:
         """把触发上下文交给角色激活入口，由 activation 完成裁决。"""
-        current = self.current_ticket
-        return await self._activation.decide(
-            ActivationContext(
-                role_id=self.id,
-                turn_id=current.token.turn_id if current is not None else "",
-                trigger=effect,
-                role=self._roles.view(self.id),
-                current_ticket=current,
+        context = self._activation_context(effect)
+        if recheck:
+            context = ActivationContext(
+                role_id=context.role_id,
+                turn_id=context.turn_id,
+                trigger=context.trigger,
+                role=context.role,
+                current_ticket=context.current_ticket,
+                recheck=True,
             )
-        )
+        return await self._activation.decide(context)
 
     async def _after_commit(self, event: HistoryCommitted) -> None:
         """提交后的扩展钩子；默认不做任何事。"""
         return None
 
     # -- effect 唯一入口 -------------------------------------------------
-    async def send_effect(self, effect: Effect) -> EffectReceipt:
-        """发送回合内 effect：只取受理回执，不等待目标回合。"""
-        return await self._runtime.deliver_effect(effect, wait=False)
+    async def post_effect(self, effect: Effect) -> EffectReceipt | None:
+        """把回合内 effect 交给投递层；成功不回执，失败才返回原因。
+
+        源节点不等待目标回合；投递是否触发目标开工由目标自己决定。成功返回
+        None，失败返回未受理回执，调用方只把它当作投递失败通知。
+        """
+        receipt = await self._runtime.deliver_effect(effect, wait=False)
+        return None if receipt.accepted else receipt
 
     async def receive_effect(
         self, effect: Effect, *, wait: bool = True
@@ -287,17 +296,18 @@ class RoleRuntime:
         )
         return EffectReceipt(False, reason)
 
-    def record_observation(self, entry: HistoryEntry) -> None:
-        """把中立观察写入历史（先记录后排队）；perceive handler 的写入口。"""
+    def record_observation(
+        self, observation: HistoryObservation | HistoryEntry
+    ) -> None:
+        """把感知渲染成角色视角条目并写入历史；perceive handler 的写入口。"""
         if self._roles.has(self.id):
-            self._roles.apply(self.id, RolePatch.history_append(entry))
+            self._roles.record_observation(self.id, observation)
 
     def update_card(self, updates: dict) -> tuple[str, ...] | None:
-        """把 effect/管理性卡映射交给角色域字段级写入口。
+        """把 effect/管理性卡映射立即交给角色域字段级写入口。
 
-        活跃 Turn 期间只登记待提交的卡更新，等 Turn settle 后再应用；关闭中的
-        节点拒绝更新。观察仍由 `record_observation` 立即写入，Turn 内 view 的
-        card/config 是稳定快照。
+        卡/配置与观察一样实时生效：活跃 Turn 的下一次模型请求会读到新卡。
+        关闭中的节点拒绝更新；空映射不写入。
         """
         if not self.enabled or not self._roles.has(self.id):
             return None
@@ -306,33 +316,125 @@ class RoleRuntime:
         patch = RolePatch.from_card_mapping(updates)
         if not patch.updates:
             return ()
-        if self._active_turn is not None:
-            self._deferred_card_updates.append(copy.deepcopy(updates))
-            return accepted
         self._roles.apply(self.id, patch)
         return accepted
+
+    def _write_terminal_snapshot(
+        self, turn_id: str, kind: str, seq: int
+    ) -> None:
+        """写一条终态检查点；快照只存派生状态，记录流仍是权威。
+
+        快照携带当前未结算 pending：终态记录先于 settle 释放写入，
+        全量兜底重放的水位窗口才不会把必跑意图排除在外。
+        """
+        pending = self._pending
+        self.runtime._append_record(
+            "turn_ledger_snapshot",
+            {
+                "role_id": self.id,
+                "watermark_seq": seq,
+                "last_terminal": {
+                    "turn_id": turn_id,
+                    "kind": kind,
+                    "seq": seq,
+                },
+                "pending": (
+                    {
+                        "trigger": pending.trigger,
+                        "observation_seq": pending.observation_seq,
+                        "required": pending.required,
+                        "strength": pending.strength.value,
+                        "reason": pending.reason,
+                        "meta": dict(pending.meta),
+                    }
+                    if pending is not None
+                    else None
+                ),
+            },
+        )
+
+    def restore_pending(
+        self,
+        trigger: Effect,
+        observation_seq: int,
+        *,
+        required: bool,
+        strength: ActivationStrength,
+        reason: str = "startup_reconcile",
+    ) -> None:
+        """启动对账把被悬空回合抑制的必跑 pending 重新登记进节点。
+
+        在重开票之后调用：activation_pending 记录落在 turn_ticket 之后，
+        持久折叠不会把 pending 清掉；重开回合 settle 时按正常路径放行。
+        调用方回执跨崩溃不保留，工作本身必须继续。
+        """
+        if not self.enabled or self._pending is not None:
+            return
+        self._pending = PendingActivation(
+            trigger=trigger,
+            meta=dict(trigger.meta),
+            observation_seq=observation_seq,
+            required=required,
+            reason=reason,
+            triggers=(trigger,),
+            futures=[],
+            strength=strength,
+        )
+        self._record_pending(self._pending)
 
     # -- 激活裁决与暂缓 --------------------------------------------------
     async def _request_activation(
         self, effect: Effect, observation_seq: int
     ) -> tuple[asyncio.Future | None, str]:
-        """闸门 → 准入裁决 → 发票或暂缓；返回结果 future 与受理原因。"""
+        """闸门 → 准入裁决 → 发票或合并 pending；返回结果 future 与原因。
+
+        空闲时投递即完整裁决（全局闸门 + 角色策略）；忙时只跑全局硬闸门，
+        角色策略留到 settle 用最新视图判定。强度决定 pending 形态与是否
+        在提交点前中止当前 Turn。
+        """
         if not self._roles.has(self.id):
             return None, "missing_role"
         if effect.activation is Activation.NEVER:
             return None, "record_only"
+        busy = self.busy
         if effect.activation is Activation.FORCE:
-            decision = ActivationDecision(True, replace=True, reason="forced")
+            decision = ActivationDecision(
+                True, strength=effect.strength, reason="forced"
+            )
+        elif busy:
+            gate = await self._activation.gate(self._activation_context(effect))
+            if not gate.activate:
+                self._record_admission(
+                    False, effect, observation_seq, effect.strength, gate.reason
+                )
+                await self._events.emit(
+                    TurnAdmitted(
+                        self.id, effect, False, gate.reason or "gate_rejected"
+                    )
+                )
+                return None, gate.reason or "gate_rejected"
+            decision = ActivationDecision(
+                True,
+                strength=effect.strength,
+                reason=gate.reason or "gate_passed",
+            )
         else:
             decision = await self._decide_activation(effect)
-        self.runtime._append_record(
-            "turn_admitted",
-            {
-                "role_id": self.id,
-                "admitted": decision.activate,
-                "replace": decision.replace,
-                "reason": decision.reason or effect.reason,
-            },
+            if decision.activate:
+                decision = ActivationDecision(
+                    True,
+                    strength=max_strength(decision.strength, effect.strength),
+                    reason=decision.reason,
+                )
+        required = (
+            effect.activation is Activation.FORCE or decision.strength.required
+        )
+        self._record_admission(
+            decision.activate,
+            effect,
+            observation_seq,
+            decision.strength,
+            decision.reason,
         )
         if not decision.activate:
             await self._events.emit(
@@ -344,21 +446,34 @@ class RoleRuntime:
                 )
             )
             return None, decision.reason or "gate_rejected"
-        if self.busy:
-            # replace=True 直接顶替；否则暂缓为可选 pending。
-            if not decision.replace:
-                future = asyncio.get_running_loop().create_future()
-                await self._defer(
-                    effect,
-                    observation_seq,
-                    required=False,
-                    reason="deferred",
-                    future=future,
-                )
-                return future, "deferred"
-            return await self._replace(effect, observation_seq)
-        await self._clear_pending("superseded")
         future = asyncio.get_running_loop().create_future()
+        if busy:
+            await self._defer(
+                effect,
+                observation_seq,
+                required=required,
+                strength=decision.strength,
+                reason=decision.reason or "deferred",
+                futures=[future],
+                merge=True,
+            )
+            await self._events.emit(
+                TurnAdmitted(self.id, effect, True, decision.reason or "deferred")
+            )
+            if required and self._active_turn is None:
+                self.bump_generation()
+                self._mark_ticket_cancelled("superseded")
+                await self._cancel_queued("superseded")
+            elif decision.strength is ActivationStrength.INTERRUPT:
+                turn = self._active_turn
+                if turn is not None:
+                    turn.cancel("interrupted")
+            return future, (
+                "interrupted"
+                if decision.strength is ActivationStrength.INTERRUPT
+                else ("queued" if required else "deferred")
+            )
+        await self._clear_pending("superseded")
         await self._events.emit(
             TurnAdmitted(
                 self.id,
@@ -367,46 +482,51 @@ class RoleRuntime:
                 decision.reason or "activated",
             )
         )
-        self._admit(effect, observation_seq, future)
+        self._admit(
+            effect,
+            observation_seq,
+            [future],
+            strength=decision.strength,
+        )
         return future, "activated"
 
-    async def _replace(
-        self, effect: Effect, observation_seq: int
-    ) -> tuple[asyncio.Future, str]:
-        """把新意图转为 settle 后必跑的 pending，旧 Turn 先完成收尾。
+    def _activation_context(self, effect: Effect) -> ActivationContext:
+        """构造激活策略看到的上下文快照。"""
+        current = self.current_ticket
+        return ActivationContext(
+            role_id=self.id,
+            turn_id=current.token.turn_id if current is not None else "",
+            trigger=effect,
+            role=self._roles.view(self.id),
+            current_ticket=current,
+        )
 
-        有活跃 Turn 时不再立即失效或取消它：旧 Turn 用原 token 完成提交/交付，
-        新意图作为 required pending 等 settle 后出票。只有没有活跃 Turn 时，
-        才撤掉尚未入队的票并递增 generation。这样已完成的结果不会被顶替意图
-        丢弃，也不会与新 Turn 并发写角色状态。
-        """
-        self._replacing = True
-        try:
-            await self._clear_pending("superseded")
-            future = asyncio.get_running_loop().create_future()
-            # 先存 pending 再撤票，避免旧票结算时新意图成为无人放行的孤儿。
-            await self._defer(
-                effect,
-                observation_seq,
-                required=True,
-                reason="replace",
-                future=future,
-            )
-            if self._active_turn is None:
-                self.bump_generation()
-                self._mark_ticket_cancelled("replaced")
-                for ticket_id in self._scheduler.cancel_queued(self.id):
-                    await self._events.emit(
-                        TicketCanceled(self.id, ticket_id, "replaced")
-                    )
-            await self._events.emit(
-                TurnAdmitted(self.id, effect, True, "replace_pending")
-            )
-        finally:
-            self._replacing = False
-            if not self.busy:
-                await self._release_pending()
-        return future, "replace_pending"
+    def _record_admission(
+        self,
+        admitted: bool,
+        effect: Effect,
+        observation_seq: int,
+        strength: ActivationStrength,
+        reason: str,
+    ) -> None:
+        """把一次准入裁决写成可恢复的记录事实。"""
+        self.runtime._append_record(
+            "turn_admitted",
+            {
+                "role_id": self.id,
+                "admitted": admitted,
+                "strength": strength.value,
+                "required": (
+                    effect.activation is Activation.FORCE or strength.required
+                ),
+                "reason": reason or effect.reason,
+                "trigger": effect,
+                "observation_seq": observation_seq,
+                "enqueued_at": time.monotonic(),
+                "generation": self.generation,
+                "idempotency_key": effect.idempotency_key,
+            },
+        )
 
     async def _defer(
         self,
@@ -415,30 +535,116 @@ class RoleRuntime:
         *,
         required: bool,
         reason: str,
-        future: asyncio.Future | None = None,
+        strength: ActivationStrength = ActivationStrength.DEFER,
+        futures: list[asyncio.Future] | None = None,
+        merge: bool = False,
     ) -> None:
-        """把一个激活意图放入唯一 pending 槽；新意图覆盖旧意图。"""
-        await self._clear_pending("superseded")
-        self._pending = PendingActivation(
-            trigger=effect,
-            meta=dict(effect.meta),
-            observation_seq=observation_seq,
-            required=required,
-            reason=reason,
-            future=future,
-        )
+        """把激活意图放入唯一 pending 槽；merge 时与已有意图合并。"""
+        batch_futures = list(futures or [])
+        if merge and self._pending is not None:
+            self._pending = self._merged_pending(
+                self._pending,
+                effect,
+                observation_seq,
+                required=required,
+                reason=reason,
+                strength=strength,
+                futures=batch_futures,
+                triggers=(effect,),
+                enqueued_at=time.monotonic(),
+            )
+        else:
+            await self._clear_pending("superseded")
+            self._pending = self._merged_pending(
+                None,
+                effect,
+                observation_seq,
+                required=required,
+                reason=reason,
+                strength=strength,
+                futures=batch_futures,
+                triggers=(effect,),
+                enqueued_at=time.monotonic(),
+            )
+        self._record_pending(self._pending)
         await self._events.emit(
             ActivationDeferred(self.id, effect, reason, required)
         )
 
+    def _merged_pending(
+        self,
+        existing: PendingActivation | None,
+        trigger: Effect,
+        observation_seq: int,
+        *,
+        required: bool,
+        reason: str,
+        strength: ActivationStrength,
+        futures: list[asyncio.Future],
+        triggers: tuple[Effect, ...],
+        enqueued_at: float,
+    ) -> PendingActivation:
+        """构造合并后的 pending 批次；existing 为 None 时新建。"""
+        if existing is None:
+            return PendingActivation(
+                trigger=trigger,
+                meta=dict(trigger.meta),
+                observation_seq=observation_seq,
+                required=required,
+                reason=reason,
+                enqueued_at=enqueued_at,
+                triggers=triggers,
+                futures=list(futures),
+                strength=strength,
+            )
+        merged_futures = existing.all_futures()
+        merged_futures.extend(
+            future for future in futures if future not in merged_futures
+        )
+        return PendingActivation(
+            trigger=trigger,
+            meta=dict(trigger.meta),
+            observation_seq=max(existing.observation_seq, observation_seq),
+            required=existing.required or required,
+            reason=reason,
+            enqueued_at=min(existing.enqueued_at, enqueued_at),
+            triggers=(*existing.triggers, *triggers),
+            futures=merged_futures,
+            strength=max_strength(existing.strength, strength),
+        )
+
+    def _record_pending(self, pending: PendingActivation | None) -> None:
+        """把当前 pending 批次写成可恢复记录。"""
+        if pending is None:
+            return
+        self.runtime._append_record(
+            "activation_pending",
+            {
+                "role_id": self.id,
+                "trigger": pending.trigger,
+                "observation_seq": pending.observation_seq,
+                "required": pending.required,
+                "strength": pending.strength.value,
+                "enqueued_at": pending.enqueued_at,
+                "reason": pending.reason,
+                "idempotency_key": pending.trigger.idempotency_key,
+                "meta": dict(pending.meta),
+            },
+        )
+
     async def _clear_pending(self, reason: str) -> None:
-        """丢弃当前 pending，并以 None 结束其调用方回执。"""
+        """丢弃当前 pending，并以 None 结束全部调用方回执。"""
         pending = self._pending
         if pending is None:
             return
         self._pending = None
-        if pending.future is not None and not pending.future.done():
-            pending.future.set_result(None)
+        self.runtime._append_record(
+            "activation_pending_cleared",
+            {"role_id": self.id, "reason": reason},
+        )
+        for future in pending.all_futures():
+            if not future.done():
+                future.set_result(None)
         await self._events.emit(
             ActivationDropped(self.id, pending.trigger, reason)
         )
@@ -448,13 +654,18 @@ class RoleRuntime:
         self,
         effect: Effect,
         observation_seq: int,
-        future: asyncio.Future | None,
+        futures: list[asyncio.Future],
         *,
+        strength: ActivationStrength = ActivationStrength.DEFER,
         enqueued_at: float | None = None,
     ) -> AdmissionTicket:
-        """发放取餐票并提交给调度器；调用方等待叫号后的结果。"""
+        """发放取餐票并提交给调度器；所有调用方共享叫号后的结果。"""
         self.bump_generation()
-        token = self._runtime.new_turn_token(self.id, self.generation)
+        token = self._runtime.new_turn_token(
+            self.id,
+            self.generation,
+            str(effect.meta.get("trace_id", "")),
+        )
         ticket = AdmissionTicket(
             role_id=self.id,
             token=token,
@@ -466,51 +677,82 @@ class RoleRuntime:
             ),
         )
         self._ticket = ticket
-        task = asyncio.create_task(self._execute(ticket, future))
+        self.runtime._append_record(
+            "turn_ticket",
+            {
+                "role_id": self.id,
+                "turn_id": ticket.ticket_id,
+                "ticket_id": ticket.ticket_id,
+                "trace_id": ticket.token.trace_id,
+                "trigger": effect,
+                "observation_seq": observation_seq,
+                "strength": strength.value,
+                "enqueued_at": ticket.enqueued_at,
+                "meta": dict(effect.meta),
+            },
+        )
+        task = asyncio.create_task(self._execute(ticket, list(futures)))
         self._ticket_tasks.add(task)
         task.add_done_callback(self._ticket_tasks.discard)
         return ticket
 
     async def _execute(
-        self, ticket: AdmissionTicket, future: asyncio.Future | None
+        self, ticket: AdmissionTicket, futures: list[asyncio.Future]
     ) -> None:
-        """等待叫号并把 Turn 结果写回回执；settle 后结算 pending。
+        """等待叫号并把 Turn 结果写回全部回执；settle 后结算 pending。
 
         _admit 到 scheduler.schedule 之间存在取消窗口，若票已标记取消则跳过入队，
         发 TicketCanceled 并以 None 落地回执；wait_idle 等待本任务，不能只查队列。
         """
         cancel_reason = self._cancelled_tickets.get(ticket.ticket_id)
         if cancel_reason is not None:
+            self._record_ticket_canceled(ticket.ticket_id, cancel_reason)
             await self._events.emit(
                 TicketCanceled(self.id, ticket.ticket_id, cancel_reason)
             )
-            await self._finish_ticket(ticket, future, None)
+            await self._finish_ticket(ticket, futures, None)
             return
         result: TurnResult | None = None
         try:
             result = await self._scheduler.schedule(
                 ticket, executor=self._run_ticket
             )
+        except QueueFullError as exc:
+            await self._drop_queue_full(ticket, exc)
         except Exception:
             log.exception("[%s] 取餐票执行失败", self.id)
         finally:
-            await self._finish_ticket(ticket, future, result)
+            await self._finish_ticket(ticket, futures, result)
+
+    async def _drop_queue_full(
+        self, ticket: AdmissionTicket, error: QueueFullError
+    ) -> None:
+        """排队上限拒绝：写撤票事实、输入丢弃事实，并结束回执。"""
+        log.warning(
+            "[%s] 取餐票因队列背压丢弃: %s", self.id, error.reason
+        )
+        self._record_ticket_canceled(ticket.ticket_id, error.reason)
+        await self._events.emit(
+            TicketCanceled(self.id, ticket.ticket_id, error.reason)
+        )
+        await self.runtime._drop_inbound(ticket.trigger, error.reason)
 
     async def _finish_ticket(
         self,
         ticket: AdmissionTicket,
-        future: asyncio.Future | None,
+        futures: list[asyncio.Future],
         result: TurnResult | None,
     ) -> None:
-        """清理当前票并落定回执；仅当票仍属本节点时放行 pending。"""
+        """清理当前票并落定全部回执；仅当票仍属本节点时放行 pending。"""
         self._cancelled_tickets.pop(ticket.ticket_id, None)
         current = self._ticket is ticket
         if current:
             self._ticket = None
-        if future is not None and not future.done():
-            future.set_result(result)
-        if current and not self._replacing:
-            await self._release_pending()
+        for future in futures:
+            if not future.done():
+                future.set_result(result)
+        if current:
+            await self._release_pending(result)
 
     def _create_turn(self, ticket: AdmissionTicket) -> Turn:
         """创建执行回合；扩展可替换 Turn 子类。"""
@@ -531,56 +773,88 @@ class RoleRuntime:
             )
             if self._active_turn is turn:
                 self._active_turn = None
-            self._flush_deferred_card_updates()
 
-    def _flush_deferred_card_updates(self) -> None:
-        """在 Turn settle 后按到达顺序应用暂缓的卡/配置更新。"""
-        pending = self._deferred_card_updates
-        if not pending:
-            return
-        self._deferred_card_updates = []
-        if not self._roles.has(self.id):
-            return
-        for updates in pending:
-            patch = RolePatch.from_card_mapping(updates)
-            if not patch.updates:
-                continue
-            try:
-                self._roles.apply(self.id, patch)
-            except Exception:
-                log.exception("[%s] 暂缓卡更新提交失败", self.id)
+    async def _release_pending(
+        self, result: TurnResult | None = None
+    ) -> None:
+        """settle 后结算 pending：合并已见意图，其余用最新视图再裁决一次。
 
-    async def _release_pending(self) -> None:
-        """settle 后结算 pending：已被本回合看到的可选意图直接合并掉。
-
-        普通 defer 按 observation_seq≤knowledge_upto 合并；required 顶替必须跑。
-        释放时保留原 enqueued_at 供 aging 使用，关闭或角色不存在则让回执落地为 None。
+        任何意图只要被刚结束的 Turn 看过（observation_seq≤knowledge_upto）就
+        视为"已在当前回合使用"，回执落当前结果，不再重复开回合；未看过的必跑
+        意图直接出票，可选意图走角色策略二次判断（可因最新上下文决定不开口）。
         """
         pending = self._pending
         if pending is None:
             return
         self._pending = None
+        self.runtime._append_record(
+            "activation_pending_cleared",
+            {"role_id": self.id, "reason": "released"},
+        )
         if (
-            not pending.required
-            and pending.observation_seq > 0
+            pending.observation_seq > 0
             and pending.observation_seq <= self._knowledge_upto
         ):
             await self._events.emit(
-                ActivationMerged(
-                    self.id, pending.trigger, "knowledge_seen"
+                ActivationMerged(self.id, pending.trigger, "knowledge_seen")
+            )
+            for future in pending.all_futures():
+                if not future.done():
+                    future.set_result(result)
+            return
+        strength = pending.strength
+        if not pending.required:
+            decision = await self._decide_activation(
+                pending.trigger, recheck=True
+            )
+            if not decision.activate:
+                await self._events.emit(
+                    ActivationDropped(
+                        self.id,
+                        pending.trigger,
+                        decision.reason or "settle_rejected",
+                    )
+                )
+                for future in pending.all_futures():
+                    if not future.done():
+                        future.set_result(None)
+                return
+            strength = max_strength(strength, decision.strength)
+        if not self.enabled or not self._roles.has(self.id):
+            for future in pending.all_futures():
+                if not future.done():
+                    future.set_result(None)
+            return
+        if self.busy:
+            # decide 让出控制权期间新输入可能已出票或建立新 pending；
+            # 把本批次重新合并进唯一 pending，等下一次 settle 结算，
+            # 保持单票不变量。
+            self._pending = self._merged_pending(
+                self._pending,
+                pending.trigger,
+                pending.observation_seq,
+                required=pending.required,
+                reason=pending.reason or "settle_redeferred",
+                strength=strength,
+                futures=pending.all_futures(),
+                triggers=pending.triggers or (pending.trigger,),
+                enqueued_at=pending.enqueued_at,
+            )
+            self._record_pending(self._pending)
+            await self._events.emit(
+                ActivationDeferred(
+                    self.id,
+                    pending.trigger,
+                    "settle_redeferred",
+                    self._pending.required,
                 )
             )
-            if pending.future is not None and not pending.future.done():
-                pending.future.set_result(None)
-            return
-        if not self.enabled or not self._roles.has(self.id):
-            if pending.future is not None and not pending.future.done():
-                pending.future.set_result(None)
             return
         self._admit(
             pending.trigger,
             pending.observation_seq,
-            pending.future,
+            pending.all_futures(),
+            strength=strength,
             enqueued_at=pending.enqueued_at,
         )
 
@@ -590,16 +864,38 @@ class RoleRuntime:
         if self._ticket is not None:
             self._cancelled_tickets[self._ticket.ticket_id] = reason
 
-    async def cancel(self, reason: str = "canceled") -> list[str]:
-        """取消 pending、排队票与提交前 Turn；返回被取消的票号。"""
-        self.bump_generation()
-        self._mark_ticket_cancelled(reason)
-        await self._clear_pending(reason)
+    def _record_ticket_canceled(self, ticket_id: str, reason: str) -> None:
+        """把撤票写成记录，避免重启把已取消的票当成未完成工作。"""
+        self.runtime._append_record(
+            "ticket_canceled",
+            {
+                "role_id": self.id,
+                "ticket_id": ticket_id,
+                "reason": reason,
+            },
+        )
+
+    async def _cancel_queued(self, reason: str) -> list[str]:
+        """撤销调度器中的排队票，并记录与广播每张票。"""
         canceled = self._scheduler.cancel_queued(self.id)
         for ticket_id in canceled:
+            self._record_ticket_canceled(ticket_id, reason)
             await self._events.emit(
                 TicketCanceled(self.id, ticket_id, reason)
             )
+        return canceled
+
+    async def cancel(
+        self, reason: str = "canceled", *, scope: str = "all"
+    ) -> list[str]:
+        """取消排队票与提交前 Turn；scope=all 时同时清 pending 与回执。"""
+        if scope not in ("all", "turn"):
+            raise ValueError("cancel scope 必须是 all/turn")
+        self.bump_generation()
+        self._mark_ticket_cancelled(reason)
+        if scope == "all":
+            await self._clear_pending(reason)
+        canceled = await self._cancel_queued(reason)
         turn = self._active_turn
         if turn is not None:
             outcome = turn.cancel(reason)
@@ -608,6 +904,64 @@ class RoleRuntime:
                     CancelTooLate(self.id, turn.token.turn_id, reason)
                 )
         return canceled
+
+    async def abort_turn(
+        self,
+        reason: str = "aborted",
+        *,
+        timeout: float | None = None,
+    ) -> TurnAbortOutcome:
+        """主动关闭本节点的排队票与活跃 Turn，不处理 pending。
+
+        提交前取消会发 TurnAborted；提交后只能等收尾并返回 compensated。
+        超时只报告 timeout，不假装已经停止；调用方可稍后再次等待。
+        """
+        self.bump_generation()
+        self._mark_ticket_cancelled(reason)
+        await self._cancel_queued(reason)
+        turn = self._active_turn
+        if turn is None:
+            return TurnAbortOutcome.NO_TURN
+        turn.cancel(reason)
+        try:
+            if timeout is None:
+                await turn.settled
+            else:
+                await asyncio.wait_for(
+                    asyncio.shield(turn.settled), timeout
+                )
+        except asyncio.TimeoutError:
+            return TurnAbortOutcome.TIMEOUT
+        return (
+            TurnAbortOutcome.COMPENSATED
+            if turn.committed
+            else TurnAbortOutcome.ABORTED
+        )
+
+    def restart_from_recovery(
+        self,
+        trigger: Effect,
+        observation_seq: int = 0,
+        *,
+        strength: ActivationStrength = ActivationStrength.DEFER,
+        origin_turn_id: str = "",
+    ) -> None:
+        """启动对账选择重开时，按已记录的触发重新发票。"""
+        if not self.enabled or not self._roles.has(self.id):
+            return
+        if self.busy or self._pending is not None:
+            return
+        if origin_turn_id:
+            trigger = replace(
+                trigger,
+                meta={**trigger.meta, "origin_turn_id": origin_turn_id},
+            )
+        self._admit(
+            trigger,
+            observation_seq,
+            [],
+            strength=strength,
+        )
 
     async def drain(
         self, reason: str = "closing", timeout_seconds: float | None = None
@@ -622,10 +976,7 @@ class RoleRuntime:
         if self._active_turn is None:
             self._mark_ticket_cancelled(reason)
         await self._clear_pending(reason)
-        for ticket_id in self._scheduler.cancel_queued(self.id):
-            await self._events.emit(
-                TicketCanceled(self.id, ticket_id, reason)
-            )
+        await self._cancel_queued(reason)
         turn = self._active_turn
         if turn is None:
             return

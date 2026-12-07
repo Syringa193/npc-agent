@@ -62,10 +62,22 @@ class TriggerHistoryView:
 
 
 def render_trigger(
-    payload: dict[str, Any], message_role: str = "system"
+    payload: dict[str, Any],
+    message_role: str = "system",
+    *,
+    consumed_keys: frozenset[str] | set[str] = frozenset(),
 ) -> list[Message]:
-    """把本次回合的触发原因渲染成尾部消息。"""
-    text = trigger_text(payload)
+    """把本次回合的触发原因渲染成尾部消息。
+
+    consumed_keys 是已由专属来源呈现的键（与来源同名），尾部不再重复投影；
+    actions/effects 等没有专属来源的开放键仍按 JSON 附后。
+    """
+    visible = {
+        key: value
+        for key, value in payload.items()
+        if key not in consumed_keys
+    }
+    text = trigger_text(visible)
     if message_role == "user":
         return [Message("user", text)]
     return [

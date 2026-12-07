@@ -20,6 +20,7 @@ from conversation.role.types import (
     RoleUpdate,
     RuntimeCommands,
     ToolCall,
+    TrustLevel,
     TurnProduct,
     strip_code_fence,
 )
@@ -233,10 +234,18 @@ class DefaultResultRouter(ResultRouter):
                 RoleUpdate(
                     "history",
                     HistoryEntry(
-                        "dialogue",
+                        "speech",
                         {"text": response.say},
                         source_id=context.role_id,
                         turn_id=context.token.turn_id,
+                        lane="assistant",
+                        source_kind="role",
+                        trust=TrustLevel.SYSTEM,
+                        relation="self",
+                        identified=True,
+                        modality="auditory",
+                        renderer="self_speech",
+                        render_version=1,
                     ),
                 )
             )

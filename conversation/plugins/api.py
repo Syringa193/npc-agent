@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
 from conversation.actions import ActionCodec, ActionRegistry
@@ -48,6 +48,8 @@ class PluginAPI:
         register_route_middleware: Callable,
         deliver_effect: Callable,
         spawn: Callable,
+        spawn_group: Callable | None = None,
+        claim_registration: Callable | None = None,
     ) -> None:
         """保存 runtime 提供的注册入口并初始化撤销账本。"""
         self._events = events
@@ -62,6 +64,9 @@ class PluginAPI:
         self._register_route_middleware = register_route_middleware
         self._deliver_effect = deliver_effect
         self._spawn = spawn
+        self._spawn_group = spawn_group
+        self._claim_registration = claim_registration
+        self._claims: list[Callable[[], None]] = []
         self._subscriptions: list[Callable[[], None]] = []
         self._registrations: list[Callable[[], None]] = []
 
@@ -84,6 +89,16 @@ class PluginAPI:
         if handle is not None:
             self._registrations.append(handle)
 
+    def _claim(self, kind: str, name: str) -> bool:
+        """占用一个注册点；另一个插件已经先注册时跳过并告警。"""
+        if self._claim_registration is None:
+            return True
+        release = self._claim_registration(kind, name, self)
+        if release is None:
+            return False
+        self._claims.append(release)
+        return True
+
     def register_tool(
         self,
         name: str,
@@ -93,6 +108,8 @@ class PluginAPI:
         schema: dict | None = None,
     ) -> None:
         """注册角色工具处理器、说明与参数 schema。"""
+        if not self._claim("tool", name):
+            return
         self._track(
             self._tool_registry.register(
                 name,
@@ -103,7 +120,7 @@ class PluginAPI:
         )
 
     def register_activation_policy(self, policy: ActivationStrategy) -> None:
-        """注册全局激活策略（S1，所有角色共享）；策略返回 activate/replace 决策。"""
+        """注册全局激活策略（S1，所有角色共享）；策略返回 activate 与强度决策。"""
         self._track(self._activation.register_global_policy(policy))
 
     def set_default_activation_strategy(
@@ -152,6 +169,8 @@ class PluginAPI:
         codec: EffectCodec | None = None,
     ) -> None:
         """注册效果 handler 与可选 codec，并显式控制模型可声明性。"""
+        if not self._claim("effect", kind):
+            return
         self._track(
             self._effect_registry.register(
                 kind,
@@ -164,6 +183,8 @@ class PluginAPI:
 
     def register_action(self, name: str, codec: ActionCodec) -> None:
         """注册一种 LLM 可输出动作的解析 codec 与 schema。"""
+        if not self._claim("action", name):
+            return
         self._track(self._action_registry.register(name, codec))
 
     def register_scheduler_order(
@@ -183,11 +204,56 @@ class PluginAPI:
 
     def deliver_effect_later(self, effect: Effect) -> Awaitable[EffectReceipt]:
         """后台投递 effect；任务由 PluginHost 跟踪，wait_idle 会等待。"""
-        return self._spawn(self._deliver_effect(effect))
+        return self._spawn(
+            self._deliver_effect(effect),
+            trace_id=str(effect.meta.get("trace_id", "")),
+        )
 
-    def spawn(self, awaitable: Awaitable[Any]) -> asyncio.Future:
-        """运行一个可跟踪的后台协程；用于事件回调里派生工作。"""
-        return self._spawn(awaitable)
+    def spawn(
+        self,
+        awaitable: Awaitable[Any],
+        *,
+        owner: str = "",
+        needs: tuple[asyncio.Future, ...] = (),
+        blocks_next_turn: bool = False,
+        cancel_on: str = "",
+        background: bool = False,
+        trace_id: str = "",
+    ) -> asyncio.Future:
+        """运行一个可跟踪的派生协程，并声明依赖、屏障与取消时机。"""
+        return self._spawn(
+            awaitable,
+            owner=owner,
+            needs=needs,
+            blocks_next_turn=blocks_next_turn,
+            cancel_on=cancel_on,
+            background=background,
+            trace_id=trace_id,
+        )
+
+    def spawn_group(
+        self,
+        awaitables: Iterable[Awaitable[Any]],
+        *,
+        strategy: str = "all_settled",
+        owner: str = "",
+        blocks_next_turn: bool = False,
+        cancel_on: str = "",
+        background: bool = False,
+        trace_id: str = "",
+    ) -> asyncio.Future:
+        """运行任务组；strategy=all_settled/fail_fast。"""
+        if self._spawn_group is None:
+            raise RuntimeError("当前 host 不支持任务组")
+        return self._spawn_group(
+            awaitables,
+            strategy=strategy,
+            owner=owner,
+            blocks_next_turn=blocks_next_turn,
+            cancel_on=cancel_on,
+            background=background,
+            trace_id=trace_id,
+        )
 
     # -- 只读视图 --------------------------------------------------------
     @property
@@ -203,3 +269,6 @@ class PluginAPI:
         for unsub in reversed(self._subscriptions):
             unsub()
         self._subscriptions.clear()
+        for release in reversed(self._claims):
+            release()
+        self._claims.clear()

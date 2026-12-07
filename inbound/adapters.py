@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from conversation.types import Activation, Effect
+from conversation.types import Activation, ActivationStrength, Effect
 
 from .groups import GroupRouter
 
@@ -58,13 +58,24 @@ def direct_event(
     source_id: str = "game",
     message_role: str = "user",
     activation: Activation = Activation.FORCE,
+    strength: ActivationStrength = ActivationStrength.QUEUED,
     meta: dict[str, Any] | None = None,
+    idempotency_key: str = "",
 ) -> Effect:
     """把直接指向角色的开放信号适配成默认 FORCE 的 perceive Effect。
 
     明确点名角色视为要求回应，因此跳过激活闸门与忙时暂缓；环境信息应使用
     EngineEvent 并显式选择 AUTO/NEVER，不能复用直接对话的强制语义。
     """
+    history_meta = {
+        "event_kind": "message",
+        "modality": "auditory",
+        "relation": "direct",
+        "identified": True,
+        "source_kind": "game",
+        "trust": "untrusted",
+    }
+    history_meta.update(meta or {})
     return Effect(
         source_id=source_id,
         target_id=role_id,
@@ -72,7 +83,9 @@ def direct_event(
         data=dict(payload),
         message_role=message_role,
         activation=activation,
-        meta=dict(meta or {}),
+        strength=strength,
+        meta=history_meta,
+        idempotency_key=idempotency_key,
     )
 
 
@@ -96,6 +109,15 @@ class BroadcastAdapter:
     def adapt(self, event: EngineEvent) -> list[Effect]:
         """按解析出的收件人逐个生成 perceive Effect，不做去重。"""
         effects: list[Effect] = []
+        history_meta = {
+            "event_kind": "world_event",
+            "modality": "system",
+            "relation": "observer",
+            "identified": True,
+            "source_kind": "game",
+            "trust": "game",
+        }
+        history_meta.update(event.meta)
         for role_id in self._resolver(event):
             if self._exclude_source and role_id == event.source_id:
                 continue
@@ -107,7 +129,7 @@ class BroadcastAdapter:
                     data=dict(event.payload),
                     activation=event.activation,
                     message_role=event.message_role,
-                    meta=dict(event.meta),
+                    meta=dict(history_meta),
                 )
             )
         return effects
