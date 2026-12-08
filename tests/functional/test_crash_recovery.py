@@ -247,11 +247,8 @@ class CrashRecoveryTest(unittest.IsolatedAsyncioTestCase):
                         source_id="npc",
                         turn_id=token.turn_id,
                         lane="assistant",
-                        source_kind="role",
                         relation="self",
                         step=0,
-                        renderer="self_speech",
-                        render_version=1,
                     )
                 ),
             )

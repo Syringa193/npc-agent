@@ -11,16 +11,14 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+from conversation.effects import effect_turn_id, internal_cancel
+from conversation.permissions import parse_permission, permission_for
 from conversation.turn_events import EdgeChanged
 from conversation.types import (
     ActivationContext,
     ActivationDecision,
     Effect,
     EffectDrop,
-    effect_turn_id,
-    internal_cancel,
-    parse_permission,
-    permission_for,
 )
 
 from .edges import Edge
@@ -74,40 +72,58 @@ class ChannelRouting:
     ) -> None:
         """显式设置一条通道权限；None 解析为默认拒绝条目。
 
-        与改边对账对称：撤权后失去激活权限的目标，其排队/在途工作由
+        与改边对账对称：从可激活降为不可激活的目标，其排队/在途工作由
         跟踪任务投递内部 cancel 清理，wait_idle 会等待这些任务。
         """
+        previous = self._permission_snapshot(source_id, target_id)
         self._permissions[(source_id, target_id)] = parse_permission(data)
-        self._reconcile_permission_loss(source_id, target_id)
+        self._reconcile_permission_loss(
+            source_id, previous, f"permission_changed:{source_id}"
+        )
 
     def remove_permission(self, source_id: str, target_id: str) -> None:
         """删除一条通道权限，并同样触发撤权对账。"""
+        previous = self._permission_snapshot(source_id, target_id)
         self._permissions.pop((source_id, target_id), None)
-        self._reconcile_permission_loss(source_id, target_id)
-
-    def _reconcile_permission_loss(self, source: str, target: str) -> None:
-        """对失去激活权限的目标派发跟踪的内部取消（同步入口用）。"""
-        if self._api is None:
-            return
-        for target_id in self._permission_loss_targets(source, target):
-            self._api.deliver_effect_later(
-                internal_cancel(target_id, f"permission_changed:{source}")
-            )
-
-    def _permission_loss_targets(self, source: str, target: str) -> list[str]:
-        """返回改权后不再拥有激活权限的目标成员。"""
-        members = (
-            self._api.views.topology.members() if target == "*" else (target,)
+        self._reconcile_permission_loss(
+            source_id, previous, f"permission_removed:{source_id}"
         )
-        lost: list[str] = []
-        for target_id in members:
+
+    def _reconcile_permission_loss(
+        self,
+        source: str,
+        previous: dict[str, dict | None],
+        reason: str,
+    ) -> None:
+        """只对 granted→denied 的目标派发跟踪的内部取消。"""
+        if self._api is None or not self._enforce_permissions:
+            return
+        for target_id, old in previous.items():
             if target_id == source:
+                continue
+            if old is None or not old["can_activate"]:
                 continue
             permission = permission_for(self._permissions, source, target_id)
             if permission is not None and permission["can_activate"]:
                 continue
-            lost.append(target_id)
-        return lost
+            self._api.deliver_effect_later(
+                internal_cancel(target_id, reason, scope="turn")
+            )
+
+    def _permission_snapshot(
+        self, source: str, target: str
+    ) -> dict[str, dict | None]:
+        """记录一次改权前受影响目标的有效权限。"""
+        if target == "*":
+            if self._api is None:
+                return {}
+            targets = self._api.views.topology.members()
+        else:
+            targets = (target,)
+        return {
+            target_id: permission_for(self._permissions, source, target_id)
+            for target_id in targets
+        }
 
     @property
     def permissions(self) -> dict[tuple[str, str], dict]:
@@ -141,7 +157,11 @@ class ChannelRouting:
         self, effect: Effect
     ) -> tuple[bool, bool, EffectDrop | None]:
         """返回 (visible, directed, drop)；权限按源/目标实时查表。"""
-        directed = self._directed.get(effect_turn_id(effect))
+        directed = (
+            self._directed.get(effect_turn_id(effect))
+            if self._audience
+            else None
+        )
         if directed is not None and effect.target_id not in directed:
             return True, True, EffectDrop(effect, "outside_audience")
         visible = directed is None
@@ -163,6 +183,7 @@ class ChannelRouting:
         if rejected is not None:
             return rejected
         if edge.transform is not None:
+            original = effect
             try:
                 effect = edge.transform(effect)
             except Exception:
@@ -172,6 +193,11 @@ class ChannelRouting:
                 return None
             if not isinstance(effect, Effect):
                 return EffectDrop(effect, "edge_transform_invalid")
+            if (
+                effect.source_id != original.source_id
+                or effect.target_id != original.target_id
+            ):
+                return EffectDrop(effect, "edge_transform_retarget")
         meta = dict(effect.meta)
         if self._route_installed:
             meta[GRAPH_ROUTED] = True
@@ -228,17 +254,14 @@ class ChannelRouting:
     async def _on_edge_changed(self, event: EdgeChanged) -> None:
         """改边后更新权限表，并取消失去激活权限目标的工作。"""
         source, target = event.source_id, event.target_id
+        previous = self._permission_snapshot(source, target)
         if event.config is None:
             self._permissions.pop((source, target), None)
         else:
             self._permissions[(source, target)] = parse_permission(event.config)
-        for target_id in self._permission_loss_targets(source, target):
-            await self._api.deliver_effect(
-                internal_cancel(
-                    target_id,
-                    f"edge_changed:{event.reason or source}",
-                )
-            )
+        self._reconcile_permission_loss(
+            source, previous, f"edge_changed:{event.reason or source}"
+        )
 
     def snapshot(self) -> dict[str, Any]:
         """返回路由开关、权限数量与定向回合数量。"""

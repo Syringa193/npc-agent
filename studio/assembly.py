@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from conversation.role.protocols import ProviderProtocol, StoreProtocol
+from conversation.role.types import RoleCard
 from inbound.adapters import BroadcastAdapter
 from pipeline import GameSession, build_game_session
 from pipeline.channels import ChannelPlan, apply_channel_plan
@@ -81,6 +83,7 @@ async def build_assembly(
         skills = _install_skills(project, session, base_dir=base_dir)
         for role in project.roles:
             await session.open_role(role.to_card(), **role.to_config())
+            _reconcile_project_role(session, role)
     except Exception:
         try:
             if skills is not None:
@@ -94,6 +97,30 @@ async def build_assembly(
         provider=provider,
         skills=skills,
     )
+
+
+def _reconcile_project_role(session: GameSession, role: Any) -> None:
+    """以项目为权威校正记录重放出的角色内容与项目配置。
+
+    未保存的 Studio 编辑只活在记录流里；重启后项目文件仍是唯一声明来源，
+    实时角色必须与项目一致，避免 UI 与活角色各显示一版。
+    """
+    view = session.get_role_view(role.id)
+    if view is None:
+        return
+    card = role.to_card()
+    updates: dict[str, Any] = {}
+    for field in RoleCard.CONTENT_FIELDS:
+        if getattr(view.card, field) != getattr(card, field):
+            updates[field] = copy.deepcopy(getattr(card, field))
+    config_updates: dict[str, Any] = {}
+    for key, value in role.to_config()["configs"].items():
+        if view.configs.get(key) != value:
+            config_updates[key] = copy.deepcopy(value)
+    if config_updates:
+        updates["configs"] = config_updates
+    if updates:
+        session.update_role_card(role.id, updates)
 
 
 def _install_skills(

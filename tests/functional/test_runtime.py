@@ -29,13 +29,14 @@ from conversation.role.types import (
     LLMStreamChunk,
     RolePatch,
     RoleUpdate,
-    RuntimeCommands,
+    StepCommands,
     ToolCall,
     ToolResult,
     TurnPhase,
     TurnStarted,
     TurnToken,
 )
+from conversation.runtime.role_runtime import PendingActivation
 from conversation.scheduler import QueueFullError, Scheduler
 from conversation.scheduler.causal import CausalPolicy
 from conversation.scheduler.priority import PriorityRule
@@ -51,12 +52,12 @@ from conversation.turn_events import (
     EffectDropped,
     EffectRecoveryNeeded,
     EffectRejected,
-    HistoryCommitted,
+    RolePatchCommitted,
     OutputDispatched,
     OutputDispatchFailed,
     OutputQueued,
     OutputSkipped,
-    PartialTurnCommitted,
+    PartialStepCommitted,
     ResponseParsed,
     RoleClosed,
     TicketCanceled,
@@ -65,6 +66,7 @@ from conversation.turn_events import (
     TurnRecovered,
     TurnSettled,
 )
+from conversation.effects import internal_cancel
 from conversation.types import (
     Activation,
     ActivationDecision,
@@ -74,9 +76,7 @@ from conversation.types import (
     EffectResult,
     EventStream,
     GameView,
-    PendingActivation,
     SlotState,
-    internal_cancel,
 )
 from outbound.output_port import ActionResult
 from pipeline import ActionRecoveryCoordinator, Pipeline, install_preset
@@ -1433,6 +1433,11 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
 class RuntimeBackpressureTest(unittest.IsolatedAsyncioTestCase):
     """有界队列在 runtime 入口的丢弃与恢复事实。"""
 
+    async def test_stall_policy_rejects_zero_queue_limit(self):
+        """stall 的容量条件永远无法满足 0 上限，应在构造时拒绝。"""
+        with self.assertRaisesRegex(ValueError, "max_queued"):
+            Scheduler(EventStream(), max_queued=0, queue_policy="stall")
+
     async def test_queue_full_records_dropped_input_and_ticket(self):
         """排队满时新输入不进入 Turn，并留下可恢复的撤票与丢弃事实。"""
         with tempfile.TemporaryDirectory() as directory:
@@ -1554,7 +1559,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(CountingSpeak(), save_dir=directory)
             order = []
-            h.events.on_event(HistoryCommitted, lambda event: order.append("committed"))
+            h.events.on_event(RolePatchCommitted, lambda event: order.append("committed"))
             h.events.on_event(OutputQueued, lambda event: order.append("queued"))
             h.events.on_event(OutputDispatched, lambda event: order.append("dispatched"))
             h.events.on_event(TurnCompleted, lambda event: order.append("completed"))
@@ -1579,7 +1584,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                 [("message", "你好"), ("speech", "say1")],
             )
             self.assertEqual(
-                h.pipeline.get_role_view("blacksmith").turn_count, 1
+                h.pipeline.get_role_view("blacksmith").speech_count, 1
             )
 
     async def test_running_replacement_commits_old_before_new(self):
@@ -1875,7 +1880,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                 h.pipeline.runtime.plugin_views.topology.members(),
             )
 
-    async def test_history_committed_patch_is_independent_snapshot(self):
+    async def test_role_patch_committed_patch_is_independent_snapshot(self):
         """提交事件中的 patch 是独立快照，观察者不能反向修改活角色历史。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(CountingSpeak(), save_dir=directory)
@@ -1889,7 +1894,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                 )
                 history_update.value[-1].payload["text"] = "hacked"
 
-            h.events.on_event(HistoryCommitted, mutate)
+            h.events.on_event(RolePatchCommitted, mutate)
             await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "first"},
@@ -2121,21 +2126,22 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
             h = await build_scenario(EffectsCountingSpeak(), save_dir=directory)
 
             def rewrite(turn):
-                """替换模型台词，并同步改写 RolePatch 与 RuntimeCommands。"""
+                """替换模型台词，并同步改写 RolePatch 与 StepCommands。"""
                 product = replace(
                     turn.product,
                     role_patch=RolePatch(
                         updates=(
                             RoleUpdate("history",
                                 HistoryEntry(
-                                    "dialogue",
+                                    "speech",
                                     {"text": "提交前改写"},
                                     source_id=turn.role_id,
+                                    relation="self",
                                 )
                             ),
                         )
                     ),
-                    runtime=RuntimeCommands(say="提交前改写"),
+                    commands=StepCommands(say="提交前改写"),
                 )
                 return replace(turn, product=product)
 
@@ -2300,7 +2306,6 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
 def _admission_ticket(seq: int, role_id: str = "a", meta: dict | None = None):
     """构造一条最小回合请求。"""
     return AdmissionTicket(
-        role_id=role_id,
         token=TurnToken(f"{role_id}:{seq}", role_id, seq, 0),
         trigger=Effect("test", role_id, "perceive"),
         meta=dict(meta or {}),
@@ -2412,7 +2417,7 @@ class SchedulerTest(unittest.IsolatedAsyncioTestCase):
         trigger = Effect("", "a", "perceive")
         self.assertFalse(policy.is_ready(ticket))
         await events.emit(
-            HistoryCommitted(
+            RolePatchCommitted(
                 role_id="a",
                 turn_id="a:1",
                 patch=RolePatch(),
@@ -3066,6 +3071,41 @@ class StreamingOutputTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history[-1].payload, {"text": "hello"})
         await pipeline.close()
 
+    async def test_propagated_speech_keeps_streamed_parts_together(self):
+        """流式前缀与最终后缀传播到下游时必须还原为同一句台词。"""
+        payload = '{"say": "hello", "actions": []}'
+        game = _StreamingGame()
+        # standard 预设启用 speech 传播；这里把流式输出与图传播放在同一条链路。
+        pipeline = Pipeline(
+            llm_provider=_StreamingProvider(payload, ['{"say": "he']),
+            context_builder=ContextBuilder(),
+            record_store=MemoryRecordStore(),
+            game_input=game,
+            game_output=game,
+            stream_say=True,
+        )
+        install_preset(pipeline, preset="standard")
+        await pipeline.open_role(make_card("a"))
+        await pipeline.open_role(make_card("b"))
+        await pipeline.update_edge("a", "b", {})
+        pipeline.set_role_activation_strategy(
+            "b", lambda context: ActivationDecision(False, "test_deny")
+        )
+        await pipeline.perceive_role(
+            "a", {"text": "hi"}, source_id="player", message_role="user"
+        )
+        await pipeline.wait_idle()
+        history = pipeline.get_role_history("b") or ()
+        speech = [
+            entry.payload.get("text")
+            for entry in history
+            if entry.kind == "speech"
+        ]
+        self.assertEqual(len(speech), 1)
+        self.assertTrue(speech[0].endswith("hello"), speech)
+        self.assertNotIn("he\nllo", speech[0])
+        await pipeline.close()
+
     async def test_timeout_during_dispatch_does_not_duplicate_committed_say(self):
         """dispatch 中超时：已提交 step 的台词只保留一次。"""
         game = _BlockingDispatchGame()
@@ -3136,7 +3176,7 @@ class StreamingOutputTest(unittest.IsolatedAsyncioTestCase):
             entered.set()
             await asyncio.Event().wait()
 
-        pipeline.events.on_event(HistoryCommitted, block)
+        pipeline.events.on_event(RolePatchCommitted, block)
         await pipeline.open_role(make_card("npc"))
         task = asyncio.create_task(
             pipeline.perceive_role(
@@ -3197,6 +3237,51 @@ class StreamingOutputTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history[-2].payload["tool"], "ping")
         await pipeline.close()
 
+    async def test_tool_exchange_buffer_survives_failed_history_commit(self):
+        """工具交换历史提交失败后保留缓冲，回合收尾可再次落盘。"""
+        game = _StreamingGame()
+        tools = ToolRegistry()
+        tools.register(
+            "ping",
+            lambda call, role_id: ToolResult(
+                call.call_id, True, {"pong": True}
+            ),
+            schema={"type": "object", "properties": {}},
+        )
+        pipeline = self._build(
+            _ToolRoundStreamProvider(), game, tools=tools
+        )
+        await pipeline.open_role(
+            make_card("npc"),
+            configs={"tool": {"allowed": ["ping"], "max_rounds": 2}},
+        )
+        original = pipeline.roles.apply
+        failed = {"done": False}
+
+        def flaky_apply(role_id, role_patch, *, writer):
+            """首次工具结果历史提交失败，其余写入正常。"""
+            entries = role_patch.history_entries()
+            if not failed["done"] and any(
+                entry.kind == "tool_result" for entry in entries
+            ):
+                failed["done"] = True
+                raise RuntimeError("record boom")
+            return original(role_id, role_patch, writer=writer)
+
+        with patch.object(
+            pipeline.roles, "apply", side_effect=flaky_apply
+        ):
+            await pipeline.perceive_role(
+                "npc", {"text": "hi"}, source_id="player", message_role="user"
+            )
+        self.assertTrue(failed["done"])
+        history = pipeline.get_role_history("npc") or ()
+        kinds = [entry.kind for entry in history]
+        self.assertEqual(kinds.count("speech"), 2)
+        # 失败重试发生在下一步提交之后时，工具结果仍必须保留。
+        self.assertEqual(kinds.count("tool_result"), 1)
+        await pipeline.close()
+
     async def test_committed_tool_results_do_not_repeat_in_transcript(self):
         """已写入历史的工具结果不再由 transcript 重复带入下一请求。"""
         game = _StreamingGame()
@@ -3230,8 +3315,8 @@ class StreamingOutputTest(unittest.IsolatedAsyncioTestCase):
         )
         await pipeline.close()
 
-    async def test_terminal_record_omits_context_blocks(self):
-        """终态记录剥离上下文块，但事件与返回结果仍保留。"""
+    async def test_terminal_record_is_fence_without_result(self):
+        """终态记录只写回合围栏，不复述 step 结果；事件与返回值仍保留完整数据。"""
         game = _StreamingGame()
         payload = '{"say": "hello", "actions": []}'
         pipeline = self._build(_StreamingProvider(payload, [payload]), game)
@@ -3248,10 +3333,11 @@ class StreamingOutputTest(unittest.IsolatedAsyncioTestCase):
             for record in pipeline.records.read()
             if record.kind == "turn_completed"
         )
-        persisted = record.data["result"]
-        self.assertNotIn("blocks", persisted)
-        for step in persisted.get("steps", ()):
-            self.assertNotIn("blocks", step)
+        persisted = record.data
+        self.assertNotIn("result", persisted)
+        self.assertNotIn("steps", persisted)
+        self.assertEqual(persisted["steps_committed"], 1)
+        self.assertGreater(persisted["knowledge_upto"], 0)
         await pipeline.close()
 
     async def test_executed_action_leaves_self_observation(self):
@@ -3562,7 +3648,7 @@ class StreamingOutputTest(unittest.IsolatedAsyncioTestCase):
         pipeline = self._build(_HangingStreamProvider(), game)
         await pipeline.open_role(make_card("npc"))
         events = []
-        pipeline.events.on_event(PartialTurnCommitted, events.append)
+        pipeline.events.on_event(PartialStepCommitted, events.append)
         task = asyncio.create_task(
             pipeline.perceive_role(
                 "npc", {"text": "hi"}, source_id="player", message_role="user"

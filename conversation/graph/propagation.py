@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from conversation.actions import Say
+from conversation.effects import effect_turn_id
 from conversation.role.types import HistoryObservation, TrustLevel
 from conversation.turn_events import TurnCompleted
 from conversation.types import (
@@ -19,7 +20,6 @@ from conversation.types import (
     Effect,
     EffectResult,
     EffectTarget,
-    effect_turn_id,
 )
 
 from .edges import Edge
@@ -74,7 +74,10 @@ class SpeechPropagation:
             return
         self._propagating.add(turn_id)
         spawn = self._spawn or asyncio.ensure_future
-        spawn(self._after_delivery(turn_id, deliveries, routing))
+        task = spawn(self._after_delivery(deliveries))
+        task.add_done_callback(
+            lambda _task: self._finish_propagation(turn_id, routing)
+        )
 
     def finish_turn(
         self, turn_id: str, routing: ChannelRouting | None = None
@@ -85,18 +88,16 @@ class SpeechPropagation:
         if routing is not None:
             routing.clear(turn_id)
 
-    async def _after_delivery(
-        self,
-        turn_id: str,
-        deliveries: list,
-        routing: ChannelRouting | None,
+    def _finish_propagation(
+        self, turn_id: str, routing: ChannelRouting | None
     ) -> None:
-        """等待本回合分发落地，再释放定向受众标记。"""
-        try:
-            await asyncio.gather(*deliveries, return_exceptions=True)
-        finally:
-            self._propagating.discard(turn_id)
-            self.finish_turn(turn_id, routing)
+        """任务完成或被提前取消时都释放传播与定向状态。"""
+        self._propagating.discard(turn_id)
+        self.finish_turn(turn_id, routing)
+
+    async def _after_delivery(self, deliveries: list) -> None:
+        """等待本回合分发落地；清理由任务完成回调统一负责。"""
+        await asyncio.gather(*deliveries, return_exceptions=True)
 
     @staticmethod
     def _prepare(
@@ -111,6 +112,26 @@ class SpeechPropagation:
         return prepared if isinstance(prepared, Effect) else None
 
     # -- 生成 ------------------------------------------------------------
+    @staticmethod
+    def _step_speech(step: Any) -> list[str]:
+        """返回一个 step 实际执行的台词片段。
+
+        流式完整交付时，结果会同时保存已流前缀与最终后缀两个 Say；若它们的
+        直接拼接等于本步完整 say，就还原成一条连续话语，避免用换行把同一句
+        台词拆开。其他情况保持逐条片段，按 step 之间换行连接。
+        """
+        parts = [
+            action.text
+            for action in step.executed
+            if isinstance(action, Say) and action.text
+        ]
+        if not parts:
+            return []
+        joined = "".join(parts)
+        if step.response.say and joined == step.response.say:
+            return [joined]
+        return parts
+
     def effects(
         self, event: TurnCompleted, targets: Iterable[str]
     ) -> list[Effect]:
@@ -118,9 +139,9 @@ class SpeechPropagation:
         if event.trigger.meta.get("meeting_id"):
             return []
         lines = [
-            action.text
-            for action in event.result.executed
-            if isinstance(action, Say) and action.text
+            text
+            for step in event.result.steps
+            for text in self._step_speech(step)
         ]
         if not lines:
             return []
@@ -169,7 +190,11 @@ class SpeechPropagation:
         visible = effect.meta.get("visible") is not False
         source = effect.source_id or None
         text = str(effect.data.get("text", ""))
-        meta = effect.meta
+        meta = dict(effect.meta)
+        if not visible:
+            # 匿名投影不能通过回合/事件标识反推出说话者。
+            meta.pop("turn_id", None)
+            meta.pop("event_id", None)
         node.record_observation(
             HistoryObservation(
                 event_kind=str(meta.get("event_kind", "speech")),
@@ -180,10 +205,10 @@ class SpeechPropagation:
                 source_id=source if visible else None,
                 source_kind=str(meta.get("source_kind", "role")),
                 trust=meta.get("trust", TrustLevel.UNTRUSTED),
-                turn_id=effect_turn_id(effect),
+                turn_id=effect_turn_id(effect) if visible else "",
                 step=int(meta.get("step", 0) or 0),
-                event_id=str(meta.get("event_id", "")),
-                meta=dict(meta),
+                event_id=str(meta.get("event_id", "")) if visible else "",
+                meta=meta,
             )
         )
         return EffectResult(

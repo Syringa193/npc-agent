@@ -17,6 +17,7 @@ from conversation.role.protocols import ContextContributor, ContextRolePort
 from conversation.role.types import (
     AssembledContext,
     ContextBlock,
+    HeuristicTokenCounter,
     StabilityTier,
     TrustLevel,
 )
@@ -34,7 +35,6 @@ from .compaction.strategy import (
     truncate_history_to_tokens,
 )
 from .sources import ContextSources
-from .token_counter import HeuristicTokenCounter
 from .trigger import TriggerHistoryView, render_trigger
 
 log = logging.getLogger(__name__)

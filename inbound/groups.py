@@ -9,12 +9,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from inbound.adapters import EngineEvent
-
-T = TypeVar("T")
 
 
 @dataclass
@@ -62,10 +60,6 @@ class GroupRouter:
         if group is not None:
             return sorted(group.members)
         return [target]
-
-    def broadcast(self, target: str, factory: Callable[[str], T]) -> list[T]:
-        """把组展开后对每个成员调用工厂，返回结果列表。"""
-        return [factory(role_id) for role_id in self.expand(target)]
 
     def resolver(
         self, default: Iterable[str] | None = None

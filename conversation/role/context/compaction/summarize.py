@@ -18,8 +18,11 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from conversation.role.context.token_counter import truncate_text_to_tokens
-from conversation.role.types import LLMRequest, Message
+from conversation.role.types import (
+    LLMRequest,
+    Message,
+    truncate_text_to_tokens,
+)
 
 from .compact import (
     CompactedHistory,
@@ -68,6 +71,14 @@ class _SummaryEntry:
 
     digests: tuple[str, ...]
     summary: str
+
+
+class _CharCounter:
+    """摘要输入的字符近似计数器；只在渲染摘要输入文本时使用。"""
+
+    def estimate(self, text: str) -> int:
+        """按字符数估算。"""
+        return len(text)
 
 
 def _overlap_len(cached: tuple[str, ...], new: tuple[str, ...]) -> int:
@@ -399,14 +410,6 @@ def _render_messages(messages: tuple[Message, ...]) -> str:
         if message.tool_call_id:
             lines.append(f"  tool_call_id: {message.tool_call_id}")
     return "\n".join(lines)
-
-
-class _CharCounter:
-    """摘要输入的字符近似计数器；只在渲染摘要输入文本时使用。"""
-
-    def estimate(self, text: str) -> int:
-        """按字符数估算。"""
-        return len(text)
 
 
 __all__ = ["LLMSummaryCompactor"]

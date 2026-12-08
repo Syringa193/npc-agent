@@ -67,26 +67,6 @@ def validate_configs(role: "Role") -> None:
     _validate_config_values(role._configs)
 
 
-def _capture_state(role: "Role") -> _RoleSnapshot:
-    """复制当前直属状态，供写事务失败时恢复。"""
-    return _RoleSnapshot(
-        card=copy.deepcopy(role._card),
-        configs=copy.deepcopy(role._configs),
-        history_len=len(role._history),
-        seq=role._seq,
-        local_seq=role._local_seq,
-    )
-
-
-def _restore_state(role: "Role", state: _RoleSnapshot) -> None:
-    """把角色直属状态恢复到写入前的现场。"""
-    role._card = state.card
-    role._configs = state.configs
-    del role._history[state.history_len:]
-    role._seq = state.seq
-    role._local_seq = state.local_seq
-
-
 def apply_patch(
     role: "Role",
     patch: RolePatch,
@@ -169,6 +149,26 @@ def apply_patch(
     return RolePatch(updates=tuple(applied))
 
 
+def _capture_state(role: "Role") -> _RoleSnapshot:
+    """复制当前直属状态，供写事务失败时恢复。"""
+    return _RoleSnapshot(
+        card=copy.deepcopy(role._card),
+        configs=copy.deepcopy(role._configs),
+        history_len=len(role._history),
+        seq=role._seq,
+        local_seq=role._local_seq,
+    )
+
+
+def _restore_state(role: "Role", state: _RoleSnapshot) -> None:
+    """把角色直属状态恢复到写入前的现场。"""
+    role._card = state.card
+    role._configs = state.configs
+    del role._history[state.history_len:]
+    role._seq = state.seq
+    role._local_seq = state.local_seq
+
+
 def _apply_field_update(role: "Role", update: RoleUpdate) -> None:
     """把一条非历史字段更新写入当前角色。"""
     if update.field == "card":
@@ -210,21 +210,6 @@ def _next_local_seq(role: "Role") -> int:
     return role._local_seq
 
 
-def _append_history_entry(
-    role: "Role",
-    entry: HistoryEntry,
-    pending: list[HistoryEntry],
-) -> None:
-    """在事务内追加一条历史并登记待提交条目。"""
-    entry = replace(
-        copy.deepcopy(entry),
-        recorded_at=entry.recorded_at or time.time(),
-        seq=_next_local_seq(role),
-    )
-    role._history.append(entry)
-    pending.append(entry)
-
-
 def _append_update_history(
     role: "Role",
     value: Any,
@@ -241,6 +226,21 @@ def _append_update_history(
         raise RoleUpdateError("history 字段只能包含 HistoryEntry")
     for entry in entries:
         _append_history_entry(role, entry, pending)
+
+
+def _append_history_entry(
+    role: "Role",
+    entry: HistoryEntry,
+    pending: list[HistoryEntry],
+) -> None:
+    """在事务内追加一条历史并登记待提交条目。"""
+    entry = replace(
+        copy.deepcopy(entry),
+        recorded_at=entry.recorded_at or time.time(),
+        seq=_next_local_seq(role),
+    )
+    role._history.append(entry)
+    pending.append(entry)
 
 
 def _commit_history_seqs(

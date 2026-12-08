@@ -49,8 +49,8 @@ _register(
 
 # -- runtime 域：准入/回合/效果/用量账本 ↔ recovery 投影 ------------------
 _register("turn_ticket", "runtime", _S, "RoleRuntime._admit", "project_turn_ledger")
-_register("turn_started", "runtime", _S, "Turn._run", "project_turn_ledger")
-_register("turn_built", "runtime", _A, "Turn._generate", "事件窗口 + trace_records")
+_register("turn_started", "runtime", _S, "Turn._run", "project_turn_ledger + StudioRecorder.steps")
+_register("turn_built", "runtime", _A, "Turn._run_agent", "事件窗口 + trace_records")
 _register(
     "role_patch_committed", "runtime", _S,
     "Turn.commit_step/Turn._commit_spoken_partial", "project_turn_ledger",
@@ -82,7 +82,7 @@ _register(
 )
 _register(
     "turn_usage", "runtime", _S,
-    "SingleRuntime.record_usage", "_load_usage_ledger",
+    "SingleRuntime.record_usage", "_load_usage_ledger + StudioRecorder.steps",
 )
 _register(
     "effect_intent", "runtime", _S,
@@ -105,13 +105,13 @@ _register(
     "initial_states_from_snapshots",
 )
 _register(
-    "turn_admitted", "runtime", _A,
+    "activation_decided", "runtime", _A,
     "RoleRuntime._record_admission", "Studio 提交启发式 + 事件窗口",
 )
-_register("turn_prepared", "runtime", _A, "Turn.commit_step", "事件窗口")
+_register("step_prepared", "runtime", _A, "Turn.commit_step", "StudioRecorder.steps + 事件窗口")
 _register(
-    "turn_partial", "runtime", _A,
-    "Turn._commit_spoken_partial", "事件窗口",
+    "step_partial", "runtime", _A,
+    "Turn._commit_spoken_partial", "StudioRecorder.steps + 事件窗口",
 )
 _register(
     "effect_sent", "runtime", _A,

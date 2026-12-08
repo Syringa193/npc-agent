@@ -20,10 +20,6 @@ from conversation.role import (
     RoleViewOptions,
 )
 from conversation.role.context.builder import ContextBuilder
-from conversation.role.context.token_counter import (
-    HeuristicTokenCounter,
-    truncate_text_to_tokens,
-)
 from conversation.role.context.compaction import (
     CompactionRequest,
     ContextCompactionError,
@@ -49,13 +45,14 @@ from conversation.role.types import (
     AssembledContext,
     ContextBlock,
     ContextPolicy,
+    HeuristicTokenCounter,
     HistoryEntry,
     HistoryObservation,
     LLMRequest,
     LLMRequestOptions,
     LLMResponse,
     Message,
-    ModelResponse,
+    ParsedResponse,
     Record,
     RoleHookContext,
     RolePatch,
@@ -72,8 +69,9 @@ from conversation.role.types import (
     TurnPhase,
     TurnStarted,
     TurnToken,
+    truncate_text_to_tokens,
 )
-from conversation.turn_events import HistoryCommitted, TurnAborted, TurnCompleted
+from conversation.turn_events import RolePatchCommitted, TurnAborted, TurnCompleted
 from conversation.types import EventStream, GameView
 from outbound.output_port import ActionResult
 from pipeline import Pipeline
@@ -235,13 +233,13 @@ class RoleViewContractTest(unittest.TestCase):
 
         _apply(self.role,
             RoleUpdate("history",
-                HistoryEntry("dialogue", {"text": "回答"}, source_id="x")
+                HistoryEntry("speech", {"text": "回答"}, source_id="x", relation="self")
             )
         )
         _apply(self.role,
             RoleUpdate("card", {"goals": ["新目标"]})
         )
-        self.assertEqual(self.role.turn_count, 1)
+        self.assertEqual(self.role.speech_count, 1)
         self.assertEqual(view.card.goals, ("旧目标",))
 
     def test_role_card_copies_nested_input_data(self):
@@ -406,7 +404,7 @@ class RoleManagerContractTest(unittest.TestCase):
             RolePatch(
                 updates=(
                     RoleUpdate("history",
-                        HistoryEntry("dialogue", {"text": "回答"})
+                        HistoryEntry("speech", {"text": "回答"}, relation="self")
                     ),
                 )
             ),
@@ -693,7 +691,7 @@ class RoleHooksContractTest(unittest.IsolatedAsyncioTestCase):
         context = RoleHookContext(TurnToken("npc:1", "npc", 1, 0))
         build = AssembledContext([])
         options = LLMRequestOptions()
-        response = ModelResponse(say="ok")
+        response = ParsedResponse(say="ok")
         call = ToolCall("1", "look", {})
         exchange = ToolExchange("npc", call, ToolResult("1", True))
         state = ToolLoopState(response, (exchange,))
@@ -939,7 +937,6 @@ class HistoryRendererTest(unittest.TestCase):
                 {"text": "苦"},
                 lane="system",
                 trust=TrustLevel.SYSTEM,
-                renderer="taste",
             ),
             modality="gustatory",
         )
@@ -952,7 +949,7 @@ class HistoryRendererTest(unittest.TestCase):
             )
         )
         self.assertEqual(taste.text, "苦")
-        self.assertEqual(taste.renderer, "taste")
+        self.assertEqual(taste.lane, "system")
 
         def broken(observation):
             """故意抛出异常，验证写入不会中断。"""
@@ -964,7 +961,7 @@ class HistoryRendererTest(unittest.TestCase):
                 "broken", {"text": "x"}, relation="observer"
             )
         )
-        self.assertEqual(fallback.renderer, "fallback")
+        self.assertEqual(fallback.lane, "system")
         self.assertIn("render_error", fallback.meta)
 
     def test_full_wildcard_renderer_is_reachable(self):
@@ -976,7 +973,6 @@ class HistoryRendererTest(unittest.TestCase):
                 observation.event_kind,
                 {"text": "自定义兜底"},
                 lane="system",
-                renderer="custom_wildcard",
             ),
         )
         entry = renderers.render(
@@ -987,7 +983,7 @@ class HistoryRendererTest(unittest.TestCase):
                 relation="observer",
             )
         )
-        self.assertEqual(entry.renderer, "custom_wildcard")
+        self.assertEqual(entry.lane, "system")
         self.assertEqual(entry.text, "自定义兜底")
 
     def test_default_action_renderer_handles_self_relation(self):
@@ -1210,7 +1206,7 @@ class RoleHistoryTest(unittest.IsolatedAsyncioTestCase):
         return _make_role(RoleCard("x", "测试", "设定"))
 
     def test_observation_then_commit(self):
-        """观察保存开放载荷；提交只追加台词；回合数只数发言。"""
+        """观察保存开放载荷；提交只追加台词；speech_count 只数自身发言。"""
         role = self._role()
         _apply(role,
             RoleUpdate("history",
@@ -1224,19 +1220,19 @@ class RoleHistoryTest(unittest.IsolatedAsyncioTestCase):
         _apply(role,
             RoleUpdate("history",
                 HistoryEntry(
-                    "dialogue", {"text": "回答"}, source_id=role.id
+                    "speech", {"text": "回答"}, source_id=role.id, relation="self"
                 )
             )
         )
         history = role.history_snapshot()
         self.assertEqual(
             [entry.kind for entry in history],
-            ["observation", "dialogue"],
+            ["observation", "speech"],
         )
         self.assertEqual(history[0].source_id, "player")
         self.assertEqual(history[0].payload["custom"], {"x": 1})
         self.assertEqual(history[1].payload, {"text": "回答"})
-        self.assertEqual(role.turn_count, 1)
+        self.assertEqual(role.speech_count, 1)
         self.assertEqual(
             [entry.payload["text"] for entry in role.history_snapshot(1)],
             ["回答"],
@@ -1255,15 +1251,10 @@ class RoleHistoryTest(unittest.IsolatedAsyncioTestCase):
                     {"text": "回答"},
                     lane="assistant",
                     source_id="x",
-                    source_kind="role",
                     trust=TrustLevel.SYSTEM,
                     relation="self",
-                    identified=True,
-                    modality="auditory",
                     step=2,
                     event_id="turn:step:2:say",
-                    renderer="self_speech",
-                    render_version=1,
                 ),
             )
         )
@@ -1275,7 +1266,6 @@ class RoleHistoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.relation, "self")
         self.assertEqual(entry.step, 2)
         self.assertEqual(entry.event_id, "turn:step:2:say")
-        self.assertEqual(entry.renderer, "self_speech")
 
     def test_apply_uses_store_seq_ignoring_caller_value(self):
         """历史 seq 来自 msg_append 记录，调用方传入的值不生效。"""
@@ -1312,7 +1302,7 @@ class RoleHistoryTest(unittest.IsolatedAsyncioTestCase):
         )
         events: list[str] = []
         aborted: list[TurnAborted] = []
-        pipeline.events.on_event(HistoryCommitted, lambda event: events.append("committed"))
+        pipeline.events.on_event(RolePatchCommitted, lambda event: events.append("committed"))
         pipeline.events.on_event(TurnCompleted, lambda event: events.append("completed"))
         pipeline.events.on_event(TurnAborted, aborted.append)
         pipeline.events.on_event(TurnAborted, lambda event: events.append("aborted"))
@@ -1424,7 +1414,7 @@ class MemorySyncTest(unittest.TestCase):
         dialogue = history_record(
             "x",
             1,
-            HistoryEntry("dialogue", {"text": "你好"}, source_id="player"),
+            HistoryEntry("message", {"text": "你好"}, source_id="player"),
             {},
         )
         self.assertEqual(perception.kind, "perception")
@@ -1517,6 +1507,50 @@ class MemoryContributionTest(unittest.TestCase):
         )
         self.assertEqual(restored.history_seen("x"), 6)
         self.assertEqual(len(restored.for_role("x")), 2)
+
+    def test_history_cursor_clamps_to_restored_record_stream(self):
+        """角色记录单独恢复后，高于历史最大 seq 的记忆水位不能阻止新条目。"""
+        store = MemoryStore()
+        store.set_history_seen("x", 301)
+        sync_store(
+            store,
+            "x",
+            [HistoryEntry("observation", {"text": "新"}, seq=6)],
+            {},
+        )
+        self.assertEqual(len(store.for_role("x")), 1)
+        self.assertIn("新", store.for_role("x")[0].text)
+
+    def test_resynced_event_keeps_first_time_and_location(self):
+        """常驻事件重放时不能被当前视图推进时间与地点，否则衰减失效。"""
+        store = MemoryStore()
+        event = {"id": "e1", "text": "钟楼起火"}
+        sync_store(
+            store,
+            "x",
+            [],
+            {
+                "events": [event],
+                "time_index": 5.0,
+                "time": "黄昏",
+                "location": "钟楼",
+            },
+        )
+        sync_store(
+            store,
+            "x",
+            [],
+            {
+                "events": [event],
+                "time_index": 8.0,
+                "time": "深夜",
+                "location": "广场",
+            },
+        )
+        record = store.for_role("x")[0]
+        self.assertEqual(record.time_index, 5.0)
+        self.assertEqual(record.game_time, "黄昏")
+        self.assertEqual(record.location, "钟楼")
 
     def test_role_state_contributor_renders_sorted_relationships(self):
         """角色状态 contributor 渲染场景与稳定排序的关系。"""
@@ -2139,6 +2173,20 @@ class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
             ["最新问题", "最新回答"],
         )
 
+    def test_character_strategy_keeps_leading_context_with_first_round(self):
+        """首个 user 之前的历史属于第一轮，不单独成轮被裁掉。"""
+        history = (
+            Message("system", "场景背景"),
+            Message("user", "最新问题"),
+            Message("assistant", "最新回答"),
+        )
+        request = CompactionRequest(history=history, max_chars=1)
+        result = compact_characters(request)
+        self.assertEqual(
+            [message.content for message in result],
+            ["场景背景", "最新问题", "最新回答"],
+        )
+
     async def test_char_path_falls_back_when_compactor_fails(self):
         """字符路径压缩器失败时回退整轮截断，不硬中止回合。"""
         def broken(request):
@@ -2348,6 +2396,10 @@ class JsonRecordStoreTest(unittest.TestCase):
             for text in corrupt:
                 with self.subTest(text=text):
                     path.write_text(text, encoding="utf-8")
+                    Path(str(path) + ".commit").write_text(
+                        json.dumps({"bytes": len(text.encode("utf-8"))}) + "\n",
+                        encoding="utf-8",
+                    )
                     with self.assertRaises(ValueError):
                         store.read()
 
@@ -2355,12 +2407,13 @@ class JsonRecordStoreTest(unittest.TestCase):
         """崩溃留下的无换行尾行被截断，后续追加保持序号连续。"""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "records.jsonl"
-            first = json.dumps({"seq": 1, "kind": "x", "data": {}})
-            path.write_bytes(first.encode("utf-8") + b"\n" + b'{"seq":2,"kind":')
             store = JsonRecordStore(path)
-            records = store.read()
+            store.append("x", {})
+            with path.open("ab") as handle:
+                handle.write(b'{"seq":2,"kind":')
+            records = JsonRecordStore(path).read()
             self.assertEqual([record.seq for record in records], [1])
-            appended = store.append("y", {})
+            appended = JsonRecordStore(path).append("y", {})
             self.assertEqual(appended.seq, 2)
             self.assertEqual(
                 [record.kind for record in store.read()], ["x", "y"]
@@ -2537,12 +2590,12 @@ class JsonRecordStoreTest(unittest.TestCase):
             store = JsonRecordStore(path)
             store.append_many([
                 ("msg_append", {"entry": {"kind": "observation", "payload": {"text": "问", "distance": 12}, "source_id": "y", "meta": {"zone": "square"}}}),
-                ("msg_append", {"entry": {"kind": "dialogue", "payload": {"text": "答"}}}),
+                ("msg_append", {"entry": {"kind": "speech", "payload": {"text": "答"}}}),
             ])
             records = JsonRecordStore(path).read()
             self.assertEqual(
                 [(record.kind, record.data["entry"]["kind"]) for record in records],
-                [("msg_append", "observation"), ("msg_append", "dialogue")],
+                [("msg_append", "observation"), ("msg_append", "speech")],
             )
             self.assertEqual(records[0].data["entry"]["payload"], {"text": "问", "distance": 12})
             self.assertEqual(records[0].data["entry"]["source_id"], "y")

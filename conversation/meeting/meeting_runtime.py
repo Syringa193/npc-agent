@@ -18,7 +18,7 @@ from dataclasses import replace
 from typing import Any
 
 from conversation.actions import Say
-from conversation.extension.meeting.meeting_types import (
+from .meeting_types import (
     MeetingDecision,
     MeetingEdgeChanged,
     MeetingError,
@@ -32,17 +32,17 @@ from conversation.extension.meeting.meeting_types import (
     MeetingTurn,
     MeetingTurnStarted,
 )
-from conversation.extension.meeting.meeting_policy import (
+from .meeting_policy import (
     MeetingPolicy,
     eligible_candidates,
     validate_turn,
 )
-from conversation.extension.meeting.meeting_record import (
+from .meeting_record import (
     MeetingRecorder,
     act_payload,
     action_data,
 )
-from conversation.extension.meeting.meeting_scope import (
+from .meeting_scope import (
     MeetingScope,
     MeetingSessions,
     SessionBoundary,
@@ -87,6 +87,7 @@ class MeetingRuntime(SingleRuntime):
         self._meeting_ids = itertools.count(1)
         self._closing = False
         self._meetings_reconciled = False
+        self._meeting_recovery_lock = asyncio.Lock()
         self._default_policy = meeting_policy or MeetingPolicy()
         self._default_limits = meeting_limits or MeetingLimits()
         self._policies = {"default": self._default_policy}
@@ -96,6 +97,7 @@ class MeetingRuntime(SingleRuntime):
         super().__init__(**kwargs)
         self.register_inbound_handler(MeetingRequest, self._on_meeting_request)
         self._recorder = MeetingRecorder(self.records, self._sessions, self.events)
+        self._meeting_ids = itertools.count(self._meeting_id_seed())
         self.set_scheduler_base_components(
             orders=(self._priority.order,),
             readiness=(self._causal.is_ready,),
@@ -110,11 +112,14 @@ class MeetingRuntime(SingleRuntime):
         self._policies[name] = policy
 
     def meeting_snapshot(self, meeting_id: str) -> MeetingSnapshot | None:
-        """返回活动或最近终态的不可变会议快照。"""
+        """返回活动、最近终态或记录流可重放的会议快照。"""
         scope = self._sessions.get(meeting_id)
         if scope is not None:
             return scope.snapshot()
-        return copy.deepcopy(self._terminal.get(meeting_id))
+        terminal = self._terminal.get(meeting_id)
+        if terminal is not None:
+            return copy.deepcopy(terminal)
+        return self._recorder.rebuild(meeting_id)
 
     def meeting_records(self, meeting_id: str) -> list[Record]:
         """返回属于指定会议的权威记录流（审计与存档用）。"""
@@ -124,34 +129,7 @@ class MeetingRuntime(SingleRuntime):
         """从共享记录流重放会议快照；不依赖内存活动/终态缓存。"""
         return self._recorder.rebuild(meeting_id)
 
-    async def _ensure_recovered(self) -> None:
-        """在回合对账后补会议级对账：未完结会议只补偿一次，不重开。"""
-        await super()._ensure_recovered()
-        if self._meetings_reconciled:
-            return
-        self._meetings_reconciled = True
-        reported = {
-            str(turn.ticket_meta.get("meeting_id") or "")
-            for turn in self.recovery_report.turns
-            if turn.ticket_meta.get("meeting_id")
-        }
-        for meeting_id in self._recorder.unfinished_meetings():
-            self._recorder.record_recovered(meeting_id, "interrupted")
-            if meeting_id in reported:
-                continue
-            await self.events.emit(
-                CompensationNeeded(
-                    role_id="",
-                    turn_id="",
-                    kind="meeting_interrupted",
-                    reason="startup_reconcile",
-                    payload={
-                        "meeting_id": meeting_id,
-                        "status": "unfinished",
-                    },
-                )
-            )
-
+    # -- 外界会话操作 ----------------------------------------------------
     async def cut_meeting_edge(
         self, meeting_id: str, source_id: str, target_id: str, reason: str = ""
     ) -> None:
@@ -166,13 +144,57 @@ class MeetingRuntime(SingleRuntime):
             meeting_id, source_id, target_id, False, reason
         )
 
+    async def _change_meeting_edge(
+        self,
+        meeting_id: str,
+        source_id: str,
+        target_id: str,
+        cut: bool,
+        reason: str,
+    ) -> None:
+        """执行外界发起的会话边变更。"""
+        scope = self._sessions.get(meeting_id)
+        if scope is None:
+            reason = (
+                "meeting_closed"
+                if meeting_id in self._terminal
+                or self._recorder.has_opened(meeting_id)
+                else "unknown_meeting"
+            )
+            raise MeetingError(reason)
+        if scope.status != "open":
+            raise MeetingError("meeting_closed")
+        if scope.closing:
+            raise MeetingError("meeting_closed")
+        if source_id not in scope.members or target_id not in scope.members:
+            raise MeetingError("invalid_edge_member")
+        if source_id == target_id:
+            raise MeetingError("self_edge")
+        if cut:
+            scope.cut_edge(source_id, target_id)
+        else:
+            scope.restore_edge(source_id, target_id)
+        self._recorder.record_edge(meeting_id, source_id, target_id, cut, reason)
+        await self.events.emit(
+            MeetingEdgeChanged(
+                meeting_id, source_id, target_id, cut, reason
+            )
+        )
+
     async def join_meeting(self, meeting_id: str, role_id: str) -> None:
         """由外界把一个空闲角色加入活动会议。"""
         scope = self._sessions.get(meeting_id)
         if scope is None:
-            reason = "meeting_closed" if meeting_id in self._terminal else "unknown_meeting"
+            reason = (
+                "meeting_closed"
+                if meeting_id in self._terminal
+                or self._recorder.has_opened(meeting_id)
+                else "unknown_meeting"
+            )
             raise MeetingError(reason)
         if scope.status != "open":
+            raise MeetingError("meeting_closed")
+        if scope.closing:
             raise MeetingError("meeting_closed")
         if role_id in scope.members:
             raise MeetingError("already_member")
@@ -188,6 +210,7 @@ class MeetingRuntime(SingleRuntime):
         self._sessions.add_member(scope, role_id)
         self._recorder.record_member(meeting_id, role_id, True)
         await self.events.emit(MeetingMemberJoined(meeting_id, role_id))
+        await self._deliver_start(scope, role_id)
 
     async def leave_meeting(
         self, meeting_id: str, role_id: str, reason: str = "left"
@@ -195,9 +218,16 @@ class MeetingRuntime(SingleRuntime):
         """由外界让一个非当前发言成员退出会议。"""
         scope = self._sessions.get(meeting_id)
         if scope is None:
-            reason = "meeting_closed" if meeting_id in self._terminal else "unknown_meeting"
+            reason = (
+                "meeting_closed"
+                if meeting_id in self._terminal
+                or self._recorder.has_opened(meeting_id)
+                else "unknown_meeting"
+            )
             raise MeetingError(reason)
         if scope.status != "open":
+            raise MeetingError("meeting_closed")
+        if scope.closing:
             raise MeetingError("meeting_closed")
         if role_id not in scope.members:
             raise MeetingError("not_member")
@@ -208,6 +238,28 @@ class MeetingRuntime(SingleRuntime):
         await self.events.emit(MeetingMemberLeft(meeting_id, role_id, reason))
         if not scope.members:
             await self._finish_scope(scope, "completed", "no_members")
+
+    async def cancel_meeting(
+        self, meeting_id: str, reason: str = "canceled"
+    ) -> MeetingSnapshot:
+        """取消一场活动会议并返回终态。"""
+        scope = self._sessions.get(meeting_id)
+        if scope is None:
+            snapshot = self._terminal.get(meeting_id)
+            if snapshot is not None:
+                return copy.deepcopy(snapshot)
+            rebuilt = self._recorder.rebuild(meeting_id)
+            if rebuilt is not None:
+                return rebuilt
+            raise MeetingError("unknown_meeting")
+        if scope.status != "open":
+            return copy.deepcopy(self._terminal.get(meeting_id, scope.snapshot()))
+        scope.cancel_reason = reason
+        task = scope.owner_task
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        return copy.deepcopy(self._terminal.get(meeting_id, scope.snapshot()))
 
     # -- 自定义入站协议 --------------------------------------------------
     async def _on_meeting_request(self, request: MeetingRequest) -> MeetingSnapshot:
@@ -251,19 +303,19 @@ class MeetingRuntime(SingleRuntime):
                     scope, "failed", "meeting_error"
                 )
 
-    async def _finish_scope_uninterrupted(
-        self, scope: MeetingScope, status: str, reason: str
-    ) -> MeetingSnapshot:
-        """在取消传播后仍完成会话结算与预约释放。
-
-        清理放进独立任务并 shield，重复取消只取消等待者，不能让 _finish_scope
-        停在半途而泄漏 session 或角色预约。
-        """
-        cleanup = asyncio.create_task(self._finish_scope(scope, status, reason))
-        try:
-            return await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            return await cleanup
+    def _meeting_id_seed(self) -> int:
+        """从已落盘的自动 id 推导下一个序号，避免重启后复用 meeting:N。"""
+        highest = 0
+        prefix = "meeting:"
+        for record in self.records.read(kind="meeting_opened"):
+            data = record.data if isinstance(record.data, dict) else {}
+            meeting_id = str(data.get("meeting_id", ""))
+            if not meeting_id.startswith(prefix):
+                continue
+            suffix = meeting_id[len(prefix):]
+            if suffix.isdigit():
+                highest = max(highest, int(suffix))
+        return highest + 1
 
     def _create_scope(self, request: MeetingRequest) -> MeetingScope:
         """验证请求并创建尚未注册的私有会话状态。
@@ -284,7 +336,7 @@ class MeetingRuntime(SingleRuntime):
         meeting_id = request.meeting_id or f"meeting:{next(self._meeting_ids)}"
         if self._sessions.get(meeting_id) is not None:
             raise MeetingError("meeting_exists")
-        if meeting_id in self._terminal:
+        if meeting_id in self._terminal or self._recorder.has_opened(meeting_id):
             raise MeetingError("meeting_exists")
         for role_id in request.role_ids:
             node = self.get_role_runtime(role_id)
@@ -319,6 +371,8 @@ class MeetingRuntime(SingleRuntime):
         后消费候选、标记 attempted、begin_act，提交投影完成才 end_act。
         """
         while True:
+            if scope.status != "open" or scope.closing:
+                return scope.snapshot()
             if time.monotonic() >= scope.deadline:
                 return await self._finish_scope(scope, "canceled", "timeout")
             if len(scope.acts) >= scope.limits.max_acts:
@@ -374,7 +428,7 @@ class MeetingRuntime(SingleRuntime):
         """为当前 floor 得主执行一个真实单角色回合。
 
         使用 FORCE 绕过激活闸门，但依赖上一已提交 Act 并受会议总 deadline 约束；
-        meeting token 与 act_id 随触发进入 HistoryCommitted，供后续准确关联。
+        meeting token 与 act_id 随触发进入 RolePatchCommitted，供后续准确关联。
         """
         depends_on = ()
         if scope.acts:
@@ -521,6 +575,20 @@ class MeetingRuntime(SingleRuntime):
                     wait=False,
                 )
 
+    async def _finish_scope_uninterrupted(
+        self, scope: MeetingScope, status: str, reason: str
+    ) -> MeetingSnapshot:
+        """在取消传播后仍完成会话结算与预约释放。
+
+        清理放进独立任务并 shield，重复取消只取消等待者，不能让 _finish_scope
+        停在半途而泄漏 session 或角色预约。
+        """
+        cleanup = asyncio.create_task(self._finish_scope(scope, status, reason))
+        try:
+            return await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            return await cleanup
+
     async def _finish_scope(
         self, scope: MeetingScope, status: str, reason: str
     ) -> MeetingSnapshot:
@@ -552,17 +620,28 @@ class MeetingRuntime(SingleRuntime):
     async def _finish_scope_once(
         self, scope: MeetingScope, status: str, reason: str
     ) -> MeetingSnapshot:
-        """执行唯一的 scope 终态流程，由 _finish_scope 的任务共享结果。"""
-        scope.finish(status, reason)
-        await self._settle_scope_turn(scope, reason)
-        scope.end_act()
-        snapshot = scope.snapshot()
-        self._recorder.record_finished(snapshot)
-        self._sessions.remove(scope)
-        self._terminal[scope.meeting_id] = copy.deepcopy(snapshot)
-        while len(self._terminal) > self._max_terminal_snapshots:
-            self._terminal.popitem(last=False)
-        await self.events.emit(MeetingFinished(copy.deepcopy(snapshot)))
+        """执行唯一的 scope 终态流程，由 _finish_scope 的任务共享结果。
+
+        终态状态在结算当前 Turn 之后才写入：期间已提交的 step 仍按 open 会议
+        投影为 Act，并补投给成员，避免转录与成员知识分叉；失败也必须完成清理。
+        """
+        act_start = len(scope.acts)
+        scope.closing = True
+        try:
+            await self._settle_scope_turn(scope, reason)
+            await self._deliver_acts(scope, act_start, None)
+        except Exception:
+            log.exception("[%s] 会议收尾失败", scope.meeting_id)
+        finally:
+            scope.finish(status, reason)
+            scope.end_act()
+            snapshot = scope.snapshot()
+            self._recorder.record_finished(snapshot)
+            self._sessions.remove(scope)
+            self._terminal[scope.meeting_id] = copy.deepcopy(snapshot)
+            while len(self._terminal) > self._max_terminal_snapshots:
+                self._terminal.popitem(last=False)
+            await self.events.emit(MeetingFinished(copy.deepcopy(snapshot)))
         return snapshot
 
     async def _settle_scope_turn(self, scope: MeetingScope, reason: str) -> None:
@@ -575,73 +654,22 @@ class MeetingRuntime(SingleRuntime):
         if node is not None:
             await node.wait_idle()
 
-    async def cancel_meeting(
-        self, meeting_id: str, reason: str = "canceled"
-    ) -> MeetingSnapshot:
-        """取消一场活动会议并返回终态。"""
-        scope = self._sessions.get(meeting_id)
-        if scope is None:
-            snapshot = self._terminal.get(meeting_id)
-            if snapshot is None:
-                raise MeetingError("unknown_meeting")
-            return copy.deepcopy(snapshot)
-        if scope.status != "open":
-            return copy.deepcopy(self._terminal.get(meeting_id, scope.snapshot()))
-        scope.cancel_reason = reason
-        task = scope.owner_task
-        if task is not None and task is not asyncio.current_task():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        return copy.deepcopy(self._terminal.get(meeting_id, scope.snapshot()))
-
-    async def _change_meeting_edge(
-        self,
-        meeting_id: str,
-        source_id: str,
-        target_id: str,
-        cut: bool,
-        reason: str,
-    ) -> None:
-        """执行外界发起的会话边变更。"""
-        scope = self._sessions.get(meeting_id)
-        if scope is None:
-            reason = "meeting_closed" if meeting_id in self._terminal else "unknown_meeting"
-            raise MeetingError(reason)
-        if scope.status != "open":
-            raise MeetingError("meeting_closed")
-        if source_id not in scope.members or target_id not in scope.members:
-            raise MeetingError("invalid_edge_member")
-        if source_id == target_id:
-            raise MeetingError("self_edge")
-        if cut:
-            scope.cut_edge(source_id, target_id)
-        else:
-            scope.restore_edge(source_id, target_id)
-        self._recorder.record_edge(meeting_id, source_id, target_id, cut, reason)
-        await self.events.emit(
-            MeetingEdgeChanged(
-                meeting_id, source_id, target_id, cut, reason
-            )
-        )
-
     # -- 会话路由 --------------------------------------------------------
     async def _route_effect(
         self, effect: Effect
     ) -> Effect | EffectDrop | None:
-        """先做会话边界检查，再运行插件 middleware 与因果规则并复验边界。
+        """先预检会话边界，再复验 middleware 改写，最后登记候选。
 
         middleware 可能改写 source/target/meta；只信任首次边界盖章的 token，按
-        原 token 找回 session 后重新校验成员并盖章，防止改写绕过受众或可见性。
+        原 token 找回 session 后重新校验成员与受众，防止改写绕过可见性。因果
+        检查也在复验之后，被丢弃的效果不会污染依赖图或点名候选。
         """
-        routed = self._boundary.route(effect)
+        routed = self._boundary.route(effect, commit=False)
         if routed is None or isinstance(routed, EffectDrop):
             return routed
         trusted_token = routed.meta.get("_meeting_token")
         routed = await super()._route_effect(routed)
         if routed is None or isinstance(routed, EffectDrop):
-            return routed
-        routed = self._causal.route(routed)
-        if isinstance(routed, EffectDrop):
             return routed
         if trusted_token is not None:
             scope = self._sessions.for_token(trusted_token)
@@ -659,9 +687,47 @@ class MeetingRuntime(SingleRuntime):
                     "_meeting_token": trusted_token,
                 },
             )
-        return self._boundary.route(routed)
+        routed = self._causal.route(routed)
+        if isinstance(routed, EffectDrop):
+            return routed
+        return self._boundary.route(routed, commit=True)
 
     # -- 生命周期 --------------------------------------------------------
+    async def _ensure_recovered(self) -> None:
+        """在回合对账后补会议级对账：未完结会议只补偿一次，不重开。
+
+        并发首次 open_role 可能同时越过基类对账；会议级对账必须在独立锁内
+        重新检查标记，否则两次扫描会重复写 meeting_recovered 与补偿事件。
+        """
+        await super()._ensure_recovered()
+        if self._meetings_reconciled:
+            return
+        async with self._meeting_recovery_lock:
+            if self._meetings_reconciled:
+                return
+            reported = {
+                str(turn.ticket_meta.get("meeting_id") or "")
+                for turn in self.recovery_report.turns
+                if turn.ticket_meta.get("meeting_id")
+            }
+            for meeting_id in self._recorder.unfinished_meetings():
+                self._recorder.record_recovered(meeting_id, "interrupted")
+                if meeting_id in reported:
+                    continue
+                await self.events.emit(
+                    CompensationNeeded(
+                        role_id="",
+                        turn_id="",
+                        kind="meeting_interrupted",
+                        reason="startup_reconcile",
+                        payload={
+                            "meeting_id": meeting_id,
+                            "status": "unfinished",
+                        },
+                    )
+                )
+            self._meetings_reconciled = True
+
     async def close_role(
         self,
         role_id: str,

@@ -230,17 +230,21 @@ def build_provider(spec: ProviderSpec, *, speech_only: bool = False) -> Provider
             )
         from conversation.role.provider.openai import OpenAICompatProvider
 
+        try:
+            inner = OpenAICompatProvider(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                json_mode=True,
+                modalities=spec.modalities or None,
+                context_window=spec.context_window,
+            )
+        except ImportError as exc:
+            raise ValueError(
+                "openai provider 需要可选依赖；请安装 npc-agent[llm]"
+            ) from exc
         provider = ConfiguredProvider(
-            RetryingProvider(
-                OpenAICompatProvider(
-                    base_url=base_url,
-                    api_key=api_key,
-                    model=model,
-                    json_mode=True,
-                    modalities=spec.modalities or None,
-                    context_window=spec.context_window,
-                )
-            ),
+            RetryingProvider(inner),
             model=spec.model if spec.model != "mock" else "",
             temperature=spec.temperature,
         )

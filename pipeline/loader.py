@@ -148,6 +148,7 @@ class PluginLoader:
             if manifest.name in self._disabled:
                 sys.modules.pop(module_name, None)
                 self._known_paths[manifest.name] = path
+                self._configs[manifest.name] = config
                 log.info("插件已禁用（已跳过 setup）: %s", manifest.name)
                 continue
             if manifest.name in self._plugins or any(
@@ -236,6 +237,12 @@ class PluginLoader:
                 self._disabled.add(name)
             self._persist_state()
             return success
+        if (
+            name not in self._plugins
+            and name not in self._known_paths
+            and name not in self._disabled
+        ):
+            return False
         self._disabled.add(name)
         plugin = self._plugins.pop(name, None)
         if plugin is not None:
@@ -405,7 +412,7 @@ def _host_version() -> str:
     try:
         return importlib.metadata.version("npc-agent")
     except importlib.metadata.PackageNotFoundError:
-        return "0.92.0"
+        return "0.93.0"
 
 
 def _version_tuple(value: str) -> tuple[int, ...]:

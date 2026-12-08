@@ -82,20 +82,12 @@ class StudioAdapter:
         return GameView(role_id, self._public_view_data(view))
 
     @staticmethod
-    def _merged_view_data(view: dict[str, Any]) -> dict[str, Any]:
-        """合并平面字段与 _memory，兼容两种项目配置。"""
-        memory = view.get("_memory")
-        merged = {**view, **memory} if isinstance(memory, dict) else dict(view)
-        merged.pop("_memory", None)
-        return merged
-
-    @classmethod
-    def _public_view_data(cls, view: dict[str, Any]) -> dict[str, Any]:
+    def _public_view_data(view: dict[str, Any]) -> dict[str, Any]:
         """移除只供内部使用的私有事实槽。"""
         return {
             key: value
-            for key, value in cls._merged_view_data(view).items()
-            if key not in {"secrets", "events", "summaries"}
+            for key, value in view.items()
+            if key not in {"_memory", "secrets", "events", "summaries"}
         }
 
     def restore_outputs(self, records: list[dict[str, Any]]) -> None:

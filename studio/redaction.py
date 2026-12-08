@@ -1,6 +1,6 @@
-"""通用脱敏投影：按敏感字段名与已学到的秘密值递归替换。
+"""Studio 外显边界脱敏：按敏感字段名与已学到的秘密值递归替换。
 
-Redactor 不修改输入，也不进入权威记录流；它用于 Studio 事件、快照、日志等
+Redactor 不修改输入，也不进入权威记录流；它只用于 Studio 的事件、快照等
 外显边界。字段名命中敏感集合时整字段替换；已知秘密值出现在文本中时替换为
 统一标记。未知对象原样保留。
 """
@@ -38,13 +38,19 @@ class Redactor:
         *,
         fields: frozenset[str] | set[str] | None = None,
         marker: str = REDACTED,
+        min_secret_length: int = 3,
     ) -> None:
-        """保存字段名集合、替换标记与已学到的秘密值。"""
+        """保存字段名集合、替换标记与已学到的秘密值。
+
+        过短的敏感值（例如 "1"）不参与全文替换，避免误伤所有 UI 文本；
+        敏感字段本身仍会整字段脱敏。
+        """
         self._fields = frozenset(
             str(field).lower()
             for field in (fields if fields is not None else DEFAULT_SENSITIVE_FIELDS)
         )
         self._marker = marker
+        self._min_secret_length = max(0, int(min_secret_length))
         self._secrets: set[str] = set()
         self._ordered: tuple[str, ...] = ()
 
@@ -72,9 +78,12 @@ class Redactor:
                 self._collect(item)
 
     def _collect_strings(self, value: Any) -> None:
-        """递归收集一个敏感字段值中的所有非空字符串。"""
+        """递归收集一个敏感字段值中的非短字符串。"""
         if isinstance(value, str):
-            if value and value not in self._secrets:
+            if (
+                len(value) >= self._min_secret_length
+                and value not in self._secrets
+            ):
                 self._secrets.add(value)
                 self._ordered = ()
         elif isinstance(value, Mapping):

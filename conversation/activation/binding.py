@@ -12,10 +12,9 @@ from conversation.types import (
     ActivationContext,
     ActivationDecision,
     ActivationStrategy,
-    merge_activation_decision,
 )
 
-from .chain import GateChain
+from .chain import GateChain, merge_activation_decision
 
 
 class ActivationBindings:
@@ -118,18 +117,6 @@ class ActivationBindings:
         if self._role_strategies.pop(role_id, None) is not None:
             self._role_gates.pop(role_id, None)
 
-    def clear(self) -> None:
-        """清空全局策略、默认策略与全部角色绑定。"""
-        self._global_gate = GateChain()
-        self._default_strategy = None
-        self._role_strategies.clear()
-        self._role_gates.clear()
-
-    def close(self) -> None:
-        """清空绑定并拒绝后续修改。"""
-        self._closed = True
-        self.clear()
-
     @property
     def global_policy_count(self) -> int:
         """全局硬闸门策略数量。"""
@@ -144,6 +131,18 @@ class ActivationBindings:
     def role_override_count(self) -> int:
         """显式绑定策略的角色数量。"""
         return len(self._role_strategies)
+
+    def clear(self) -> None:
+        """清空全局策略、默认策略与全部角色绑定。"""
+        self._global_gate = GateChain()
+        self._default_strategy = None
+        self._role_strategies.clear()
+        self._role_gates.clear()
+
+    def close(self) -> None:
+        """清空绑定并拒绝后续修改。"""
+        self._closed = True
+        self.clear()
 
 
 __all__ = ["ActivationBindings"]

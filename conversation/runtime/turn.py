@@ -18,7 +18,7 @@ import copy
 import json
 import logging
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from conversation.actions import Say
@@ -34,25 +34,25 @@ from conversation.role.types import (
     TrustLevel,
     TurnAbortedError,
     TurnPhase,
-    TurnProduct,
+    StepProduct,
     TurnToken,
     to_jsonable,
 )
 from conversation.types import (
+    Effect,
     GameResponse,
-    PreparedTurn,
-    RuntimeResolution,
-    TurnOutput,
+    PreparedStep,
+    StepResult,
     TurnResult,
 )
+from .output import StepOutput
 from conversation.turn_events import (
     CompensationNeeded,
-    HistoryCommitted,
-    PartialTurnCommitted,
+    RolePatchCommitted,
+    PartialStepCommitted,
     ResponseParsed,
     TurnAborted,
     TurnCompleted,
-    TurnMetrics,
     TurnSettled,
 )
 
@@ -63,70 +63,13 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-class _ProcessingBudget:
-    """按系统处理时间计费的回合预算；模型等待阶段暂停计时。
+@dataclass(frozen=True)
+class ResolvedStep:
+    """Runtime 已解析动作与效果、可提交交付的 step 产物。"""
 
-    轮询相位而不是包裹整个 `_generate`，这样 provider 慢等待与本地提交/交付
-    慢处理会得到不同原因。终态记录落地后自动停止，避免把完成记账误判为
-    处理超时；超时只取消尚未写终态的回合任务。
-    """
-
-    _TICK_SECONDS = 0.02
-
-    def __init__(self, turn: "Turn", timeout_seconds: float) -> None:
-        """绑定所属回合与处理预算。"""
-        self._turn = turn
-        self._timeout_seconds = timeout_seconds
-        self._spent = 0.0
-        self._task: asyncio.Task | None = None
-
-    def start(self) -> None:
-        """启动监听任务；零预算立即触发一次处理超时。"""
-        if self._timeout_seconds <= 0:
-            self._task = asyncio.create_task(self._expire())
-            return
-        self._task = asyncio.create_task(self._run())
-
-    async def stop(self) -> None:
-        """停止监听并等待任务退出。"""
-        task = self._task
-        if task is None:
-            return
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-    async def _run(self) -> None:
-        """按 tick 累积非模型阶段耗时，超预算后取消回合任务。"""
-        loop = asyncio.get_running_loop()
-        last = loop.time()
-        while True:
-            await asyncio.sleep(self._TICK_SECONDS)
-            if self._turn._terminal_written:
-                return
-            now = loop.time()
-            elapsed = now - last
-            last = now
-            if self._turn.phase is TurnPhase.REQUESTING_LLM:
-                continue
-            self._spent += elapsed
-            if self._spent >= self._timeout_seconds:
-                self._expire_turn()
-                return
-
-    async def _expire(self) -> None:
-        """零预算：在任务开始运行后立即触发处理超时。"""
-        await asyncio.sleep(0)
-        if not self._turn._terminal_written:
-            self._expire_turn()
-
-    def _expire_turn(self) -> None:
-        """标记处理超时并取消当前回合任务；终态已写则不再中止。"""
-        if self._turn._terminal_written:
-            return
-        self._turn._request_abort("processing_timeout")
-        task = self._turn._task
-        if task is not None and not task.done():
-            task.cancel()
+    product: StepProduct
+    response: GameResponse
+    effects: tuple[Effect, ...]
 
 
 class Turn:
@@ -160,7 +103,7 @@ class Turn:
         self._committed = False
         self._terminal_written = False
         self._pending_compensation: dict[str, Any] | None = None
-        self._steps: list[TurnResult] = []
+        self._steps: list[StepResult] = []
         self._tool_exchanges: list[tuple[int, ToolExchange]] = []
         self._streamed_say = ""
         self._stream_committed = False
@@ -221,6 +164,26 @@ class Turn:
             TurnPhase.READY,
         )
 
+    def raise_if_token_invalid(self, token: TurnToken) -> None:
+        """若令牌已被新激活取代则抛出失效异常（AgentTurnHost）。"""
+        if token.generation != self._role_runtime.generation:
+            raise TurnAbortedError(
+                "角色节点的回合已被更新的触发取代",
+                reason="superseded",
+                phase=self.phase,
+            )
+        self.raise_if_aborted()
+
+    def cancel(self, reason: str = "canceled") -> str:
+        """按 phase 取消；返回 canceled / too_late。"""
+        if not self._is_precommit():
+            return "too_late"
+        self._request_abort(reason)
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        return "canceled"
+
+    # -- AgentTurnHost：上下文与输出 --------------------------------------
     def refresh_trigger(self) -> dict:
         """返回重新读取游戏视图后的触发载荷（AgentTurnHost）。"""
         raw = self._role_runtime._trigger_for(self.ticket.trigger)
@@ -234,16 +197,6 @@ class Turn:
             last_seq,
             self._role_runtime.runtime.game_view_revision(self.role_id),
         )
-
-    def raise_if_token_invalid(self, token: TurnToken) -> None:
-        """若令牌已被新激活取代则抛出失效异常（AgentTurnHost）。"""
-        if token.generation != self._role_runtime.generation:
-            raise TurnAbortedError(
-                "角色节点的回合已被更新的触发取代",
-                reason="superseded",
-                phase=self.phase,
-            )
-        self.raise_if_aborted()
 
     async def say_delta(self, text: str) -> None:
         """投影提交前的台词增量；实际流出由输出层能力与闸门决定。"""
@@ -318,15 +271,6 @@ class Turn:
             if not self.settled.done():
                 self.settled.set_result(self.result)
 
-    def cancel(self, reason: str = "canceled") -> str:
-        """按 phase 取消；返回 canceled / too_late。"""
-        if not self._is_precommit():
-            return "too_late"
-        self._request_abort(reason)
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-        return "canceled"
-
     async def _finish_interrupted(
         self, reason: str, phase: TurnPhase | None = None
     ) -> None:
@@ -344,7 +288,7 @@ class Turn:
         await self._emit_aborted(reason, phase)
 
     async def _run(self) -> TurnResult | None:
-        """编排一回合：生成 → 提交 → 交付；各相位 helper 可被 extension 覆盖。"""
+        """编排一回合：生成 → 提交 → 交付；各相位 helper 可由子类覆盖。"""
         node = self._role_runtime
         if not node.roles.has(node.id):
             raise TurnAbortedError("角色不存在", reason="missing_role")
@@ -381,13 +325,13 @@ class Turn:
             budget.start()
         try:
             await node.runtime.plugins.wait_before_next_turn()
-            outcome = await self._generate(node, token)
+            outcome = await self._run_agent(node, token)
             return await self._finish_turn(node, outcome, turn_start)
         finally:
             if budget is not None:
                 await budget.stop()
 
-    async def _generate(
+    async def _run_agent(
         self, node: "RoleRuntime", token: TurnToken
     ) -> AgentTurnOutcome:
         """BUILD + 模型生成 + 逐 step 提交；返回回合级汇总。"""
@@ -442,7 +386,7 @@ class Turn:
 
     async def commit_step(
         self,
-        product: TurnProduct,
+        product: StepProduct,
         *,
         blocks: tuple[ContextBlock, ...] | list[ContextBlock],
         context_version: tuple,
@@ -474,8 +418,7 @@ class Turn:
                 "model": normalized["model"],
                 "trace_id": normalized["trace_id"],
             }
-        prepared = PreparedTurn(
-            role_id=node.id,
+        prepared = PreparedStep(
             token=token,
             ticket=self.ticket,
             product=product,
@@ -491,7 +434,7 @@ class Turn:
                 metrics=step_metrics,
             )
             raise TurnAbortedError(
-                "提交前策略拒绝回合",
+                "提交前策略拒绝 step",
                 reason="precommit_rejected",
                 phase=TurnPhase.READY,
             )
@@ -501,7 +444,7 @@ class Turn:
             or prepared.ticket is not self.ticket
         ):
             raise TurnAbortedError(
-                "提交前策略改写了回合身份",
+                "提交前策略改写了 step 身份",
                 reason="precommit_identity_changed",
                 phase=TurnPhase.READY,
             )
@@ -513,7 +456,7 @@ class Turn:
             ),
         )
         node.runtime._append_record(
-            "turn_prepared",
+            "step_prepared",
             {
                 "role_id": self.role_id,
                 "turn_id": token.turn_id,
@@ -523,7 +466,7 @@ class Turn:
             },
         )
         try:
-            resolved = node.runtime.resolve_turn_product(prepared.product)
+            resolved = node.runtime.resolve_step_product(prepared.product)
         except Exception as exc:
             await self._commit_spoken_partial(
                 "runtime_product_invalid",
@@ -532,7 +475,7 @@ class Turn:
                 metrics=step_metrics,
             )
             raise TurnAbortedError(
-                "Runtime 回合命令解析失败",
+                "Runtime step 命令解析失败",
                 reason="runtime_product_invalid",
                 phase=TurnPhase.READY,
             ) from exc
@@ -590,7 +533,7 @@ class Turn:
                 "patch": patch,
             },
         )
-        committed = HistoryCommitted(
+        committed = RolePatchCommitted(
             role_id=node.id,
             turn_id=token.turn_id,
             patch=patch,
@@ -628,10 +571,10 @@ class Turn:
         node: "RoleRuntime",
         token: TurnToken,
         step_index: int,
-        prepared: PreparedTurn,
-        resolved: RuntimeResolution,
+        prepared: PreparedStep,
+        resolved: ResolvedStep,
         knowledge_upto: int,
-    ) -> TurnResult:
+    ) -> StepResult:
         """发送本步效果、交付本步输出并记录 step 结果。"""
         self._phase = TurnPhase.DELIVERING
         delivered = []
@@ -647,7 +590,7 @@ class Turn:
                     "trace_id": token.trace_id,
                 },
             )
-            receipt = await node.post_effect(effect)
+            receipt = await node.send_effect(effect)
             if receipt is None:
                 delivered.append(effect)
             else:
@@ -658,18 +601,13 @@ class Turn:
             "effect_attempted": len(resolved.effects),
             "effect_dropped": dropped,
         }
-        result = TurnResult(
-            role_id=node.id,
+        result = StepResult(
+            step_index=step_index,
             response=resolved.response,
             executed=[],
             blocks=list(prepared.blocks),
-            spoke=False,
-            metrics=metrics,
-            turn_id=token.turn_id,
-            turn_seq=token.turn_seq,
             effects=delivered,
-            knowledge_upto=max(self.knowledge_upto, knowledge_upto),
-            step_index=step_index,
+            metrics=metrics,
         )
         self._steps.append(result)
         await self._dispatch_result(
@@ -685,12 +623,12 @@ class Turn:
         self,
         node: "RoleRuntime",
         token: TurnToken,
-        result: TurnResult,
+        result: StepResult,
         say_already_streamed: bool,
     ) -> None:
         """交付一个已提交 step，并结束本步台词流。"""
         await node.runtime._output_gateway.dispatch(
-            TurnOutput(
+            StepOutput(
                 token,
                 result,
                 say_already_streamed=say_already_streamed,
@@ -698,9 +636,6 @@ class Turn:
             )
         )
         self._pending_compensation = None
-        result.spoke = any(
-            isinstance(action, Say) for action in result.executed
-        )
         await self._close_say_stream()
 
     def _record_self_observations(
@@ -708,7 +643,7 @@ class Turn:
         node: "RoleRuntime",
         token: TurnToken,
         step_index: int,
-        result: TurnResult,
+        result: StepResult,
         delivered: list,
     ) -> None:
         """把本步执行的动作与发出的效果写成自身观察。
@@ -798,17 +733,12 @@ class Turn:
                     source_id=self.role_id,
                     turn_id=token.turn_id,
                     lane="tool",
-                    source_kind="role",
                     trust=TrustLevel.SYSTEM,
                     relation="self",
-                    identified=True,
-                    modality="system",
                     step=step,
                     event_id=(
                         f"{token.turn_id}:step:{step}:tool:{call.call_id}"
                     ),
-                    renderer="tool_result",
-                    render_version=1,
                 )
             )
         try:
@@ -818,7 +748,10 @@ class Turn:
                 writer=RoleWriter.INTERNAL,
             )
         except Exception:
+            # apply 是同步调用，期间不会新增交换；放回缓冲让收尾阶段重试，
+            # 避免一次记录失败静默丢掉本回合已执行的工具结果。
             log.exception("[%s] 工具交换历史提交失败", self.role_id)
+            self._tool_exchanges[:0] = exchanges
 
     async def _commit_spoken_partial(
         self,
@@ -842,15 +775,10 @@ class Turn:
             source_id=self.role_id,
             turn_id=token.turn_id,
             lane="assistant",
-            source_kind="role",
             trust=TrustLevel.SYSTEM,
             relation="self",
-            identified=True,
-            modality="auditory",
             step=step_index,
             event_id=f"{token.turn_id}:step:{step_index}:say",
-            renderer="self_speech",
-            render_version=1,
         )
         try:
             patch = node.roles.apply(
@@ -870,7 +798,7 @@ class Turn:
             "partial": reason,
         }
         node.runtime._append_record(
-            "turn_partial",
+            "step_partial",
             {
                 "role_id": self.role_id,
                 "turn_id": token.turn_id,
@@ -890,7 +818,7 @@ class Turn:
                 "patch": patch,
             },
         )
-        committed = HistoryCommitted(
+        committed = RolePatchCommitted(
             role_id=node.id,
             turn_id=token.turn_id,
             patch=patch,
@@ -902,28 +830,23 @@ class Turn:
         await node.events.emit(committed)
         self._committed = True
         self.knowledge_upto = max(self.knowledge_upto, knowledge_upto)
-        result = TurnResult(
-            role_id=node.id,
+        result = StepResult(
+            step_index=step_index,
             response=GameResponse(say=say, actions=[]),
             executed=[],
             blocks=[],
-            spoke=True,
+            effects=[],
             metrics={
                 **copy.deepcopy(metrics or {}),
                 "partial": reason,
             },
-            turn_id=token.turn_id,
-            turn_seq=token.turn_seq,
-            effects=[],
-            knowledge_upto=self.knowledge_upto,
-            step_index=step_index,
         )
         self._steps.append(result)
         await self._dispatch_result(
             node, token, result, self._match_streamed(say)
         )
         await node.events.emit(
-            PartialTurnCommitted(
+            PartialStepCommitted(
                 role_id=node.id,
                 turn_id=token.turn_id,
                 say=say,
@@ -943,7 +866,6 @@ class Turn:
         await self._flush_tool_exchanges()
         token = self.token
         steps = tuple(self._steps)
-        final = steps[-1] if steps else None
         metrics = dict(outcome.metrics)
         metrics["steps"] = len(steps)
         metrics["trace_id"] = token.trace_id
@@ -958,35 +880,19 @@ class Turn:
             role_id=node.id,
             turn_id=token.turn_id,
             turn_seq=token.turn_seq,
-            response=(
-                final.response
-                if final is not None
-                else GameResponse(say=None, actions=[])
-            ),
-            executed=[
-                action for step in steps for action in step.executed
-            ],
-            blocks=(
-                list(final.blocks) if final is not None else []
-            ),
-            spoke=any(step.spoke for step in steps),
-            metrics=metrics,
-            effects=[
-                effect for step in steps for effect in step.effects
-            ],
-            knowledge_upto=self.knowledge_upto,
-            step_index=(
-                final.step_index if final is not None else 0
-            ),
             steps=steps,
+            knowledge_upto=self.knowledge_upto,
+            metrics=metrics,
         )
         record = node.runtime._append_record(
             "turn_completed",
             {
                 "role_id": node.id,
                 "turn_id": token.turn_id,
+                "turn_seq": token.turn_seq,
                 "trace_id": token.trace_id,
-                "result": _persisted_turn_result(result),
+                "steps_committed": len(steps),
+                "knowledge_upto": self.knowledge_upto,
             },
         )
         self._terminal_written = True
@@ -1000,17 +906,6 @@ class Turn:
         )
         self._phase = TurnPhase.COMPLETED
         self._reset_abort()
-        await node.events.emit(
-            TurnMetrics(
-                role_id=node.id,
-                timings_ms=metrics,
-                prompt_chars=metrics.get("prompt_chars", 0),
-                block_count=metrics.get("block_count", 0),
-                usage=metrics.get("usage", {}),
-                spoke=result.spoke,
-                turn_id=token.turn_id,
-            )
-        )
         return result
 
     async def _emit_aborted(
@@ -1025,13 +920,12 @@ class Turn:
             {
                 "role_id": self.role_id,
                 "turn_id": self.token.turn_id,
+                "turn_seq": self.token.turn_seq,
                 "trace_id": self.token.trace_id,
                 "phase": (phase or self._phase).value,
                 "reason": reason,
                 "steps_committed": len(self._steps),
-                "steps": [
-                    _persisted_turn_result(step) for step in self._steps
-                ],
+                "knowledge_upto": self.knowledge_upto,
             },
         )
         self._snapshot_terminal(record, "turn_aborted")
@@ -1072,23 +966,75 @@ class Turn:
         )
 
 
-def _persisted_turn_result(result: TurnResult) -> dict[str, Any]:
-    """返回终态记录的 TurnResult 投影，去掉仅用于实时观测的上下文块。"""
-    data = to_jsonable(result)
-    if not isinstance(data, dict):
-        return data
-    data.pop("blocks", None)
-    steps = data.get("steps")
-    if isinstance(steps, list):
-        for step in steps:
-            if isinstance(step, dict):
-                step.pop("blocks", None)
-    return data
+class _ProcessingBudget:
+    """按系统处理时间计费的回合预算；模型等待阶段暂停计时。
+
+    轮询相位而不是包裹整个 `_run_agent`，这样 provider 慢等待与本地提交/交付
+    慢处理会得到不同原因。终态记录落地后自动停止，避免把完成记账误判为
+    处理超时；超时只取消尚未写终态的回合任务。
+    """
+
+    _TICK_SECONDS = 0.02
+
+    def __init__(self, turn: "Turn", timeout_seconds: float) -> None:
+        """绑定所属回合与处理预算。"""
+        self._turn = turn
+        self._timeout_seconds = timeout_seconds
+        self._spent = 0.0
+        self._task: asyncio.Task | None = None
+
+    def start(self) -> None:
+        """启动监听任务；零预算立即触发一次处理超时。"""
+        if self._timeout_seconds <= 0:
+            self._task = asyncio.create_task(self._expire())
+            return
+        self._task = asyncio.create_task(self._run())
+
+    async def stop(self) -> None:
+        """停止监听并等待任务退出。"""
+        task = self._task
+        if task is None:
+            return
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def _run(self) -> None:
+        """按 tick 累积非模型阶段耗时，超预算后取消回合任务。"""
+        loop = asyncio.get_running_loop()
+        last = loop.time()
+        while True:
+            await asyncio.sleep(self._TICK_SECONDS)
+            if self._turn._terminal_written:
+                return
+            now = loop.time()
+            elapsed = now - last
+            last = now
+            if self._turn.phase is TurnPhase.REQUESTING_LLM:
+                continue
+            self._spent += elapsed
+            if self._spent >= self._timeout_seconds:
+                self._expire_turn()
+                return
+
+    async def _expire(self) -> None:
+        """零预算：在任务开始运行后立即触发处理超时。"""
+        await asyncio.sleep(0)
+        if not self._turn._terminal_written:
+            self._expire_turn()
+
+    def _expire_turn(self) -> None:
+        """标记处理超时并取消当前回合任务；终态已写则不再中止。"""
+        if self._turn._terminal_written:
+            return
+        self._turn._request_abort("processing_timeout")
+        task = self._turn._task
+        if task is not None and not task.done():
+            task.cancel()
 
 
 def _stamp_history_product(
-    product: TurnProduct, role_id: str, turn_id: str, step: int
-) -> TurnProduct:
+    product: StepProduct, role_id: str, turn_id: str, step: int
+) -> StepProduct:
     """给本步历史条目补齐 step/event_id/source；保留 precommit 已通过的内容。"""
     updates: list[RoleUpdate] = []
     changed = False
@@ -1113,9 +1059,9 @@ def _stamp_history_product(
         updates.append(update)
     if not changed:
         return product
-    return TurnProduct(
+    return StepProduct(
         role_patch=RolePatch(updates=tuple(updates)),
-        runtime=product.runtime,
+        commands=product.commands,
     )
 
 

@@ -19,6 +19,23 @@ _MAX_BODY_BYTES = 1_048_576
 _WEB_ROOT = Path(__file__).resolve().parent / "web"
 
 
+def _consume_task_result(task: asyncio.Task) -> None:
+    """读取后台任务异常，避免取消等待后出现未取回异常告警。"""
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except Exception:
+        pass
+
+
+async def _protected(coroutine: Any) -> Any:
+    """用 shield 保护写操作：HTTP 超时只取消等待，不中止会话变更。"""
+    task = asyncio.ensure_future(coroutine)
+    task.add_done_callback(_consume_task_result)
+    return await asyncio.shield(task)
+
+
 class StudioService:
     """把 Studio 运行时能力收敛为网页 API 服务。"""
 
@@ -228,8 +245,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         return data
 
     def _call(self, coroutine: Any) -> Any:
-        """把协程提交到服务事件循环并等待结果。"""
-        future = asyncio.run_coroutine_threadsafe(coroutine, self.server.loop)
+        """把协程提交到服务事件循环并等待结果。
+
+        超时只取消本次等待，已有写操作继续完成，不会把会话停在半途。
+        """
+        future = asyncio.run_coroutine_threadsafe(
+            _protected(coroutine), self.server.loop
+        )
         try:
             return future.result(timeout=90)
         except TimeoutError as exc:

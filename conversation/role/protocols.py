@@ -22,9 +22,9 @@ from conversation.role.types import (
     LLMRequestOptions,
     LLMResponse,
     Message,
-    ModelResponse,
+    ParsedResponse,
     Record,
-    ResultRouteContext,
+    ResultRoutingContext,
     RoleCard,
     RoleHookContext,
     RoleState,
@@ -36,7 +36,7 @@ from conversation.role.types import (
     ToolLoopState,
     ToolResult,
     TurnPhase,
-    TurnProduct,
+    StepProduct,
     TurnToken,
     TrustLevel,
 )
@@ -91,7 +91,7 @@ class ResponseParser(ABC):
     @abstractmethod
     def parse(
         self, raw: str, native_calls: tuple[ToolCall, ...] = ()
-    ) -> ModelResponse:
+    ) -> ParsedResponse:
         """把原始文本与原生工具调用解析为模型中间响应。"""
         ...
 
@@ -156,7 +156,7 @@ class AgentTurnHost(ABC):
 
     async def commit_step(
         self,
-        product: TurnProduct,
+        product: StepProduct,
         *,
         blocks: tuple[ContextBlock, ...] | list[ContextBlock],
         context_version: tuple,
@@ -181,9 +181,9 @@ class ResultRouter(ABC):
 
     @abstractmethod
     def route(
-        self, context: ResultRouteContext, response: ModelResponse
-    ) -> TurnProduct | Awaitable[TurnProduct]:
-        """返回 RolePatch 与 RuntimeCommands 组成的完整回合产物。"""
+        self, context: ResultRoutingContext, response: ParsedResponse
+    ) -> StepProduct | Awaitable[StepProduct]:
+        """返回 RolePatch 与 StepCommands 组成的完整 step 产物。"""
         ...
 
 
@@ -389,8 +389,8 @@ BeforeLLMRequest = Callable[
     LLMRequestOptions | None | Awaitable[LLMRequestOptions | None],
 ]
 AfterParse = Callable[
-    [RoleHookContext, ModelResponse],
-    ModelResponse | None | Awaitable[ModelResponse | None],
+    [RoleHookContext, ParsedResponse],
+    ParsedResponse | None | Awaitable[ParsedResponse | None],
 ]
 BeforeToolCall = Callable[
     [RoleHookContext, ToolCallContext], bool | Awaitable[bool]
@@ -442,8 +442,8 @@ class RoleHooksPort(ABC):
 
     @abstractmethod
     async def after_parse(
-        self, context: RoleHookContext, response: ModelResponse
-    ) -> ModelResponse:
+        self, context: RoleHookContext, response: ParsedResponse
+    ) -> ParsedResponse:
         """模型响应解析完成后的转换钩子。"""
         ...
 

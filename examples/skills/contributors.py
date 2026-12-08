@@ -62,11 +62,13 @@ class SkillBodyContributor:
         *,
         trust: TrustLevel = TrustLevel.SYSTEM,
         max_chars: int = 24000,
+        include_path: bool = True,
     ) -> None:
         """绑定运行时并限制单次正文总长度。"""
         self._runtime = runtime
         self.trust = trust
         self._max_chars = max(1, int(max_chars))
+        self._include_path = include_path
 
     def render(
         self, role: ContextRolePort, trigger: dict[str, Any]
@@ -79,9 +81,10 @@ class SkillBodyContributor:
             except (KeyError, OSError):
                 log.warning("技能正文读取失败: %s", meta.name)
                 continue
-            chunks.append(
-                f"[技能说明：{meta.name}]\n目录：{meta.path.parent}\n{body}"
-            )
+            header = f"[技能说明：{meta.name}]"
+            if self._include_path:
+                header += f"\n目录：{meta.path.parent}"
+            chunks.append(f"{header}\n{body}")
         if not chunks:
             return []
         text = "\n\n".join(chunks)

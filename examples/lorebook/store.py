@@ -60,11 +60,24 @@ class MemoryStore:
                 return
         records.append(copy.deepcopy(record))
 
+    def get(self, role_id: str, record_id: str) -> MemoryRecord | None:
+        """按 id 返回一条记录的独立副本；不存在时返回 None。"""
+        for record in self._records.get(role_id, ()):
+            if record.id == record_id:
+                return copy.deepcopy(record)
+        return None
+
     def set_history_seen(self, role_id: str, value: int) -> None:
-        """记录已同步到的角色知识 seq；水位只前进不后退。"""
+        """记录已同步到的角色知识 seq；正常同步水位只前进不后退。"""
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError("记忆同步水位必须是非负整数")
         self._history_seen[role_id] = max(self._history_seen.get(role_id, 0), value)
+
+    def reset_history_seen(self, role_id: str, value: int) -> None:
+        """记录流被单独恢复后重置水位，允许回退到当前历史最大 seq。"""
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("记忆同步水位必须是非负整数")
+        self._history_seen[role_id] = value
 
     def history_seen(self, role_id: str) -> int:
         """返回已同步到的角色知识 seq。"""

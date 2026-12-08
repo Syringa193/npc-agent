@@ -51,7 +51,7 @@ from conversation.role.types import (
     LLMResponseReceived,
     LLMStreamChunk,
     Message,
-    ModelResponse,
+    ParsedResponse,
     ProviderCapabilities,
     ResponseParseError,
     RoleHookContext,
@@ -59,7 +59,7 @@ from conversation.role.types import (
     RoleUpdate,
     RoleViewOptions,
     RoleWritePolicy,
-    RuntimeCommands,
+    StepCommands,
     StabilityTier,
     ToolCall,
     ToolCompleted,
@@ -68,10 +68,10 @@ from conversation.role.types import (
     ToolRejected,
     ToolResult,
     TurnPhase,
-    TurnProduct,
+    StepProduct,
     TurnToken,
 )
-from conversation.turn_events import HistoryCommitted, TurnAborted
+from conversation.turn_events import RolePatchCommitted, TurnAborted
 from conversation.types import EffectResult, EventStream
 from tests.support.fakes import RoleTurnHost, ToolThenSpeechProvider
 from tests.support.harness import build as build_scenario
@@ -811,7 +811,7 @@ class RoleHookContextTest(unittest.IsolatedAsyncioTestCase):
                 """改写最终台词并记录钩子。"""
                 seen.append("after_parse")
                 contexts.append(context)
-                return ModelResponse(
+                return ParsedResponse(
                     say="hooked",
                     actions=response.actions,
                     effects=response.effects,
@@ -859,7 +859,7 @@ class RoleHookContextTest(unittest.IsolatedAsyncioTestCase):
                 if response.tool_calls:
                     return None
                 seen.append("after_parse")
-                return ModelResponse(say="async hooked")
+                return ParsedResponse(say="async hooked")
 
             async def allow_tool(context, call_context):
                 """异步放行工具调用。"""
@@ -1290,7 +1290,7 @@ class AgentUnknownActionSpeak:
         )
 
 
-class TurnProductTest(unittest.IsolatedAsyncioTestCase):
+class StepProductTest(unittest.IsolatedAsyncioTestCase):
     """模型输出经过 Role 路由后再由 Runtime 解析和交付。"""
 
     async def test_default_router_splits_role_patch_and_runtime_commands(self):
@@ -1305,7 +1305,7 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 lambda node, effect: received.append(effect) or EffectResult(False),
                 declarable=True,
             )
-            h.events.on_event(HistoryCommitted, committed.append)
+            h.events.on_event(RolePatchCommitted, committed.append)
             result = await h.pipeline.perceive_role(
                 "blacksmith",
                 {"text": "go"},
@@ -1366,9 +1366,9 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
             def route(self, context, response):
                 """返回空产品并记录 trigger。"""
                 seen.append(context.trigger)
-                return TurnProduct(
+                return StepProduct(
                     role_patch=RolePatch(),
-                    runtime=RuntimeCommands(),
+                    commands=StepCommands(),
                 )
 
         class RefreshingHost(RoleTurnHost):
@@ -1441,13 +1441,13 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
 
             def route(self, context, response):
                 """返回无历史、有角色更新和 Runtime 命令的产品。"""
-                return TurnProduct(
+                return StepProduct(
                     role_patch=RolePatch(
                         updates=(
                             RoleUpdate("card", {"persona": "更冷静"}),
                         )
                     ),
-                    runtime=RuntimeCommands(say="自定义输出"),
+                    commands=StepCommands(say="自定义输出"),
                 )
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1479,13 +1479,13 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
 
             def route(self, context, response):
                 """返回 mood 更新。"""
-                return TurnProduct(
+                return StepProduct(
                     role_patch=RolePatch(
                         updates=(
                             RoleUpdate("card", {"data": {"mood": "calm"}}),
                         )
                     ),
-                    runtime=RuntimeCommands(),
+                    commands=StepCommands(),
                 )
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1518,7 +1518,7 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
             role_patch = RolePatch(
                 updates=(
                     RoleUpdate("history",
-                        HistoryEntry("dialogue", {"text": "不会落盘"})
+                        HistoryEntry("speech", {"text": "不会落盘"}, relation="self")
                     ),
                     RoleUpdate("card", {"persona": "不会生效"}),
                 )
@@ -1540,11 +1540,11 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
 
             def route(self, context, response):
                 """返回未知 update。"""
-                return TurnProduct(
+                return StepProduct(
                     role_patch=RolePatch(
                         updates=(RoleUpdate("card", {"missing": {}}),)
                     ),
-                    runtime=RuntimeCommands(say="不应输出"),
+                    commands=StepCommands(say="不应输出"),
                 )
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1601,7 +1601,7 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
                 text = raw.strip()
                 if not text.startswith("<say>") or not text.endswith("</say>"):
                     raise ResponseParseError("invalid xml")
-                return ModelResponse(say=text[5:-6])
+                return ParsedResponse(say=text[5:-6])
 
         class XmlSpeak:
             """返回 XML 台词。"""
@@ -1626,13 +1626,15 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_precommit_policy_cannot_change_turn_identity(self):
-        """S11 可改写产品内容，但不能替换角色、令牌或票据身份。"""
+        """S11 可改写产品内容，但不能替换令牌或票据身份。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(AgentPlainSpeak(), save_dir=directory)
             aborted = []
             h.events.on_event(TurnAborted, aborted.append)
             h.stack.api.register_precommit_policy(
-                lambda turn: replace(turn, role_id="other")
+                lambda turn: replace(
+                    turn, token=TurnToken("other:1", "other", 1, 0)
+                )
             )
             result = await h.pipeline.perceive_role(
                 "blacksmith",

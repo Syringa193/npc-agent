@@ -23,36 +23,40 @@ class InterfaceAPI:
 
     def on_event(self, event_cls: type, fn: Callable) -> Callable[[], None]:
         """订阅某个事件类型，返回退订函数。"""
-        unsub = self._events.on_event(event_cls, fn)
-        self._subscriptions.append(unsub)
-        return unsub
+        return self._track(self._events.on_event(event_cls, fn))
 
     def on_observe(self, name: str, fn: Callable) -> Callable[[], None]:
         """按稳定名称订阅事件，返回退订函数。"""
-        unsub = self._events.on_observe(name, fn)
-        self._subscriptions.append(unsub)
-        return unsub
+        return self._track(self._events.on_observe(name, fn))
 
     def on_inbound_middleware(self, fn: Callable) -> Callable[[], None]:
         """注册外部信号变换/丢弃中间件，返回退订函数。"""
-        unsub = self._boundary.on_inbound_middleware(fn)
-        self._subscriptions.append(unsub)
-        return unsub
+        return self._track(self._boundary.on_inbound_middleware(fn))
 
     def on_event_received(self, fn: Callable) -> Callable[[], None]:
         """注册入站事件闸门，返回退订函数。"""
-        unsub = self._boundary.on_event_received(fn)
-        self._subscriptions.append(unsub)
-        return unsub
+        return self._track(self._boundary.on_event_received(fn))
 
     def on_before_action_dispatch(self, fn: Callable) -> Callable[[], None]:
         """注册出站动作闸门，返回退订函数。"""
-        unsub = self._boundary.on_before_action_dispatch(fn)
-        self._subscriptions.append(unsub)
-        return unsub
+        return self._track(self._boundary.on_before_action_dispatch(fn))
+
+    def _track(self, unsub: Callable[[], None]) -> Callable[[], None]:
+        """登记退订函数；手动退订时同步移除账本，关闭时只处理剩余项。"""
+        def remove() -> None:
+            """撤销订阅并从本 API 的账本移除自身。"""
+            try:
+                self._subscriptions.remove(remove)
+            except ValueError:
+                pass
+            unsub()
+
+        self._subscriptions.append(remove)
+        return remove
 
     def close(self) -> None:
         """逆序撤销本 API 产生的全部订阅。"""
-        for unsub in reversed(self._subscriptions):
-            unsub()
+        pending = list(reversed(self._subscriptions))
         self._subscriptions.clear()
+        for unsub in pending:
+            unsub()

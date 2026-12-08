@@ -105,6 +105,7 @@ class SkillPlugin:
                     self._runtime,
                     trust=self._trust,
                     max_chars=self._max_context_chars,
+                    include_path=self._include_path,
                 )
             )
             self._hooks.on_before_tool_call(self._gate)

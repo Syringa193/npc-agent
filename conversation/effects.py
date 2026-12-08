@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from conversation.permissions import parse_permission, permission_for
 from conversation.types import (
     Activation,
     Effect,
@@ -20,8 +21,6 @@ from conversation.types import (
     EffectHandler,
     EffectResult,
     EffectTarget,
-    parse_permission,
-    permission_for,
 )
 from conversation.turn_events import TurnSettled
 
@@ -67,7 +66,9 @@ class GenericEffectCodec:
         }
         extra = {key: value for key, value in item.items() if key not in known}
         explicit = item.get("data")
-        if isinstance(explicit, dict):
+        if explicit is not None and not isinstance(explicit, dict):
+            raise ValueError("效果 data 必须是对象")
+        if explicit is not None:
             extra = {**explicit, **extra}
         return Effect(
             source_id="",
@@ -111,9 +112,8 @@ class EffectRegistry:
     """
 
     def __init__(self) -> None:
-        """创建处理器表、描述表与可声明集合。"""
+        """创建处理器表、可声明集合与 codec 表。"""
         self._handlers: dict[str, EffectHandler] = {}
-        self._descriptions: dict[str, str] = {}
         self._declarable: set[str] = set()
         self._codecs: dict[str, EffectCodec] = {}
 
@@ -121,18 +121,15 @@ class EffectRegistry:
         self,
         kind: str,
         handler: EffectHandler,
-        description: str = "",
         *,
         declarable: bool = False,
         codec: EffectCodec | None = None,
     ) -> Callable[[], None]:
         """注册效果处理器与可选 codec，返回撤销函数。"""
         prev_handler = self._handlers.get(kind)
-        prev_desc = self._descriptions.get(kind)
         prev_declarable = kind in self._declarable
         prev_codec = self._codecs.get(kind)
         self._handlers[kind] = handler
-        self._descriptions[kind] = description or kind
         if codec is None:
             self._codecs.pop(kind, None)
         else:
@@ -147,10 +144,8 @@ class EffectRegistry:
             if self._handlers.get(kind) is handler:
                 if prev_handler is None:
                     self._handlers.pop(kind, None)
-                    self._descriptions.pop(kind, None)
                 else:
                     self._handlers[kind] = prev_handler
-                    self._descriptions[kind] = prev_desc
                 if prev_codec is None:
                     self._codecs.pop(kind, None)
                 else:
@@ -186,7 +181,7 @@ class EffectRegistry:
 
     def kinds(self) -> tuple[str, ...]:
         """返回排序后的全部已知效果 kind（观测用）。"""
-        return tuple(sorted(self._descriptions))
+        return tuple(sorted(self._handlers))
 
     def declarable_kinds(self) -> tuple[str, ...]:
         """返回允许 LLM 声明的效果 kind（提示词与解析器共用）。"""
@@ -243,6 +238,24 @@ class EffectGuardPlugin:
             self._used.pop(key, None)
 
 
+def effect_turn_id(effect: Effect) -> str:
+    """读取效果所属回合；回合内效果回退到 origin_turn_id。"""
+    return str(effect.meta.get("turn_id", effect.meta.get("origin_turn_id", "")))
+
+
+def internal_cancel(
+    target_id: str, reason: str = "canceled", *, scope: str = "all"
+) -> Effect:
+    """构造内部 cancel；空来源与 runtime_internal 避免与角色 id 碰撞。"""
+    return Effect(
+        source_id="",
+        target_id=target_id,
+        kind="cancel",
+        reason=reason,
+        meta={"runtime_internal": True, "cancel_scope": scope},
+    )
+
+
 def install_card_updates(api: Any) -> None:
     """注册 update_card 效果；卡字段白名单由角色域决定。"""
 
@@ -253,7 +266,7 @@ def install_card_updates(api: Any) -> None:
         applied = node.update_card(dict(effect.data))
         return EffectResult(False, "card_updated", applied or ())
 
-    api.register_effect(UPDATE_CARD, update, "更新角色卡（角色域白名单）")
+    api.register_effect(UPDATE_CARD, update)
 
 
 __all__ = [
@@ -261,5 +274,7 @@ __all__ = [
     "EffectRegistry",
     "GenericEffectCodec",
     "UPDATE_CARD",
+    "effect_turn_id",
     "install_card_updates",
+    "internal_cancel",
 ]

@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 
 class RoleReadPort(Protocol):
-    """角色目录的只读端口；与 RoleViews 的快照读取面一致。"""
+    """角色目录的只读端口；与 RoleViewSet 的快照读取面一致。"""
 
     def get(self, role_id: str) -> "RoleView | None":
         """按 id 返回角色快照；不存在时返回 None。"""
@@ -47,18 +47,6 @@ class RoleReadPort(Protocol):
         ...
 
 
-class RoleRuntimeReadPort(Protocol):
-    """角色运行时的只读端口。"""
-
-    def get(self, role_id: str) -> "RoleRuntimeView | None":
-        """按 id 取角色运行时只读投影。"""
-        ...
-
-    def all(self) -> list["RoleRuntimeView"]:
-        """取全部角色运行时只读投影。"""
-        ...
-
-
 class TopologyReadPort(Protocol):
     """拓扑的只读端口。"""
 
@@ -72,6 +60,18 @@ class TopologyReadPort(Protocol):
 
     def edge(self, source_id: str, target_id: str) -> Any | None:
         """返回一条边；不存在时返回 None。"""
+        ...
+
+
+class RoleRuntimeReadPort(Protocol):
+    """角色运行时的只读端口。"""
+
+    def get(self, role_id: str) -> "RoleRuntimeView | None":
+        """按 id 取角色运行时只读投影。"""
+        ...
+
+    def all(self) -> list["RoleRuntimeView"]:
+        """取全部角色运行时只读投影。"""
         ...
 
 
@@ -104,7 +104,7 @@ class GameReadPort(Protocol):
         ...
 
 
-class RoleViews:
+class RoleViewSet:
     """角色目录的只读投影：插件拿到的是不可变 RoleView 快照。"""
 
     def __init__(self, roles: "RoleManager") -> None:
@@ -129,6 +129,30 @@ class RoleViews:
             RoleViewOptions(include_history=True, history_limit=limit),
         )
         return view.history if view is not None else None
+
+
+class TopologyView:
+    """拓扑只读视图；增删边只走 runtime 门面。"""
+
+    def __init__(self, topology: Any) -> None:
+        """绑定真实拓扑。"""
+        self._topology = topology
+
+    def members(self) -> tuple[str, ...]:
+        """返回全部成员 id。"""
+        return self._topology.members()
+
+    def out_edges(self, source_id: str) -> list[Any]:
+        """返回某角色的出边。"""
+        return self._topology.out_edges(source_id)
+
+    def edge(self, source_id: str, target_id: str) -> Any | None:
+        """返回一条边；不存在时返回 None。"""
+        return self._topology.edge(source_id, target_id)
+
+    def snapshot(self) -> dict:
+        """返回拓扑快照。"""
+        return self._topology.topology_snapshot()
 
 
 class RoleRuntimeView:
@@ -180,7 +204,7 @@ class RoleRuntimeView:
         return self._role_runtime.snapshot()
 
 
-class RoleRuntimeViews:
+class RoleRuntimeViewSet:
     """角色运行时目录的只读投影。"""
 
     def __init__(self, runtime: "SingleRuntime") -> None:
@@ -202,62 +226,6 @@ class RoleRuntimeViews:
             RoleRuntimeView(role_runtime)
             for role_runtime in self._runtime.list_role_runtimes()
         ]
-
-
-def read_role_game_view(game_input: Any, role_id: str) -> GameView | None:
-    """从游戏输入端口读取并校验角色已知视图。
-
-    端口缺少读取能力或返回 None 时安静跳过；返回类型或 role_id 不符属于
-    适配器违约，直接抛错。trigger 投影与插件视图共用这一份边界校验。
-    """
-    get_view = getattr(game_input, "get_role_view", None)
-    if not callable(get_view):
-        return None
-    view = get_view(role_id)
-    if view is None:
-        return None
-    if not isinstance(view, GameView):
-        raise TypeError("GameInputPort 必须返回 GameView 或 None")
-    if view.role_id != role_id:
-        raise ValueError("GameView.role_id 与请求角色不匹配")
-    return view
-
-
-class PluginGameView:
-    """插件可见的角色游戏视图投影；缺少游戏端口时返回 None。"""
-
-    def __init__(self, game_input: Any) -> None:
-        """绑定游戏输入端口。"""
-        self._game_input = game_input
-
-    def role_view(self, role_id: str) -> GameView | None:
-        """读取角色已知视图的深拷贝快照。"""
-        view = read_role_game_view(self._game_input, role_id)
-        return copy.deepcopy(view) if view is not None else None
-
-
-class TopologyView:
-    """拓扑只读视图；增删边只走 runtime 门面。"""
-
-    def __init__(self, topology: Any) -> None:
-        """绑定真实拓扑。"""
-        self._topology = topology
-
-    def members(self) -> tuple[str, ...]:
-        """返回全部成员 id。"""
-        return self._topology.members()
-
-    def out_edges(self, source_id: str) -> list[Any]:
-        """返回某角色的出边。"""
-        return self._topology.out_edges(source_id)
-
-    def edge(self, source_id: str, target_id: str) -> Any | None:
-        """返回一条边；不存在时返回 None。"""
-        return self._topology.edge(source_id, target_id)
-
-    def snapshot(self) -> dict:
-        """返回拓扑快照。"""
-        return self._topology.topology_snapshot()
 
 
 class SchedulerView:
@@ -285,6 +253,19 @@ class SchedulerView:
         self._scheduler.wake()
 
 
+class PluginGameView:
+    """插件可见的角色游戏视图投影；缺少游戏端口时返回 None。"""
+
+    def __init__(self, game_input: Any) -> None:
+        """绑定游戏输入端口。"""
+        self._game_input = game_input
+
+    def role_view(self, role_id: str) -> GameView | None:
+        """读取角色已知视图的深拷贝快照。"""
+        view = read_role_game_view(self._game_input, role_id)
+        return copy.deepcopy(view) if view is not None else None
+
+
 class PluginRecords:
     """插件记录接口：只暴露顺序读取与追加，不暴露 clear/save 等管理操作。"""
 
@@ -309,6 +290,25 @@ class PluginRecords:
             limit=limit,
             kind=kind,
         )
+
+
+def read_role_game_view(game_input: Any, role_id: str) -> GameView | None:
+    """从游戏输入端口读取并校验角色已知视图。
+
+    端口缺少读取能力或返回 None 时安静跳过；返回类型或 role_id 不符属于
+    适配器违约，直接抛错。trigger 投影与插件视图共用这一份边界校验。
+    """
+    get_view = getattr(game_input, "get_role_view", None)
+    if not callable(get_view):
+        return None
+    view = get_view(role_id)
+    if view is None:
+        return None
+    if not isinstance(view, GameView):
+        raise TypeError("GameInputPort 必须返回 GameView 或 None")
+    if view.role_id != role_id:
+        raise ValueError("GameView.role_id 与请求角色不匹配")
+    return view
 
 
 @dataclass(frozen=True)

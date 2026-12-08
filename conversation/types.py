@@ -1,20 +1,19 @@
 """对话层合同：runtime / 插件 / 适配器共用的中性数据、事件总线与接缝载荷。
 
 role 与 conversation 共用的基础类型（HistoryEntry、Message、LLM 合同、
-ContextBlock、ToolCall、回合身份/相位、TurnProduct、role 自产事件）定义在
+ContextBlock、ToolCall、回合身份/相位、StepProduct、role 自产事件）定义在
 `conversation/role/types.py`，本合同反向引用；role 永不 import 本合同。
 
 按阅读顺序分节：事件总线 → 激活输入与固定裁决 → Effect 合同 → 游戏视图 → 游戏输出 →
-回合结果 → 调度请求与准入投影 → 提交前回合 → 表层插件接缝载荷。Effect 是外部
+回合与 step 结果 → 调度请求与准入投影 → 提交前 step → 生命周期终止与启动对账 → 表层插件接缝载荷。Effect 是外部
 输入与节点操作的唯一合同：内容进入开放 data，核心只保留来源、收件人、呈现方式与
 activation 等稳定投递字段，不解释内容分类或激活原因。效果机制在 effects.py，不放在
-本合同；OutputSink、RuntimeResolution 与 TurnOutput 是 runtime 与输出适配器共用的
-合同，输出网关实现仍留在 runtime/output.py。
+本合同；OutputSink 是 runtime 与输出适配器共用的合同，StepOutput 在
+runtime/output.py，ResolvedStep 在 runtime/turn.py。
 """
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import time
 from collections.abc import Awaitable, Callable
@@ -22,13 +21,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Protocol
 
-from conversation.actions import Action
+from conversation.actions import Action, Say
 from conversation.role.hooks.hook_bus import HookBus
 from conversation.role.types import (
     ContextBlock,
-    HistoryEntry,
     HistoryObservation,
-    TurnProduct,
+    StepProduct,
     TurnToken,
     set_frozen_fields,
 )
@@ -112,19 +110,6 @@ class ActivationDecision:
             raise TypeError("ActivationDecision.reason 必须是字符串")
 
 
-def merge_activation_decision(
-    current: ActivationDecision, candidate: ActivationDecision
-) -> ActivationDecision:
-    """合并两条裁决：否决优先，其次优先保留带原因的一方。"""
-    if not candidate.activate:
-        return candidate
-    if not current.activate:
-        return current
-    if candidate.reason:
-        return candidate
-    return current
-
-
 # -- 节点效果 --------------------------------------------------------------
 
 
@@ -142,13 +127,13 @@ class Effect:
     source_id: str
     target_id: str
     kind: str
-    data: dict[str, Any] = field(default_factory=dict)
-    message_role: str = "system"
     activation: Activation = Activation.NEVER
     preempt: bool = False
+    message_role: str = "system"
     reason: str = ""
-    meta: dict[str, Any] = field(default_factory=dict)
     idempotency_key: str = ""
+    data: dict[str, Any] = field(default_factory=dict)
+    meta: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """校验三态、抢占修饰、呈现方式与幂等键。"""
@@ -179,17 +164,13 @@ class EffectCodec(Protocol):
 class EffectTarget(Protocol):
     """效果 handler 可见的窄节点接口，不暴露 runtime 私有执行骨架。"""
 
-    id: str
-
     @property
     def role_view(self) -> "RoleView | None":
         """目标角色的只读视图；不存在时返回 None。"""
         ...
 
-    def record_observation(
-        self, observation: HistoryObservation | HistoryEntry
-    ) -> None:
-        """记录一条感知事件或已渲染历史条目。"""
+    def record_observation(self, observation: HistoryObservation) -> None:
+        """记录一条感知事件；渲染与信任由角色历史统一决定。"""
         ...
 
     def update_card(self, updates: dict) -> tuple[str, ...] | None:
@@ -240,73 +221,6 @@ class EffectReceipt:
     accepted: bool
     reason: str = ""
     turn_result: "TurnResult | None" = None
-
-
-def effect_turn_id(effect: Effect) -> str:
-    """读取效果所属回合；回合内效果回退到 origin_turn_id。"""
-    return str(effect.meta.get("turn_id", effect.meta.get("origin_turn_id", "")))
-
-
-def internal_cancel(
-    target_id: str, reason: str = "canceled", *, scope: str = "all"
-) -> Effect:
-    """构造内部 cancel；空来源与 runtime_internal 避免与角色 id 碰撞。"""
-    return Effect(
-        source_id="",
-        target_id=target_id,
-        kind="cancel",
-        reason=reason,
-        meta={"runtime_internal": True, "cancel_scope": scope},
-    )
-
-
-def parse_permission(data: dict | None) -> dict:
-    """解析通道权限；缺省拒绝激活，非法可见性与写权限按关闭处理。"""
-    data = data if isinstance(data, dict) else {}
-    visible = data.get("visible", True)
-    if not isinstance(visible, bool):
-        visible = False
-    can_activate = data.get("can_activate", False)
-    if not isinstance(can_activate, bool):
-        can_activate = False
-    writes = data.get("writes", ())
-    if isinstance(writes, str):
-        writes = (writes,)
-    elif not isinstance(writes, (list, tuple, set, frozenset)):
-        writes = ()
-    max_effects = _non_negative_int(data.get("max_effects", 2))
-    return {
-        "visible": visible,
-        "can_activate": can_activate,
-        "writes": frozenset(kind for kind in writes if isinstance(kind, str) and kind),
-        "max_effects": max_effects,
-    }
-
-
-def _non_negative_int(value: Any) -> int:
-    """解析非负整数配置；布尔、浮点小数与非法值一律按 0。"""
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int):
-        return max(0, value)
-    if isinstance(value, float):
-        return max(0, int(value)) if value.is_integer() else 0
-    if isinstance(value, str):
-        try:
-            return max(0, int(value))
-        except ValueError:
-            return 0
-    return 0
-
-
-def permission_for(
-    permissions: dict[tuple[str, str], dict], source: str, target: str
-) -> dict | None:
-    """按精确边优先、源通配边回退查找通道权限。"""
-    exact = permissions.get((source, target))
-    if exact is not None:
-        return exact
-    return permissions.get((source, "*"))
 
 
 # -- 游戏视图 --------------------------------------------------------------
@@ -365,7 +279,7 @@ class ActionDispatchError(RuntimeError):
 
 
 class OutputSink(Protocol):
-    """对话层唯一的外部输出通道，一次 dispatch 逻辑交付一个 Turn。
+    """对话层唯一的外部输出通道，一次 dispatch 逻辑交付一个 step。
 
     实现可逐项 await，因此不承诺跨回合物理连续；中途失败应抛 ActionDispatchError，
     携带已经确认的执行前缀，便于网关保留事实并补偿。可选实现 `stream_say` 与
@@ -384,52 +298,70 @@ class OutputSink(Protocol):
         ...
 
 
-# -- 回合结果 --------------------------------------------------------------
+# -- 回合与 step 结果 ------------------------------------------------------
+
+
+@dataclass
+class StepResult:
+    """一个 step 的提交与交付结果；step 是提交和交付的最小单位。"""
+
+    step_index: int
+    response: GameResponse
+    executed: list[Action]
+    blocks: list[ContextBlock]
+    effects: list[Effect] = field(default_factory=list)
+    metrics: dict = field(default_factory=dict)
+
+    @property
+    def spoke(self) -> bool:
+        """本步是否实际执行了台词。"""
+        return any(isinstance(action, Say) for action in self.executed)
 
 
 @dataclass
 class TurnResult:
-    """一个对话回合的结果，也承载每个 step 的独立结果。
+    """一个对话回合的汇总结果；逐步产物保存在 steps。
 
-    聚合结果的 `steps` 保存逐步结果；`response` 取最后一个 step，
+    顶层视图由 steps 派生：`response`/`blocks`/`step_index` 取最后一步，
     `executed`/`effects`/`spoke` 是全部 step 的合计。
     """
 
     role_id: str
     turn_id: str
     turn_seq: int
-    response: GameResponse
-    executed: list[Action]
-    blocks: list[ContextBlock]
-    spoke: bool = True
-    metrics: dict = field(default_factory=dict)
-    effects: list[Effect] = field(default_factory=list)
+    steps: tuple[StepResult, ...]
     knowledge_upto: int = 0
-    step_index: int = 0
-    steps: tuple["TurnResult", ...] = ()
+    metrics: dict = field(default_factory=dict)
 
+    @property
+    def response(self) -> GameResponse:
+        """最后一步的对外响应；没有 step 时返回空响应。"""
+        return self.steps[-1].response if self.steps else GameResponse(None, [])
 
-@dataclass(frozen=True)
-class RuntimeResolution:
-    """Runtime 已解析动作与效果、可提交交付的回合产物。"""
+    @property
+    def executed(self) -> list[Action]:
+        """全部 step 实际执行的动作。"""
+        return [action for step in self.steps for action in step.executed]
 
-    product: TurnProduct
-    response: GameResponse
-    effects: tuple[Effect, ...]
+    @property
+    def effects(self) -> list[Effect]:
+        """全部 step 实际发送的效果。"""
+        return [effect for step in self.steps for effect in step.effects]
 
+    @property
+    def spoke(self) -> bool:
+        """本回合是否有任一步实际执行了台词。"""
+        return any(step.spoke for step in self.steps)
 
-@dataclass(frozen=True)
-class TurnOutput:
-    """一个已提交回合交给输出网关的完整信封。
+    @property
+    def blocks(self) -> list[ContextBlock]:
+        """最后一步的上下文块；没有 step 时为空。"""
+        return list(self.steps[-1].blocks) if self.steps else []
 
-    streamed_say 是提交前已经流出的台词前缀；最终 dispatch 只交付未流出的后缀。
-    前缀不可撤回：若完整 say 与前缀不一致，仍以完整 say 为准，前缀只用于去重。
-    """
-
-    token: TurnToken
-    result: TurnResult
-    say_already_streamed: bool = False
-    streamed_say: str = ""
+    @property
+    def step_index(self) -> int:
+        """最后一步的序号；没有 step 时为 0。"""
+        return self.steps[-1].step_index if self.steps else 0
 
 
 # -- 调度请求与准入投影 ----------------------------------------------------
@@ -442,10 +374,9 @@ class AdmissionTicket:
     ticket_id 与 token.turn_id 共用字符串；trigger/meta 是开放工作载荷，
     observation_seq 是本票触发观察的历史记录序号，供上下文排除重复输入；
     required 标记该票来自必跑工作；enqueued_at 使用单调时钟供 aging 按真实
-    等待时间排序。票本身不是 Turn，也没有 phase。
+    等待时间排序。票本身不是 Turn，也没有 phase；角色身份由 token 派生。
     """
 
-    role_id: str
     token: TurnToken
     trigger: Effect
     observation_seq: int = 0
@@ -454,34 +385,14 @@ class AdmissionTicket:
     required: bool = False
 
     @property
+    def role_id(self) -> str:
+        """持票角色身份；与 token.role_id 同源。"""
+        return self.token.role_id
+
+    @property
     def ticket_id(self) -> str:
         """取餐票身份；叫号后与回合身份共享同一字符串。"""
         return self.token.turn_id
-
-
-@dataclass
-class PendingActivation:
-    """账本持有的唯一忙时意图批次：多个触发合并，settle 时统一裁决。
-
-    trigger 是最近一次触发（用于尾部渲染）；triggers 保留合并进来的全部触发。
-    futures 是所有调用方的回执，出票时共享同一回合结果，丢弃时统一落 None。
-    required=True 表示必定运行（来自 FORCE）：即使已被刚结束的 Turn 看到也要
-    再跑一轮；required=False 是软待定，可被知识水位合并或按策略否决。
-    observation_seq 取最大水位，enqueued_at 取最早时间供 aging 使用。
-    """
-
-    trigger: Effect
-    meta: dict[str, Any] = field(default_factory=dict)
-    observation_seq: int = 0
-    required: bool = False
-    reason: str = ""
-    enqueued_at: float = field(default_factory=time.monotonic)
-    triggers: tuple[Effect, ...] = ()
-    futures: list[asyncio.Future] = field(default_factory=list)
-
-    def all_futures(self) -> list[asyncio.Future]:
-        """返回全部需要落定的调用方回执副本。"""
-        return list(self.futures)
 
 
 class SlotState(Enum):
@@ -493,44 +404,26 @@ class SlotState(Enum):
     RUNNING = "running"
 
 
-# -- 提交前回合 ------------------------------------------------------------
+# -- 提交前 step ------------------------------------------------------------
 
 
 @dataclass(frozen=True)
-class PreparedTurn:
-    """模型已路由、尚未提交的回合；S11 可改写整个产品或拒绝。"""
+class PreparedStep:
+    """模型已路由、尚未提交的 step；S11 可改写整个产品或拒绝。
 
-    role_id: str
+    role_id 与 token 同源，只作为只读身份投影。
+    """
+
     token: TurnToken
     ticket: AdmissionTicket
-    product: TurnProduct
+    product: StepProduct
     blocks: tuple[ContextBlock, ...]
     metrics: dict[str, Any]
 
-
-# -- 表层插件接缝载荷 ------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class ActivationContext:
-    """激活闸门策略看到的角色快照、触发效果与当前工作身份。
-
-    recheck=True 表示这是 settle 时对已进入 pending 的意图做二次判断，
-    策略可据此跳过只在"新输入到达时"成立的时间/冷却规则。
-    """
-
-    role_id: str
-    turn_id: str
-    trigger: Effect
-    role: "RoleView"
-    current_ticket: AdmissionTicket | None = None
-    recheck: bool = False
-
-
-ActivationStrategy = Callable[
-    [ActivationContext],
-    ActivationDecision | Awaitable[ActivationDecision],
-]
+    @property
+    def role_id(self) -> str:
+        """本 step 的角色身份；与 token.role_id 同源。"""
+        return self.token.role_id
 
 
 # -- 生命周期终止与启动对账 --------------------------------------------------
@@ -562,7 +455,6 @@ class IncompleteTurn:
     role_id: str
     turn_id: str
     status: str
-    phase: str = ""
     trigger: Effect | None = None
     observation_seq: int = 0
     required: bool = False
@@ -587,7 +479,7 @@ class IncompleteEffect:
     """启动对账发现的未落地效果：有 intent 无 receipt。
 
     effect 是从 intent 载荷重建的完整效果，供宿主判断重放或补偿；
-    旧记录没有载荷时为 None，宿主只能按身份登记处理结论。
+    载荷无法解码时为 None，宿主只能按身份登记处理结论。
     """
 
     idempotency_key: str
@@ -608,3 +500,42 @@ class RecoveryReport:
 
 
 RecoveryPolicy = Callable[[IncompleteTurn], RecoveryAction]
+
+
+# -- 表层插件接缝载荷 ------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ActivationContext:
+    """激活闸门策略看到的角色快照、触发效果与当前工作身份。
+
+    role_id 与 turn_id 是从角色快照和当前票派生的只读身份，避免策略看到
+    与快照不一致的第二份身份。recheck=True 表示这是 settle 时对已进入
+    pending 的意图做二次判断，策略可据此跳过只在"新输入到达时"成立的
+    时间/冷却规则。
+    """
+
+    trigger: Effect
+    role: "RoleView"
+    current_ticket: AdmissionTicket | None = None
+    recheck: bool = False
+
+    @property
+    def role_id(self) -> str:
+        """目标角色身份；由 role 快照提供。"""
+        return self.role.card.id
+
+    @property
+    def turn_id(self) -> str:
+        """当前票的回合身份；没有活跃票时为空字符串。"""
+        return (
+            self.current_ticket.token.turn_id
+            if self.current_ticket is not None
+            else ""
+        )
+
+
+ActivationStrategy = Callable[
+    [ActivationContext],
+    ActivationDecision | Awaitable[ActivationDecision],
+]

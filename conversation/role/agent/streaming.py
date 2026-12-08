@@ -64,8 +64,8 @@ class StreamingCompletion:
     async def run(self, request: LLMRequest) -> LLMResponse:
         """消费一次 provider 流，投影 say 增量并返回完整响应。
 
-        timeout_seconds 只约束等待下一个模型块的时间；下游投影/交付耗时
-        不计入模型预算，输出端口慢不会误杀健康的流。
+        timeout_seconds 是本次流式请求的总预算：等待模型块、向下游投影台词
+        与交付共同消耗该预算；超时统一转为 provider_timeout 降级。
         """
         projector = self._projector
         if projector is None:

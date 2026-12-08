@@ -246,8 +246,8 @@ class RetryingProvider:
     async def stream(self, request: LLMRequest) -> AsyncIterator[LLMStreamChunk]:
         """转发内层流；首个块之前可重试，已产出内容后只向上抛错。
 
-        timeout_seconds 只约束等待模型块与退避，下游消费/投影耗时不计入；
-        未支持流式的 provider 退化为完整请求并沿用 complete 的重试与预算。
+        timeout_seconds 约束整个流式请求：等待模型块、退避与消费方处理共同
+        消耗预算；未支持流式的 provider 退化为完整请求并沿用 complete 的重试。
         """
         stream = getattr(self._provider, "stream", None)
         if not callable(stream):

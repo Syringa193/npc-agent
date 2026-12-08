@@ -77,7 +77,7 @@ def summarize_records(
         audience = set()
     records.sort(key=lambda record: (record.time_index, record.importance))
     lines = []
-    for record in records[-limit:]:
+    for record in reversed(records[-limit:]):
         when = f"{record.game_time}：" if record.game_time else ""
         lines.append(f"{when}{record.text}")
     summary = MemoryRecord(

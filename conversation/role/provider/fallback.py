@@ -13,8 +13,8 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
 
 from conversation.role.protocols import ProviderProtocol
-from conversation.role.context.token_counter import HeuristicTokenCounter
 from conversation.role.types import (
+    HeuristicTokenCounter,
     LLMRequest,
     LLMResponse,
     LLMStreamChunk,

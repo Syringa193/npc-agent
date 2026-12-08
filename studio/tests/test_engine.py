@@ -57,23 +57,21 @@ class MemoryRecordStoreTests(unittest.TestCase):
 class StudioAdapterViewTests(unittest.TestCase):
     """混合角色视图的公开投影。"""
 
-    def test_mixed_view_merges_fields_and_filters_secrets(self):
-        """平面字段与 _memory 合并，私有槽不进入公开视图。"""
+    def test_flat_view_filters_private_slots(self):
+        """公开视图只保留平面字段，私有事实槽不进入公开数据。"""
         adapter = StudioAdapter(
             role_views={
                 "lin": {
                     "location": "square",
-                    "_memory": {
-                        "mood": {"value": "calm"},
-                        "secrets": [{"text": "secret"}],
-                    },
+                    "_memory": {"mood": {"value": "calm"}},
+                    "secrets": [{"text": "secret"}],
+                    "events": [{"text": "hidden"}],
+                    "summaries": [{"text": "hidden"}],
                 }
             }
         )
         public = adapter.get_role_view("lin")
-        self.assertEqual(public.data["location"], "square")
-        self.assertEqual(public.data["mood"], {"value": "calm"})
-        self.assertNotIn("secrets", public.data)
+        self.assertEqual(public.data, {"location": "square"})
 
 
 class JsonableTests(unittest.TestCase):
@@ -600,6 +598,29 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
                 )
             finally:
                 await runtime.stop()
+
+    async def test_restart_keeps_project_as_card_authority(self):
+        """未保存的角色编辑只活在记录里，重启后项目文件重新成为权威。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "project.json"
+            shutil.copy(EXAMPLES / "story.json", path)
+            first = open_runtime(path, save_dir=directory)
+            await first.start()
+            try:
+                await first.update_role("lin", {"persona": "未保存的人设"})
+            finally:
+                await first.close()
+
+            second = open_runtime(path, save_dir=directory)
+            await second.start()
+            try:
+                project_persona = second.project.role_map()["lin"].persona
+                view = second._session.get_role_view("lin")
+                self.assertEqual(view.card.persona, project_persona)
+                self.assertNotEqual(project_persona, "未保存的人设")
+                self.assertFalse(second.snapshot()["project_dirty"])
+            finally:
+                await second.close()
 
 
 class SnapshotWindowTests(unittest.TestCase):

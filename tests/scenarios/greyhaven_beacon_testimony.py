@@ -5,7 +5,7 @@ import json
 import re
 import tempfile
 
-from conversation.extension.meeting import (
+from conversation.meeting import (
     MeetingActCommitted,
     MeetingLimits,
     MeetingPolicy,

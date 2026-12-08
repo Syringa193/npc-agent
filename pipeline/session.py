@@ -59,6 +59,7 @@ class GameSession:
         self._state_port = state_port
         self._events = EventStreamView(pipeline.events)
         self._started = False
+        self._closed = False
 
     @property
     def events(self) -> EventStreamView:
@@ -90,9 +91,9 @@ class GameSession:
         *,
         ok: bool,
         reason: str = "resolved",
-    ) -> None:
-        """标记启动对账发现的未落地动作已处理。"""
-        self._pipeline.resolve_action(
+    ) -> bool:
+        """标记启动对账发现的未落地动作已处理，返回事实是否落账。"""
+        return self._pipeline.resolve_action(
             role_id, turn_id, action_id, ok=ok, reason=reason
         )
 
@@ -118,6 +119,8 @@ class GameSession:
 
     async def start(self) -> None:
         """启动可选游戏适配器；重复启动不重复调用生命周期。"""
+        if self._closed:
+            raise RuntimeError("GameSession 已停止，不能重新启动")
         if self._started:
             return
         if self._lifecycle is not None:
@@ -128,8 +131,11 @@ class GameSession:
         """按 wait_idle→runtime close→preset close→adapter stop 固定顺序清理。
 
         嵌套 finally 保证前一步失败仍执行后续资源释放；后发生的异常可能替换
-        先发生的异常，但所有清理步骤都会尝试，调用方不会误以为资源已释放。
+        先发生的异常，但所有清理步骤都会尝试。停止只执行一次，之后会话不可
+        重新启动。
         """
+        if self._closed:
+            return
         try:
             await self._pipeline.wait_idle()
         finally:
@@ -145,6 +151,7 @@ class GameSession:
                             await self._lifecycle.stop()
                     finally:
                         self._started = False
+                        self._closed = True
 
     # -- 插件装配 --------------------------------------------------------
     def make_api(self) -> PluginAPI:

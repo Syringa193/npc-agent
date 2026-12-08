@@ -12,11 +12,13 @@ import json
 from collections.abc import Iterable
 from dataclasses import replace
 
-from conversation.role.context.token_counter import (
+from conversation.role.types import (
     HeuristicTokenCounter,
+    LLMRequest,
+    Message,
+    ProviderCapabilities,
     truncate_text_to_tokens,
 )
-from conversation.role.types import LLMRequest, Message, ProviderCapabilities
 
 _WINDOW_SAFETY_TOKENS = 32
 

@@ -2,9 +2,9 @@
 
 **可扩展、低耦合的游戏 NPC 对话 Agent 框架。**
 
-`npc-agent` 把游戏输入转换为节点 Effect，管理 NPC 的激活、排队、模型回合、角色间通信和游戏输出。核心只负责稳定机制，具体语义由插件、角色 Hooks 或扩展实现。
+`npc-agent` 把游戏输入转换为节点 Effect，管理 NPC 的激活、排队、模型回合、角色间通信和游戏输出。核心只负责稳定机制，具体语义由插件、角色 Hooks、主体会话运行时或扩展实现。
 
-- 当前版本：`0.92.0`
+- 当前版本：`0.93.0`
 - Python：`>= 3.11`
 - 核心依赖：无
 - 真实模型：通过 OpenAI 兼容 Provider 接入，支持能力声明与回退；密钥只读环境变量
@@ -25,7 +25,7 @@ Scheduler 按顺序与就绪条件叫号
 Turn 调用 RoleAgent：上下文 → 模型 → 工具 → 解析
     ↓
 RolePatch 经 Role.apply_patch 提交，RoleStore 写入角色记录
-RuntimeCommands 交付为台词、动作和 Effect
+StepCommands 交付为台词、动作和 Effect
     ↓
 游戏执行动作；其他角色接收 Effect
 ```
@@ -231,13 +231,13 @@ BUILD：组装四层来源 + 尾部 trigger，只压缩 APPEND_ONLY 历史，记
     ↓
 每个 step：RoleAgent（Provider → ResponseParser → ResultRouter）
     ↓
-PreparedTurn → S11 提交前策略 → generation / revision 校验
+PreparedStep → S11 提交前策略 → generation / revision 校验
     ↓
 READY：解析 actions / effects，发布 ResponseParsed
     ↓
 COMMIT：Role.apply_patch 原子提交 RolePatch（含历史）
     ↓
-HistoryCommitted(step)
+RolePatchCommitted(step)
     ↓
 DELIVER：发送本步 Effect（wait=False）→ OutputGateway
     ↓
@@ -271,10 +271,10 @@ conversation/             对话核心
 │   ├── store/            记录存储
 │   └── hooks/            角色相位 Hooks
 ├── runtime/              准入、Turn、输出与只读投影
+├── meeting/              多角色会议协议（与 runtime 齐平）
 ├── graph/                拓扑、纯通道边、路由、传播、私有子图
 ├── scheduler/            Scheduler 门面、ORDER/READY、因果、优先级、单飞
 ├── plugins/              插件基础设施
-├── extension/            替换型扩展，当前包含 meeting
 ├── actions.py            Say 与动作注册表
 ├── effects.py            Effect 注册表与默认效果
 └── types.py              对话层共享中性合同 + 实时事实总线
@@ -537,7 +537,7 @@ StoreProtocol 是**无语义的共享底层设施**，不是 role 专属功能�
 `RolePatch` 提交成功后才进入 DELIVERING：
 
 1. 发送已经解析的 Effect；
-2. 构造 `TurnResult`；
+2. 构造 `StepResult`；
 3. 通过 `OutputGateway` 交给游戏；
 4. 记录实际执行的动作；
 5. 发布 `TurnCompleted`。
@@ -557,9 +557,9 @@ python -m tests.scenarios.run_all
 
 当前离线基线（全量回归通过）：
 
-- 全量套件：426 项（功能测试 + 场景验收）；
+- 全量套件：446 项（功能测试 + 场景验收）；
 - 业务场景脚本：12 个（12/12 通过）；
-- Studio 测试：48 项。
+- Studio 测试：52 项。
 
 场景覆盖村庄广播、多轮对话、因果传播、记忆、会议、主动型角色、灰港故事与组合存档。
 

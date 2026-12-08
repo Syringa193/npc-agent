@@ -1,7 +1,7 @@
 """默认环境激活策略：显著度阈值、提交冷却与 urgent 直通。
 
 策略只依据触发载荷和角色开放配置决定激活；冷却状态属于本策略自己的构造
-实例，由安装方在 HistoryCommitted / RoleClosed 上维护。显著度只在策略内部
+实例，由安装方在 RolePatchCommitted / RoleClosed 上维护。显著度只在策略内部
 参与阈值判断，对外仍返回 activate 与原因；策略不能承诺"必做"。
 """
 
@@ -40,17 +40,6 @@ class ActivationSettings:
         )
 
 
-def _finite_number(value: Any, default: float) -> float:
-    """把配置数值转换为有限浮点数；布尔与非法值使用默认值。"""
-    if isinstance(value, bool):
-        return default
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    return number if math.isfinite(number) else default
-
-
 class _ActivationTracker:
     """每个角色上次提交回合的时间；冷却判断用。"""
 
@@ -69,6 +58,17 @@ class _ActivationTracker:
     def forget(self, role_id: str) -> None:
         """角色关闭后丢弃其冷却状态。"""
         self._last_active.pop(role_id, None)
+
+
+def _finite_number(value: Any, default: float) -> float:
+    """把配置数值转换为有限浮点数；布尔与非法值使用默认值。"""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
 
 
 def _is_urgent(effect: Effect) -> bool:

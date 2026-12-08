@@ -2,7 +2,7 @@
 
 import tempfile
 
-from conversation.extension.meeting import (
+from conversation.meeting import (
     MeetingPolicy,
     MeetingRequest,
     MeetingRuntime,

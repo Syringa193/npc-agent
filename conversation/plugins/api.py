@@ -93,26 +93,6 @@ class PluginAPI:
         self._claims.append(release)
         return True
 
-    def register_tool(
-        self,
-        name: str,
-        handler: Callable,
-        *,
-        description: str = "",
-        schema: dict | None = None,
-    ) -> None:
-        """注册角色工具处理器、说明与参数 schema。"""
-        if not self._claim("tool", name):
-            return
-        self._track(
-            self._tool_registry.register(
-                name,
-                handler,
-                description=description,
-                schema=schema,
-            )
-        )
-
     def register_activation_policy(self, policy: ActivationStrategy) -> None:
         """注册全局激活策略（S1，所有角色共享）；策略返回 activate 与原因。"""
         self._track(self._activation.register_global_policy(policy))
@@ -135,9 +115,15 @@ class PluginAPI:
             lambda: self._activation.set_role_strategy(role_id, previous)
         )
 
-    def register_precommit_policy(self, policy: Callable) -> None:
-        """注册提交前策略；返回 PreparedTurn 改写，None 拒绝。"""
-        self._track(self._precommit_policy.register(policy))
+    def register_scheduler_order(
+        self, order: Callable[[list], list]
+    ) -> None:
+        """注册稳定排序策略；多个策略按注册顺序组合。"""
+        self._track(self._register_scheduler_order(order))
+
+    def register_scheduler_readiness(self, readiness: Callable) -> None:
+        """注册就绪谓词；全部通过才允许派发。"""
+        self._track(self._register_scheduler_readiness(readiness))
 
     def register_route_middleware(
         self,
@@ -150,7 +136,6 @@ class PluginAPI:
         self,
         kind: str,
         handler: Callable,
-        description: str = "",
         *,
         declarable: bool = False,
         codec: EffectCodec | None = None,
@@ -162,9 +147,32 @@ class PluginAPI:
             self._effect_registry.register(
                 kind,
                 handler,
-                description,
                 declarable=declarable,
                 codec=codec,
+            )
+        )
+
+    def register_precommit_policy(self, policy: Callable) -> None:
+        """注册提交前策略；返回 PreparedStep 改写，None 拒绝。"""
+        self._track(self._precommit_policy.register(policy))
+
+    def register_tool(
+        self,
+        name: str,
+        handler: Callable,
+        *,
+        description: str = "",
+        schema: dict | None = None,
+    ) -> None:
+        """注册角色工具处理器、说明与参数 schema。"""
+        if not self._claim("tool", name):
+            return
+        self._track(
+            self._tool_registry.register(
+                name,
+                handler,
+                description=description,
+                schema=schema,
             )
         )
 
@@ -173,16 +181,6 @@ class PluginAPI:
         if not self._claim("action", name):
             return
         self._track(self._action_registry.register(name, codec))
-
-    def register_scheduler_order(
-        self, order: Callable[[list], list]
-    ) -> None:
-        """注册稳定排序策略；多个策略按注册顺序组合。"""
-        self._track(self._register_scheduler_order(order))
-
-    def register_scheduler_readiness(self, readiness: Callable) -> None:
-        """注册就绪谓词；全部通过才允许派发。"""
-        self._track(self._register_scheduler_readiness(readiness))
 
     # -- 执行 ------------------------------------------------------------
     def deliver_effect(self, effect: Effect) -> Awaitable[EffectReceipt]:

@@ -1,8 +1,8 @@
-"""角色 agent：组装上下文、调用模型与只读工具，产出跨层回合产物。
+"""角色 agent：组装上下文、调用模型与只读工具，产出跨层 step 产物。
 
 RoleAgent 负责 context、provider、agent loop 与指标，返回 AgentTurnOutcome。
 模型格式由 ResponseParser 解析，结果由 ResultRouter 分成 RolePatch 与
-RuntimeCommands；排队、generation、提交和交付仍由外层 Runtime 控制。
+StepCommands；排队、generation、提交和交付仍由外层 Runtime 控制。
 """
 
 from __future__ import annotations
@@ -31,22 +31,23 @@ from conversation.role.types import (
     ContextBuilt,
     LLMRequest,
     Message,
-    ModelResponse,
-    ResultRouteContext,
+    ParsedResponse,
+    ResultRoutingContext,
     RoleHookContext,
     RoleWritePolicy,
+    StepDecision,
     StepMetrics,
+    StepProduct,
     ToolCall,
     ToolResult,
     TurnAbortedError,
     TurnPhase,
-    TurnProduct,
     TurnStarted,
     TurnToken,
     trigger_text,
 )
 
-from .agent_loop import StepDecision, merge_usage, run_agent_loop
+from .agent_loop import merge_usage, run_agent_loop
 
 if TYPE_CHECKING:
     from conversation.role.role import Role
@@ -84,8 +85,8 @@ class RoleAgent:
         self._result_router = result_router
 
     def _sanitize_model_response(
-        self, response: ModelResponse
-    ) -> ModelResponse:
+        self, response: ParsedResponse
+    ) -> ParsedResponse:
         """按模型写入边界过滤 role_updates；越界项不进入 ResultRouter。"""
         accepted, rejected = self._write_policy.filter_model_updates(
             response.role_updates
@@ -237,14 +238,14 @@ class RoleAgent:
         refresh_needed = False
 
         async def commit_response(
-            parsed: ModelResponse, step_metrics: StepMetrics
+            parsed: ParsedResponse, step_metrics: StepMetrics
         ) -> StepDecision:
             """路由一个模型响应并交给宿主提交；返回本 Turn 是否继续。"""
             nonlocal refresh_needed
             assembled = build_state["assembled"]
             if assembled is None:
                 raise RuntimeError("AgentLoop 响应前缺少上下文")
-            route_context = ResultRouteContext(
+            route_context = ResultRoutingContext(
                 token=token,
                 trigger=build_state["trigger"],
                 role_view=role.view(),
@@ -253,8 +254,8 @@ class RoleAgent:
             product = self._result_router.route(route_context, parsed)
             if inspect.isawaitable(product):
                 product = await product
-            if not isinstance(product, TurnProduct):
-                raise TypeError("ResultRouter 必须返回 TurnProduct")
+            if not isinstance(product, StepProduct):
+                raise TypeError("ResultRouter 必须返回 StepProduct")
             if tuple(host_version()) != tuple(build_state["version"]):
                 refresh_needed = True
             accepted = await role_runtime.commit_step(

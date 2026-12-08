@@ -22,7 +22,11 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from conversation.role.store.json_file import atomic_write_text, compact_json
+from conversation.role.store.json_file import (
+    atomic_write_text,
+    compact_json,
+    reject_constant,
+)
 from conversation.role.types import (
     HistoryEntry,
     Record,
@@ -40,6 +44,9 @@ _CHECKPOINT_FRAMES = 256
 _REPLAY_KINDS = frozenset({"role_opened", "role_snapshot", "msg_append"})
 
 
+# -- 检查点索引 ------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class _CheckpointState:
     """当前检查点日志的内存索引：前缀、链式摘要与文件位置。"""
@@ -52,11 +59,6 @@ class _CheckpointState:
     base_bytes: int
     file_size: int
     frames: int
-
-
-def _decode_history_entry(raw: dict) -> HistoryEntry:
-    """从记录数据解码历史条目。"""
-    return HistoryEntry(**copy.deepcopy(raw))
 
 
 class RoleStore:
@@ -181,6 +183,15 @@ class RoleStore:
             for index, entry in enumerate(history)
         )
 
+    def records(self, role_id: str) -> list[Record]:
+        """返回属于指定角色的权威记录；派生检查点是侧车文件，不在记录流。"""
+        return [
+            record
+            for record in self._records.read()
+            if self._belongs(record, role_id)
+        ]
+
+    # -- 检查点管理 ------------------------------------------------------
     def checkpoint_due(self, role_id: str) -> bool:
         """判断角色累计新增记录是否达到检查点间隔。"""
         return (
@@ -199,6 +210,8 @@ class RoleStore:
         force: bool = False,
     ) -> bool:
         """达到间隔或 force 时写派生检查点；失败只记日志。"""
+        if self._checkpoint_dir is None:
+            return False
         if not force and not self.checkpoint_due(role_id):
             return False
         try:
@@ -267,6 +280,7 @@ class RoleStore:
             self._checkpoint_executor.shutdown(wait=True)
             self._checkpoint_executor = None
 
+    # -- 检查点内部实现 --------------------------------------------------
     def _schedule_checkpoint(
         self,
         role_id: str,
@@ -524,14 +538,6 @@ class RoleStore:
         )
         return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
-    def records(self, role_id: str) -> list[Record]:
-        """返回属于指定角色的权威记录；派生检查点是侧车文件，不在记录流。"""
-        return [
-            record
-            for record in self._records.read()
-            if self._belongs(record, role_id)
-        ]
-
     def _read_checkpoint(self, role_id: str) -> dict[str, Any] | None:
         """在检查点锁内读取日志，避免与异步追加/压缩交错。"""
         with self._checkpoint_lock:
@@ -569,7 +575,7 @@ class RoleStore:
                     first_line_bytes = len(raw_line)
                 raw = json.loads(
                     raw_line.decode("utf-8"),
-                    parse_constant=_reject_constant,
+                    parse_constant=reject_constant,
                 )
                 frame = self._validate_checkpoint_frame(
                     raw,
@@ -739,6 +745,7 @@ class RoleStore:
         """只有重放尾部达到间隔时才写新检查点，避免每次打开都落盘。"""
         return bool(replay) and len(replay) >= self._checkpoint_interval
 
+    # -- 记录编码 --------------------------------------------------------
     @staticmethod
     def _belongs(record: Record, role_id: str) -> bool:
         """判断记录是否属于指定角色。"""
@@ -794,16 +801,14 @@ class RoleStore:
             "recorded_at": entry.recorded_at,
             "meta": copy.deepcopy(entry.meta),
             "lane": entry.lane,
-            "source_kind": entry.source_kind,
             "trust": entry.trust.value,
             "relation": entry.relation,
-            "identified": entry.identified,
-            "modality": entry.modality,
             "step": entry.step,
             "event_id": entry.event_id,
-            "renderer": entry.renderer,
-            "render_version": entry.render_version,
         }
+
+
+# -- 重放投影 --------------------------------------------------------------
 
 
 class _Projection:
@@ -853,9 +858,12 @@ class _Projection:
         return _decode_history_entry(raw)
 
 
-def _reject_constant(value: str) -> None:
-    """拒绝检查点中的非有限 JSON 数字字面量。"""
-    raise ValueError(f"检查点包含非有限 JSON 数字: {value}")
+# -- 模块辅助 --------------------------------------------------------------
+
+
+def _decode_history_entry(raw: dict) -> HistoryEntry:
+    """从记录数据解码历史条目。"""
+    return HistoryEntry(**copy.deepcopy(raw))
 
 
 __all__ = ["RoleStore"]

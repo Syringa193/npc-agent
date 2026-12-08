@@ -23,7 +23,6 @@ import random
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
-from enum import Enum
 
 from conversation.role.protocols import (
     AgentTurnHost,
@@ -41,10 +40,11 @@ from conversation.role.types import (
     LLMResponse,
     LLMResponseReceived,
     Message,
-    ModelResponse,
+    ParsedResponse,
     ResponseParseError,
     RoleCard,
     RoleHookContext,
+    StepDecision,
     StepMetrics,
     ToolCall,
     ToolCallContext,
@@ -68,18 +68,11 @@ from .tools import (
 log = logging.getLogger(__name__)
 
 
-class StepDecision(str, Enum):
-    """一个已解析响应在提交后的走向：继续本 Turn 或在此停下。"""
-
-    CONTINUE = "continue"
-    STOP = "stop"
-
-
 @dataclass
 class AgentLoopResult:
     """一次 agent 循环的产物：模型中间响应、用量、耗时与未提交的 transcript。"""
 
-    response: ModelResponse
+    response: ParsedResponse
     usage: dict = field(default_factory=dict)
     timings_ms: dict[str, float] = field(default_factory=dict)
     transcript: tuple[Message, ...] = ()
@@ -98,7 +91,7 @@ async def run_agent_loop(
     response_parser: ResponseParser,
     records: StoreProtocol | None = None,
     say_stream: SayDeltaPort | None = None,
-    sanitize_response: Callable[[ModelResponse], ModelResponse] | None = None,
+    sanitize_response: Callable[[ParsedResponse], ParsedResponse] | None = None,
     tool_executor: Callable[[ToolCall], Awaitable[ToolResult]] | None = None,
     allow_tool: Callable[[str], bool] | None = None,
     max_tool_rounds: int = 0,
@@ -109,7 +102,7 @@ async def run_agent_loop(
     ) = None,
     initial_transcript: Sequence[Message] | None = None,
     on_step: (
-        Callable[[ModelResponse, StepMetrics], Awaitable[StepDecision]] | None
+        Callable[[ParsedResponse, StepMetrics], Awaitable[StepDecision]] | None
     ) = None,
 ) -> AgentLoopResult:
     """执行模型请求、解析与只读工具循环，直到最终 step 或降级。
@@ -156,7 +149,7 @@ async def run_agent_loop(
         tool_transcript_start = len(transcript)
 
     def finish(
-        response: ModelResponse,
+        response: ParsedResponse,
         timings: dict | None = None,
         *,
         stopped: bool = False,
@@ -209,7 +202,7 @@ async def run_agent_loop(
         )
         return await commit_result(
             AgentLoopResult(
-                ModelResponse(say=text),
+                ParsedResponse(say=text),
                 dict(usage),
                 _timings(request_total, parse_total, tool_total, rounds),
                 tuple(copy.deepcopy(transcript)),
@@ -288,8 +281,8 @@ async def run_agent_loop(
         use_stream = current_streaming.available
         try:
             if use_stream:
-                # 流式预算由 StreamingCompletion 按"等待模型块"逐块施加，
-                # 下游投影耗时不计入；这里不再整体包裹。
+                # 流式预算由 StreamingCompletion 对整条流施加，包含等待模型块
+                # 与下游投影耗时；这里不再整体包裹。
                 resp = await current_streaming.run(current)
             elif current.timeout_seconds is not None:
                 resp = await asyncio.wait_for(
@@ -395,8 +388,8 @@ async def run_agent_loop(
             )
         if sanitize_response is not None:
             response = sanitize_response(response)
-            if not isinstance(response, ModelResponse):
-                raise TypeError("sanitize_response 必须返回 ModelResponse")
+            if not isinstance(response, ParsedResponse):
+                raise TypeError("sanitize_response 必须返回 ParsedResponse")
         response = copy.deepcopy(
             await role_hooks.after_parse(hook_context, response)
         )
@@ -623,7 +616,7 @@ async def _fallback(
     say = rng.choice(role_card.fallback_lines) if role_card.fallback_lines else "……"
     await events.emit(FallbackUsed(role_card.id, reason, say))
     return AgentLoopResult(
-        ModelResponse(say=say),
+        ParsedResponse(say=say),
         dict(usage or {}),
         dict(timings_ms or {}),
     )

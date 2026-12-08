@@ -93,6 +93,93 @@ class StudioRecorderTests(unittest.TestCase):
         self.assertNotIn("塔钥匙", serialized)
         self.assertEqual(events[0]["data"]["card"]["secrets"], "[redacted]")
 
+    def test_steps_use_committed_messages_and_self_observations(self) -> None:
+        """步骤面板读取实际提交的台词与自身动作/效果观察。"""
+        store = MemoryRecordStore()
+        store.append(
+            "turn_started",
+            {"role_id": "npc", "turn_id": "t1", "turn_seq": 1},
+        )
+        store.append(
+            "step_prepared",
+            {
+                "role_id": "npc",
+                "turn_id": "t1",
+                "step": 0,
+                "product": {
+                    "commands": {
+                        "say": "计划台词",
+                        "actions": [{"type": "emote"}],
+                        "effects": [{"kind": "move"}],
+                    }
+                },
+                "metrics": {"model": "mock"},
+            },
+        )
+        store.append(
+            "msg_append",
+            {
+                "role_id": "npc",
+                "entry": {
+                    "kind": "speech",
+                    "payload": {"text": "实际台词"},
+                    "lane": "assistant",
+                    "relation": "self",
+                    "turn_id": "t1",
+                    "step": 0,
+                    "event_id": "t1:step:0:0:speech",
+                },
+            },
+        )
+        store.append(
+            "msg_append",
+            {
+                "role_id": "npc",
+                "entry": {
+                    "kind": "action",
+                    "payload": {"text": "挥手"},
+                    "lane": "assistant",
+                    "relation": "self",
+                    "turn_id": "t1",
+                    "step": 0,
+                    "event_id": "t1:step:0:action:0",
+                },
+            },
+        )
+        store.append(
+            "msg_append",
+            {
+                "role_id": "npc",
+                "entry": {
+                    "kind": "action",
+                    "payload": {"text": "发送 move"},
+                    "lane": "assistant",
+                    "relation": "self",
+                    "turn_id": "t1",
+                    "step": 0,
+                    "event_id": "t1:step:0:effect:0",
+                },
+            },
+        )
+        store.append(
+            "role_patch_committed",
+            {"role_id": "npc", "turn_id": "t1", "step": 0, "patch": {}},
+        )
+        store.append(
+            "turn_usage",
+            {"role_id": "npc", "turn_id": "t1", "step": 0},
+        )
+        store.append(
+            "turn_completed", {"role_id": "npc", "turn_id": "t1"}
+        )
+        steps, total = StudioRecorder(store).steps()
+        self.assertEqual(total, 1)
+        step = steps[0]
+        self.assertEqual(step["say"], "实际台词")
+        self.assertTrue(step["spoke"])
+        self.assertEqual(step["action_count"], 1)
+        self.assertEqual(step["effect_count"], 1)
+
     def test_events_redact_secrets_learned_before_the_window(self) -> None:
         """窗口起点之前学到的秘密值仍会用于当前事件脱敏。"""
         store = MemoryRecordStore()

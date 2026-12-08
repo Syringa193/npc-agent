@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import shutil
 import time
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from conversation.redaction import Redactor
 from conversation.role.store.record_store import (
     MemoryRecordStore,
     SqliteRecordStore,
@@ -35,6 +35,7 @@ from studio.project import (
     save_project,
 )
 from studio.records import StudioRecorder, SubmissionRecord
+from studio.redaction import Redactor
 
 _OUTPUT_WINDOW = 200
 _SUBMISSION_WINDOW = 50
@@ -184,6 +185,7 @@ class StudioRuntime:
         async with self._lock:
             await self._stop_unlocked()
             self._store.clear()
+            self._clear_derived_files()
             self._recorder.reset()
             self._ledger = FactLedger.from_project(self._project)
             self._project = replace(
@@ -194,6 +196,16 @@ class StudioRuntime:
             self._adapter = None
             self._provider = None
             await self._start_unlocked()
+
+    def _clear_derived_files(self) -> None:
+        """删除检查点与启动缓存；记录流清空后它们不能再参与重放。"""
+        if self._save_dir is None:
+            return
+        shutil.rmtree(self._save_dir / "role-checkpoints", ignore_errors=True)
+        try:
+            (self._save_dir / "recovery-cache.json").unlink()
+        except OSError:
+            pass
 
     async def set_profile(self, profile: str) -> None:
         """切换策略模板并保留当前世界、历史与输出。"""
@@ -291,7 +303,10 @@ class StudioRuntime:
         results = await self._session.submit_engine_batch(events)
         if wait:
             await self._session.wait_idle()
-        observed, observed_total = self._recorder.events(start_sequence)
+        records = self._store.read()
+        observed, observed_total = self._recorder.events(
+            start_sequence, records=records
+        )
         status = self._submission_status(observed, results)
         output_count = (
             len(self._adapter.outputs) - output_start if self._adapter else 0
@@ -307,25 +322,67 @@ class StudioRuntime:
             created_at=created_at,
         )
         self._recorder.submission_completed(record)
-        return self._redactor().redact(
+        return self._redactor(records).redact(
             {
                 "submission": record.to_dict(),
-                "results": to_jsonable(results),
+                "results": [
+                    self._result_payload(result) for result in results
+                ],
                 "events": observed,
             }
         )
 
     @staticmethod
+    def _result_payload(result: Any) -> dict[str, Any] | None:
+        """把内存 TurnResult 投影为包含派生视图的 JSON 字典。"""
+        if result is None:
+            return None
+        return to_jsonable(
+            {
+                "role_id": result.role_id,
+                "turn_id": result.turn_id,
+                "turn_seq": result.turn_seq,
+                "response": result.response,
+                "executed": result.executed,
+                "blocks": result.blocks,
+                "spoke": result.spoke,
+                "metrics": result.metrics,
+                "effects": result.effects,
+                "knowledge_upto": result.knowledge_upto,
+                "step_index": result.step_index,
+                "steps": [
+                    StudioRuntime._step_payload(step)
+                    for step in result.steps
+                ],
+            }
+        )
+
+    @staticmethod
+    def _step_payload(step: Any) -> dict[str, Any]:
+        """投影一个 StepResult，并补齐不是 dataclass 字段的派生视图。"""
+        payload = to_jsonable(step)
+        payload["spoke"] = bool(step.spoke)
+        return payload
+
+    @staticmethod
     def _submission_status(
         events: list[dict[str, Any]], results: list[Any]
     ) -> str:
-        """从事件与结果派生便于 UI 理解的提交状态。"""
+        """从事件与结果派生便于 UI 理解的提交状态。
+
+        只有明确的激活拒绝才算 rejected；已激活但中止的回合不能被误标。
+        """
         names = {event["name"] for event in events}
         if "turn_completed" in names:
             return "completed"
-        if "turn_admitted" in names and not any(results):
-            return "rejected"
+        for event in events:
+            if event["name"] != "activation_decided":
+                continue
+            data = event.get("data")
+            if isinstance(data, dict) and data.get("activated") is False:
+                return "rejected"
         if names & {
+            "input_dropped",
             "inbound_event_dropped",
             "effect_dropped",
         }:
@@ -507,6 +564,7 @@ class StudioRuntime:
         )
         outputs = self._adapter.outputs if self._adapter is not None else []
         submissions = self._recorder.submissions
+        submission_total = self._recorder.submission_total
         projection = self._record_projection()
         redactor = projection.redactor
         events = projection.events
@@ -532,7 +590,7 @@ class StudioRuntime:
             "submissions": [
                 item.to_dict() for item in submissions[-_SUBMISSION_WINDOW:]
             ],
-            "submissions_total": len(submissions),
+            "submissions_total": submission_total,
             "events": events,
             "events_total": event_window_total,
             "steps": steps,

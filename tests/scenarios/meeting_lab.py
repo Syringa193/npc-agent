@@ -5,7 +5,7 @@ import json
 import re
 import tempfile
 
-from conversation.extension.meeting import (
+from conversation.meeting import (
     MeetingActCommitted,
     MeetingLimits,
     MeetingPolicy,
@@ -13,7 +13,7 @@ from conversation.extension.meeting import (
     MeetingRuntime,
     MeetingTurn,
 )
-from conversation.turn_events import HistoryCommitted
+from conversation.turn_events import RolePatchCommitted
 from conversation.role.types import LLMRequest, LLMResponse
 
 from tests.support.harness import build
@@ -78,13 +78,13 @@ async def run() -> dict:
                 "外界决定保密",
             )
 
-        def record_commit(event: HistoryCommitted) -> None:
+        def record_commit(event: RolePatchCommitted) -> None:
             """记录会议提交触发元数据。"""
             if event.trigger.meta.get("meeting_id") == "meeting:a":
                 committed.append(event)
 
         h.events.on_event(MeetingActCommitted, decide_edge)
-        h.events.on_event(HistoryCommitted, record_commit)
+        h.events.on_event(RolePatchCommitted, record_commit)
         try:
             first, second = await asyncio.gather(
                 h.pipeline.submit(

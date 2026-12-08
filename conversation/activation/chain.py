@@ -14,7 +14,6 @@ from typing import Any
 from conversation.types import (
     ActivationContext,
     ActivationDecision,
-    merge_activation_decision,
 )
 
 log = logging.getLogger(__name__)
@@ -76,4 +75,17 @@ class GateChain:
         return result
 
 
-__all__ = ["GateChain"]
+def merge_activation_decision(
+    current: ActivationDecision, candidate: ActivationDecision
+) -> ActivationDecision:
+    """合并两条裁决：否决优先，其次优先保留带原因的一方。"""
+    if not candidate.activate:
+        return candidate
+    if not current.activate:
+        return current
+    if candidate.reason:
+        return candidate
+    return current
+
+
+__all__ = ["GateChain", "merge_activation_decision"]

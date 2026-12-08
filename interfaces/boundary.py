@@ -56,6 +56,12 @@ class BoundaryHooks:
                 return InboundDrop(event, "inbound_middleware_error")
             if isinstance(result, InboundDrop):
                 return result
+            if isinstance(result, (bool, int, float, str, bytes, bytearray)):
+                log.error(
+                    "输入中间件返回了非法替换值: %s",
+                    type(result).__name__,
+                )
+                return InboundDrop(event, "inbound_middleware_invalid")
             if result is not None:
                 event = result
         return event

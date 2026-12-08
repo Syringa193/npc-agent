@@ -33,17 +33,13 @@ _TRUST_PREFIXES = {
 }
 
 
-def apply_trust(messages: Sequence[Message], trust: TrustLevel) -> list[Message]:
-    """给非 SYSTEM 来源的消息加统一的数据边界前缀；SYSTEM 保持原样。"""
-    if trust == TrustLevel.SYSTEM:
-        return list(messages)
-    prefix = _TRUST_PREFIXES.get(trust)
-    if prefix is None:
-        prefix = _TRUST_PREFIXES[TrustLevel.UNTRUSTED]
-    return [
-        replace(message, content=f"{prefix}\n{message.content}")
-        for message in messages
-    ]
+_RELATION_LABELS = {
+    "trust": "信任",
+    "warmth": "亲近",
+    "fear": "畏惧",
+    "respect": "敬重",
+    "debt": "亏欠",
+}
 
 
 class GameViewPayload(TypedDict, total=False):
@@ -62,13 +58,17 @@ class GameViewPayload(TypedDict, total=False):
     summaries: list[dict[str, Any]] | dict[str, Any]
 
 
-_RELATION_LABELS = {
-    "trust": "信任",
-    "warmth": "亲近",
-    "fear": "畏惧",
-    "respect": "敬重",
-    "debt": "亏欠",
-}
+def apply_trust(messages: Sequence[Message], trust: TrustLevel) -> list[Message]:
+    """给非 SYSTEM 来源的消息加统一的数据边界前缀；SYSTEM 保持原样。"""
+    if trust == TrustLevel.SYSTEM:
+        return list(messages)
+    prefix = _TRUST_PREFIXES.get(trust)
+    if prefix is None:
+        prefix = _TRUST_PREFIXES[TrustLevel.UNTRUSTED]
+    return [
+        replace(message, content=f"{prefix}\n{message.content}")
+        for message in messages
+    ]
 
 
 def render_system_instructions(schema: dict) -> list[Message]:

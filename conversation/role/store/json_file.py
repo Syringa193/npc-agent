@@ -21,32 +21,6 @@ def read_json(path: str | Path, default: Any = None) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _atomic_replace(
-    path: str | Path, write, *, newline: str | None = None
-) -> None:
-    """写入同目录临时文件后 fsync 并原子替换。"""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(
-        prefix=f".{path.stem}.",
-        suffix=".tmp",
-        dir=path.parent,
-    )
-    temp_path = Path(temp_name)
-    try:
-        with os.fdopen(
-            fd, "w", encoding="utf-8", newline=newline
-        ) as handle:
-            write(handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, path)
-        _fsync_parent(path.parent)
-    finally:
-        if temp_path.exists():
-            temp_path.unlink()
-
-
 def atomic_write_json(
     path: str | Path, payload: Any, *, compact: bool = False
 ) -> None:
@@ -87,6 +61,37 @@ def compact_json(
         sort_keys=sort_keys,
         default=default,
     )
+
+
+def reject_constant(value: str) -> None:
+    """拒绝 JSON 非有限数字字面量（NaN/Infinity）。"""
+    raise ValueError(f"JSON 包含非有限数字: {value}")
+
+
+def _atomic_replace(
+    path: str | Path, write, *, newline: str | None = None
+) -> None:
+    """写入同目录临时文件后 fsync 并原子替换。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.stem}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(
+            fd, "w", encoding="utf-8", newline=newline
+        ) as handle:
+            write(handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+        _fsync_parent(path.parent)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
 
 
 def _fsync_parent(directory: Path) -> None:

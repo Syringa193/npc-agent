@@ -6,11 +6,15 @@ import json
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from conversation.activation import ActivationSettings
 from conversation.effects import EffectGuardPlugin
+from conversation.graph.edges import Edge
+from conversation.graph.routing import ChannelRouting
+from conversation.permissions import parse_permission
 from conversation.role.agent.tools import ToolRegistry
 from conversation.role.types import LLMRequest, LLMResponse, TurnToken
 from conversation.scheduler import Scheduler, install_causal
@@ -27,7 +31,6 @@ from conversation.types import (
     EffectResult,
     EventStream,
     GameView,
-    parse_permission,
 )
 from inbound import BroadcastAdapter, EngineEvent
 from pipeline.loader import PluginLoader
@@ -280,6 +283,10 @@ class PropagationTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(observation.payload["text"], "有人对你说：话1")
             self.assertIsNone(observation.source_id)
+            self.assertEqual(observation.turn_id, "")
+            self.assertEqual(observation.event_id, "")
+            self.assertNotIn("turn_id", observation.meta)
+            self.assertNotIn("event_id", observation.meta)
             self.assertEqual(
                 [
                     entry
@@ -324,6 +331,61 @@ class PermissionTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(permission["can_activate"])
         self.assertEqual(permission["writes"], frozenset())
         self.assertEqual(permission["max_effects"], 0)
+
+    async def test_edge_transform_cannot_retarget_delivery(self):
+        """边 transform 只能改写信息，不能把已校验的投递改到别的目标。"""
+        routing = ChannelRouting()
+        effect = Effect("a", "b", "speech", data={"text": "x"})
+        dropped = routing.prepare(
+            Edge("a", "b", transform=lambda item: replace(item, target_id="c")),
+            effect,
+        )
+        self.assertIsInstance(dropped, EffectDrop)
+        self.assertEqual(dropped.reason, "edge_transform_retarget")
+
+    async def test_disabled_audience_ignores_directed_markers(self):
+        """audience=False 时定向标记不参与过滤或关系改写。"""
+        routing = ChannelRouting(audience=False)
+        routing.direct("turn:1", ["b"])
+        effect = Effect(
+            "a", "c", "speech", data={"text": "x"}, meta={"turn_id": "turn:1"}
+        )
+        prepared = routing.prepare(Edge("a", "c"), effect)
+        self.assertIsInstance(prepared, Effect)
+        self.assertNotIn("visible", prepared.meta)
+        self.assertNotEqual(prepared.meta.get("relation"), "direct")
+
+    async def test_first_edge_declaration_does_not_cancel_target_work(self):
+        """新声明一条无激活权限的边，不得取消目标原本无关的工作。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = PluginCountingProvider()
+            provider.gate.clear()
+            h = await build_scenario(provider, save_dir=directory)
+            aborted: list[str] = []
+            h.events.on_event(
+                TurnAborted, lambda event: aborted.append(event.role_id)
+            )
+            running = asyncio.create_task(
+                h.pipeline.deliver_effect(
+                    Effect(
+                        "",
+                        "elder",
+                        "perceive",
+                        data={"text": "hold"},
+                        activation=Activation.FORCE,
+                    )
+                )
+            )
+            for _ in range(100):
+                if provider.calls >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            await h.pipeline.update_edge("blacksmith", "elder", {})
+            provider.gate.set()
+            result = await asyncio.wait_for(running, 1)
+            await h.pipeline.wait_idle()
+            self.assertIsNotNone(result)
+            self.assertNotIn("elder", aborted)
 
     async def test_edge_revocation_cancels_role_named_routing(self):
         """改边取消使用内部空来源，不能与名为 routing 的角色发生自目标碰撞。"""
@@ -414,7 +476,6 @@ class PermissionTest(unittest.IsolatedAsyncioTestCase):
 def _PluginTicket(seq: int, meta: dict | None = None) -> AdmissionTicket:
     """构造一条最小请求。"""
     return AdmissionTicket(
-        role_id="a",
         token=TurnToken(f"a:{seq}", "a", seq, 0),
         trigger=Effect("test", "a", "perceive"),
         meta=dict(meta or {}),
@@ -585,7 +646,6 @@ class CapturingRule:
 def _PriorityTicket(seq: int, priority: int, enqueued_at: float) -> AdmissionTicket:
     """构造带优先级与入队时间的请求。"""
     return AdmissionTicket(
-        role_id=f"r{seq}",
         token=TurnToken(f"r{seq}:{seq}", f"r{seq}", seq, 0),
         trigger=Effect("test", f"r{seq}", "perceive"),
         meta={"priority": priority},
@@ -664,6 +724,16 @@ class _Rule:
 
 class PluginHostTest(unittest.IsolatedAsyncioTestCase):
     """宿主账本与冲突。"""
+
+    async def test_spawn_after_host_close_is_cancelled(self):
+        """宿主关闭后插件观察者再派生任务只能得到已取消句柄。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(_Speak(), save_dir=directory)
+            api = h.pipeline.make_api()
+            await h.pipeline.close()
+            spawned = api.spawn(asyncio.sleep(0))
+            self.assertTrue(spawned.cancelled())
+            api.close()
 
     async def test_api_close_restores_scheduler_and_route_registrations(self):
         """关闭插件 API 后撤销调度组件与路由中间件，调度恢复基础规则。"""
@@ -1441,9 +1511,22 @@ class PluginLoaderLifecycleTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(loader.reload("configured"))
             self.assertTrue(loader.set_enabled("configured", False))
+            self.assertEqual(
+                loader.load_file(plugin, config={"tag": "v2"}), 0
+            )
             self.assertTrue(loader.set_enabled("configured", True))
             self.assertEqual(
                 log.read_text(encoding="utf-8").splitlines(),
-                ["configure v1", "configure v1", "configure v1"],
+                ["configure v1", "configure v1", "configure v2"],
             )
+            loader.close()
+
+    def test_disable_unknown_plugin_is_rejected(self):
+        """禁用未知插件名返回 False，不写入持久化状态。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "plugins.json"
+            loader = self._loader(root, state)
+            self.assertFalse(loader.set_enabled("missing", False))
+            self.assertFalse(state.exists())
             loader.close()

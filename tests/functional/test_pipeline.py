@@ -11,7 +11,10 @@ from unittest import mock
 from conversation.actions import Emote, Say
 from conversation.role.context.builder import ContextBuilder
 from conversation.role.context.sources import dialogue_sources
-from conversation.role.store.record_store import JsonRecordStore
+from conversation.role.store.record_store import (
+    JsonRecordStore,
+    MemoryRecordStore,
+)
 from conversation.role.types import HistoryEntry, LLMRequest, LLMResponse
 from conversation.runtime import SingleRuntime
 from conversation.turn_events import (
@@ -21,6 +24,7 @@ from conversation.turn_events import (
     RoleOpened,
 )
 from conversation.types import (
+    ActionDispatchError,
     Activation,
     ActivationDecision,
     Effect,
@@ -34,6 +38,7 @@ from inbound import BroadcastAdapter, EngineEvent, direct_event, group_resolver
 from interfaces import ActionContext, BoundaryHooks
 from outbound import ActionDispatcher
 from pipeline import GameSession, Pipeline, build_game_session, install_preset
+from pipeline.channels import ChannelPlan, apply_channel_plan
 from tests.support.game_adapters import HeadlessGameAdapter
 from tests.support.harness import build as build_scenario
 from tests.support.mock_provider import MockProvider
@@ -143,6 +148,29 @@ class BoundaryTest(unittest.IsolatedAsyncioTestCase):
             )
             api.close()
 
+    async def test_invalid_middleware_replacement_is_dropped(self):
+        """中间件返回标量替换值时整条输入丢弃，不能把异常抛给游戏。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = CountingProvider()
+            h = await build_scenario(provider, save_dir=directory)
+            dropped = []
+            h.events.on_event(InboundEventDropped, dropped.append)
+            api = h.pipeline.interface_api()
+            api.on_inbound_middleware(lambda event: "not-an-event")
+
+            result = await h.pipeline.submit(
+                direct_event(
+                    "blacksmith", {"text": "hello"}, source_id="player"
+                )
+            )
+
+            self.assertIsNone(result)
+            self.assertEqual(provider.calls, 0)
+            self.assertEqual(
+                [event.reason for event in dropped],
+                ["inbound_middleware_invalid"],
+            )
+            api.close()
 
     async def test_non_bool_and_raising_gates_fail_closed(self):
         """None、0、非 bool 与异常都不能被当成放行。"""
@@ -306,6 +334,38 @@ class GameSessionTest(unittest.IsolatedAsyncioTestCase):
 
 
 
+    async def test_broadcast_idempotency_key_is_scoped_per_recipient(self):
+        """广播同一 EngineEvent 时，每个收件人都能收到一次且重复提交只记一次。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(save_dir=directory)
+            session = GameSession(
+                h.pipeline,
+                input_adapter=BroadcastAdapter(
+                    group_resolver({"room": ["blacksmith", "elder"]})
+                ),
+            )
+            event = EngineEvent(
+                source_id="world",
+                audience="room",
+                payload={"text": "灯灭了"},
+                activation=Activation.NEVER,
+                idempotency_key="world:1",
+            )
+            await session.submit_engine_event(event)
+            for role_id in ("blacksmith", "elder"):
+                history = session.get_role_history(role_id) or ()
+                self.assertEqual(
+                    [entry.payload.get("text") for entry in history],
+                    ["灯灭了"],
+                )
+            await session.submit_engine_event(event)
+            for role_id in ("blacksmith", "elder"):
+                history = session.get_role_history(role_id) or ()
+                self.assertEqual(
+                    [entry.payload.get("text") for entry in history],
+                    ["灯灭了"],
+                )
+
     async def test_stop_cleans_adapter_when_preset_close_fails(self):
         """预设关闭失败时，适配器停止仍会被执行。"""
         class BrokenStack:
@@ -337,6 +397,8 @@ class GameSessionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(session.list_role_ids(), ())
             with self.assertRaises(RuntimeError):
                 await session.open_role(make_card("x"))
+            with self.assertRaisesRegex(RuntimeError, "不能重新启动"):
+                await session.start()
             await session.stop()
 
 
@@ -640,6 +702,65 @@ class GameOutputContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(executed[-1].handle, "say:1")
         self.assertEqual(executed[-1].data, {})
 
+    async def test_invalid_receipt_is_recorded_and_raises_dispatch_error(self):
+        """输出端口返回非 ActionResult 时落失败事实，并保留已执行前缀。"""
+        class InvalidPort:
+            """返回空回执的故障输出端口。"""
+
+            async def execute(self, role_id, action):
+                """返回非法回执。"""
+                return None
+
+        records = MemoryRecordStore()
+        dispatcher = ActionDispatcher(
+            InvalidPort(), BoundaryHooks(), EventStream(), records
+        )
+        with self.assertRaises(ActionDispatchError):
+            await dispatcher.dispatch(
+                "blacksmith",
+                GameResponse(None, [Emote("wave")]),
+                turn_id="turn:1",
+            )
+        results = records.read(kind="action_result")
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0].data["ok"])
+        self.assertIn("ActionResult", results[0].data["reason"])
+
+
+class ChannelPlanTest(unittest.IsolatedAsyncioTestCase):
+    """装配期通道计划只记录显式边与权限。"""
+
+    async def test_add_replace_remove_and_apply(self):
+        """同边以后一次为准，删除同步权限，应用按顺序调用 update_edge。"""
+        plan = ChannelPlan()
+        plan.add("a", "b", can_activate=True, visible=False)
+        plan.add("a", "b", can_activate=False)
+        plan.add("b", "a")
+        plan.remove("b", "a")
+        self.assertEqual(plan.edges, [("a", "b", {"can_activate": False})])
+        self.assertEqual(
+            plan.permissions, {("a", "b"): {"can_activate": False}}
+        )
+
+        class Target:
+            """记录 update_edge 调用的替身。"""
+
+            def __init__(self) -> None:
+                """初始化空调用列表。"""
+                self.calls = []
+
+            async def update_edge(
+                self, source_id, target_id, config=None, reason=""
+            ):
+                """记录一次边应用。"""
+                self.calls.append((source_id, target_id, config))
+
+        target = Target()
+        await apply_channel_plan(target, plan)
+        self.assertEqual(
+            target.calls, [("a", "b", {"can_activate": False})]
+        )
+
 
 class AssemblyContractTest(unittest.IsolatedAsyncioTestCase):
     """便捷装配的前置校验与门面转发完整性。"""
@@ -657,6 +778,8 @@ class AssemblyContractTest(unittest.IsolatedAsyncioTestCase):
                 build_game_session(preset="missing", **kwargs)
             with self.assertRaisesRegex(ValueError, "channel_permissions"):
                 build_game_session(preset="full", **kwargs)
+            with self.assertRaisesRegex(ValueError, "不接受组件覆盖"):
+                build_game_session(preset=None, actions=True, **kwargs)
             pipeline_cls.assert_not_called()
 
     async def test_build_session_forwards_tool_gateway(self):
@@ -672,6 +795,22 @@ class AssemblyContractTest(unittest.IsolatedAsyncioTestCase):
                 preset=None,
             )
             self.assertIs(pipeline_cls.call_args.kwargs["tool_gateway"], gateway)
+
+    async def test_build_session_forwards_runtime_kwargs(self):
+        """便捷装配把会议等 runtime 专属参数透传给 Pipeline。"""
+        runtime_kwargs = {"meeting_limits": object()}
+        with mock.patch("pipeline.assembly.Pipeline") as pipeline_cls:
+            build_game_session(
+                adapter=HeadlessGameAdapter(),
+                input_adapter=BroadcastAdapter(lambda event: ["x"]),
+                llm_provider=MockProvider(),
+                context_builder=ContextBuilder(),
+                runtime_kwargs=runtime_kwargs,
+                preset=None,
+            )
+            self.assertIs(
+                pipeline_cls.call_args.kwargs["runtime_kwargs"], runtime_kwargs
+            )
 
     async def test_session_forwards_context_source_and_permissions(self):
         """GameSession 转发长期来源注册与整表权限启用。"""

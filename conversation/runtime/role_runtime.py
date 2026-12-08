@@ -15,8 +15,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import replace
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
 
 from conversation.effects import EffectRegistry
 from conversation.scheduler import QueueFullError
@@ -35,10 +35,10 @@ from conversation.turn_events import (
     CancelTooLate,
     EffectApplied,
     EffectRejected,
-    HistoryCommitted,
+    RolePatchCommitted,
     ObservationRecorded,
     TicketCanceled,
-    TurnAdmitted,
+    ActivationDecided,
 )
 from conversation.types import (
     Activation,
@@ -49,7 +49,6 @@ from conversation.types import (
     EffectReceipt,
     EffectResult,
     EventStream,
-    PendingActivation,
     SlotState,
     TurnAbortOutcome,
     TurnResult,
@@ -66,6 +65,31 @@ if TYPE_CHECKING:
     from conversation.scheduler import Scheduler
 
 log = logging.getLogger(__name__)
+
+
+@dataclass
+class PendingActivation:
+    """账本持有的唯一忙时意图批次：多个触发合并，settle 时统一裁决。
+
+    trigger 是最近一次触发（用于尾部渲染）；triggers 保留合并进来的全部触发。
+    futures 是所有调用方的回执，出票时共享同一回合结果，丢弃时统一落 None。
+    required=True 表示必定运行（来自 FORCE）：即使已被刚结束的 Turn 看到也要
+    再跑一轮；required=False 是软待定，可被知识水位合并或按策略否决。
+    observation_seq 取最大水位，enqueued_at 取最早时间供 aging 使用。
+    """
+
+    trigger: Effect
+    triggers: tuple[Effect, ...] = ()
+    meta: dict[str, Any] = field(default_factory=dict)
+    observation_seq: int = 0
+    required: bool = False
+    reason: str = ""
+    enqueued_at: float = field(default_factory=time.monotonic)
+    futures: list[asyncio.Future] = field(default_factory=list)
+
+    def all_futures(self) -> list[asyncio.Future]:
+        """返回全部需要落定的调用方回执副本。"""
+        return list(self.futures)
 
 
 class RoleRuntime:
@@ -103,6 +127,7 @@ class RoleRuntime:
         self._pending: PendingActivation | None = None
         self._ticket: AdmissionTicket | None = None
         self._cancelled_tickets: dict[str, str] = {}
+        self._reported_ticket_cancels: set[str] = set()
         self._active_turn: Turn | None = None
         self._last_turn: Turn | None = None
         self._ticket_tasks: set[asyncio.Task] = set()
@@ -194,6 +219,7 @@ class RoleRuntime:
         """当前暂缓的激活意图；同一角色至多一个。"""
         return self._pending
 
+    # -- 账本内部 --------------------------------------------------------
     def bump_generation(self) -> int:
         """递增并返回本节点的准入代号。"""
         self.generation += 1
@@ -221,8 +247,6 @@ class RoleRuntime:
         context = self._activation_context(effect)
         if recheck:
             context = ActivationContext(
-                role_id=context.role_id,
-                turn_id=context.turn_id,
                 trigger=context.trigger,
                 role=context.role,
                 current_ticket=context.current_ticket,
@@ -230,12 +254,12 @@ class RoleRuntime:
             )
         return await self._activation.decide(self.id, context)
 
-    async def _after_commit(self, event: HistoryCommitted) -> None:
+    async def _after_commit(self, event: RolePatchCommitted) -> None:
         """提交后的扩展钩子；默认不做任何事。"""
         return None
 
     # -- effect 唯一入口 -------------------------------------------------
-    async def post_effect(self, effect: Effect) -> EffectReceipt | None:
+    async def send_effect(self, effect: Effect) -> EffectReceipt | None:
         """把回合内 effect 交给投递层；成功不回执，失败才返回原因。
 
         源节点不等待目标回合；投递是否触发目标开工由目标自己决定。成功返回
@@ -259,24 +283,38 @@ class RoleRuntime:
         turn_id = current.token.turn_id if current is not None else ""
         if effect.source_id and effect.source_id == effect.target_id:
             return await self._reject_effect(effect, turn_id, "self_target")
-        if internal_cancel:
-            # 内部取消是控制旁路：不等待 effect handler/策略持有的入口锁。
+        if effect.kind == "cancel":
+            # cancel 是控制命令：所有来源都绕过入口锁，避免事件观察者回投时死锁。
             if not self._roles.has(self.id):
                 return EffectReceipt(False, "missing_role")
-            scope = effect.meta.get("cancel_scope", "all")
-            if scope not in ("all", "turn"):
-                scope = "all"
-            canceled = await self.cancel(
-                effect.reason or "canceled", scope=scope
-            )
+            if internal_cancel:
+                scope = effect.meta.get("cancel_scope", "all")
+                if scope not in ("all", "turn"):
+                    scope = "all"
+                canceled = await self.cancel(
+                    effect.reason or "canceled", scope=scope
+                )
+                result = EffectResult(False, "canceled", tuple(canceled))
+            else:
+                try:
+                    result = await self._apply_effect(effect)
+                except Exception:
+                    log.exception("[%s] cancel handler 失败", self.id)
+                    return await self._reject_effect(
+                        effect, turn_id, "handler_error"
+                    )
+                if result is None:
+                    return await self._reject_effect(
+                        effect, turn_id, "unknown_kind"
+                    )
             await self._events.emit(
                 EffectApplied(
                     effect,
-                    request_work=False,
-                    detail=tuple(canceled),
+                    request_work=result.request_work,
+                    detail=result.detail,
                 )
             )
-            return EffectReceipt(True, "canceled", tuple(canceled))
+            return EffectReceipt(True, result.reason)
 
         error_reason = ""
         async with self._lock:
@@ -358,74 +396,13 @@ class RoleRuntime:
         if not self.enabled or not self._roles.has(self.id):
             return None
         accepted = tuple(
-            key for key in updates if key in RoleCard.UPDATE_FIELDS
+            key for key in updates if key in RoleCard.PATCHABLE_FIELDS
         )
         patch = RolePatch.from_card_mapping(updates)
         if not patch.updates:
             return ()
         self._roles.apply(self.id, patch, writer=writer)
         return accepted
-
-    def _write_terminal_snapshot(
-        self, turn_id: str, kind: str, seq: int
-    ) -> None:
-        """写一条终态检查点；快照只存派生状态，记录流仍是权威。
-
-        快照携带当前未结算 pending：终态记录先于 settle 释放写入，
-        全量兜底重放的水位窗口才不会把必跑意图排除在外。
-        """
-        pending = self._pending
-        self.runtime._append_record(
-            "turn_ledger_snapshot",
-            {
-                "role_id": self.id,
-                "watermark_seq": seq,
-                "last_terminal": {
-                    "turn_id": turn_id,
-                    "kind": kind,
-                    "seq": seq,
-                },
-                "pending": (
-                    {
-                        "trigger": pending.trigger,
-                        "observation_seq": pending.observation_seq,
-                        "required": pending.required,
-                        "reason": pending.reason,
-                        "meta": dict(pending.meta),
-                    }
-                    if pending is not None
-                    else None
-                ),
-            },
-        )
-
-    def restore_pending(
-        self,
-        trigger: Effect,
-        observation_seq: int,
-        *,
-        required: bool,
-        reason: str = "startup_reconcile",
-    ) -> None:
-        """启动对账把被悬空回合抑制的必跑 pending 重新登记进节点。
-
-        在重开票之后调用：activation_pending 记录落在 turn_ticket 之后，
-        持久折叠不会把 pending 清掉；重开回合 settle 时按正常路径放行。
-        调用方回执跨崩溃不保留，工作本身必须继续。
-        """
-        if not self.enabled or self._pending is not None:
-            return
-        self._pending = PendingActivation(
-            trigger=trigger,
-            meta=dict(trigger.meta),
-            observation_seq=observation_seq,
-            required=required,
-            reason=reason,
-            triggers=(trigger,),
-            futures=[],
-        )
-        self._pending_epoch = self._cancel_epoch
-        self._record_pending(self._pending)
 
     # -- 激活裁决与暂缓 --------------------------------------------------
     async def _request_activation(
@@ -458,7 +435,7 @@ class RoleRuntime:
                         reason=gate.reason,
                     )
                 events.append(
-                    TurnAdmitted(
+                    ActivationDecided(
                         self.id, effect, False, gate.reason or "gate_rejected"
                     )
                 )
@@ -476,7 +453,7 @@ class RoleRuntime:
                         reason=decision.reason,
                     )
                 events.append(
-                    TurnAdmitted(
+                    ActivationDecided(
                         self.id,
                         effect,
                         False,
@@ -513,7 +490,7 @@ class RoleRuntime:
                     )
                 )
                 events.append(
-                    TurnAdmitted(
+                    ActivationDecided(
                         self.id,
                         effect,
                         True,
@@ -563,7 +540,7 @@ class RoleRuntime:
                     {"role_id": self.id, "reason": "admitted"},
                 )
                 events.append(
-                    TurnAdmitted(
+                    ActivationDecided(
                         self.id,
                         effect,
                         True,
@@ -580,7 +557,7 @@ class RoleRuntime:
                 return future, "activated", tuple(events)
             events.extend(self._clear_pending_state("superseded"))
             events.append(
-                TurnAdmitted(
+                ActivationDecided(
                     self.id,
                     effect,
                     True,
@@ -599,8 +576,6 @@ class RoleRuntime:
         """构造激活策略看到的上下文快照。"""
         current = self.current_ticket
         return ActivationContext(
-            role_id=self.id,
-            turn_id=current.token.turn_id if current is not None else "",
             trigger=effect,
             role=self._roles.view(self.id),
             current_ticket=current,
@@ -608,7 +583,7 @@ class RoleRuntime:
 
     def _record_admission(
         self,
-        admitted: bool,
+        activated: bool,
         effect: Effect,
         observation_seq: int,
         *,
@@ -617,10 +592,10 @@ class RoleRuntime:
     ) -> None:
         """把一次准入裁决写成可恢复的记录事实。"""
         self.runtime._append_record(
-            "turn_admitted",
+            "activation_decided",
             {
                 "role_id": self.id,
-                "admitted": admitted,
+                "activated": activated,
                 "required": required,
                 "preempt": effect.preempt,
                 "reason": reason or effect.reason,
@@ -751,7 +726,6 @@ class RoleRuntime:
             str(effect.meta.get("trace_id", "")),
         )
         ticket = AdmissionTicket(
-            role_id=self.id,
             token=token,
             trigger=effect,
             observation_seq=observation_seq,
@@ -793,21 +767,39 @@ class RoleRuntime:
 
         cancel_reason = self._cancelled_tickets.get(ticket.ticket_id)
         if cancel_reason is not None:
-            self._record_ticket_canceled(ticket.ticket_id, cancel_reason)
-            await self._events.emit(
-                TicketCanceled(self.id, ticket.ticket_id, cancel_reason)
-            )
+            if self._record_ticket_canceled(ticket.ticket_id, cancel_reason):
+                await self._events.emit(
+                    TicketCanceled(self.id, ticket.ticket_id, cancel_reason)
+                )
             await self._finish_ticket(ticket, futures, None)
             return
         result: TurnResult | None = None
         try:
             result = await self._scheduler.schedule(
-                ticket, executor=self._run_ticket
+                ticket,
+                executor=self._run_ticket,
+                cancel_check=self._is_ticket_cancelled,
             )
+            if result is None:
+                cancel_reason = self._cancelled_tickets.get(ticket.ticket_id)
+                if cancel_reason is not None and self._record_ticket_canceled(
+                    ticket.ticket_id, cancel_reason
+                ):
+                    await self._events.emit(
+                        TicketCanceled(
+                            self.id, ticket.ticket_id, cancel_reason
+                        )
+                    )
         except QueueFullError as exc:
             await self._drop_queue_full(ticket, exc)
         except Exception:
             log.exception("[%s] 取餐票执行失败", self.id)
+            reason = "scheduler_error"
+            if self._record_ticket_canceled(ticket.ticket_id, reason):
+                await self._events.emit(
+                    TicketCanceled(self.id, ticket.ticket_id, reason)
+                )
+            await self.runtime._drop_inbound(ticket.trigger, reason)
         finally:
             await self._finish_ticket(ticket, futures, result)
 
@@ -818,10 +810,10 @@ class RoleRuntime:
         log.warning(
             "[%s] 取餐票因队列背压丢弃: %s", self.id, error.reason
         )
-        self._record_ticket_canceled(ticket.ticket_id, error.reason)
-        await self._events.emit(
-            TicketCanceled(self.id, ticket.ticket_id, error.reason)
-        )
+        if self._record_ticket_canceled(ticket.ticket_id, error.reason):
+            await self._events.emit(
+                TicketCanceled(self.id, ticket.ticket_id, error.reason)
+            )
         await self.runtime._drop_inbound(ticket.trigger, error.reason)
 
     async def _finish_ticket(
@@ -1001,47 +993,6 @@ class RoleRuntime:
         )
 
     # -- 取消与关闭 ------------------------------------------------------
-    def _mark_ticket_cancelled(self, reason: str) -> None:
-        """标记当前取餐票，覆盖发票后尚未进入调度器的取消窗口。"""
-        if self._ticket is not None:
-            self._cancelled_tickets[self._ticket.ticket_id] = reason
-
-    def _record_ticket_canceled(self, ticket_id: str, reason: str) -> None:
-        """把撤票写成记录，避免重启把已取消的票当成未完成工作。"""
-        self.runtime._append_record(
-            "ticket_canceled",
-            {
-                "role_id": self.id,
-                "ticket_id": ticket_id,
-                "reason": reason,
-            },
-        )
-
-    def _cancel_queued_state(
-        self, reason: str
-    ) -> tuple[list[str], list[object]]:
-        """撤销排队票并返回被撤票号与待广播事件。"""
-        canceled = self._scheduler.cancel_queued(self.id)
-        events: list[object] = []
-        for ticket_id in canceled:
-            self._record_ticket_canceled(ticket_id, reason)
-            events.append(TicketCanceled(self.id, ticket_id, reason))
-        return canceled, events
-
-    def _supersede_ticket_state(self, reason: str) -> list[object]:
-        """作废旧代次、标记当前票并撤销排队票，返回待广播事件。"""
-        self.bump_generation()
-        self._mark_ticket_cancelled(reason)
-        _, events = self._cancel_queued_state(reason)
-        return events
-
-    async def _cancel_queued(self, reason: str) -> list[str]:
-        """撤销调度器中的排队票，并记录与广播每张票。"""
-        canceled, events = self._cancel_queued_state(reason)
-        for event in events:
-            await self._events.emit(event)
-        return canceled
-
     async def cancel(
         self, reason: str = "canceled", *, scope: str = "all"
     ) -> list[str]:
@@ -1101,6 +1052,134 @@ class RoleRuntime:
             else TurnAbortOutcome.ABORTED
         )
 
+    async def drain(
+        self, reason: str = "closing", timeout_seconds: float | None = None
+    ) -> None:
+        """停止接收新工作，撤排队票与 pending，等活跃 Turn 自然收尾。
+
+        活跃 Turn 是关闭前的最后一件事：默认等它提交/交付/失败；超过
+        `timeout_seconds` 才取消。票已被调度器取走但 Turn 尚未建立的窗口也会
+        等待落地并受同一超时约束。观察与 effect 入口由 `enabled=False` 先拒绝，
+        调度中的票和 pending 不进入下一回合。
+        """
+        self.enabled = False
+        self._cancel_epoch += 1
+        self._cancel_cause = "drain"
+        if self._active_turn is None:
+            self._mark_ticket_cancelled(reason)
+        await self._clear_pending(reason)
+        await self._cancel_queued(reason)
+        self._notify_idle()
+        turn = self._active_turn
+        if turn is None:
+            if self._ticket is not None:
+                # 票可能已被调度器取走但 Turn 尚未建立；这段窗口同样受
+                # drain_timeout 约束，不能直接返回让关闭无限等待。
+                try:
+                    if timeout_seconds is None:
+                        await self.wait_idle()
+                    else:
+                        await asyncio.wait_for(
+                            asyncio.shield(self.wait_idle()),
+                            timeout_seconds,
+                        )
+                except asyncio.TimeoutError:
+                    await self.cancel(reason)
+                    await self.wait_idle()
+            return
+        try:
+            if timeout_seconds is None:
+                await turn.settled
+            else:
+                await asyncio.wait_for(
+                    asyncio.shield(turn.settled), timeout_seconds
+                )
+        except asyncio.TimeoutError:
+            outcome = turn.cancel(reason)
+            if outcome == "too_late":
+                await self._events.emit(
+                    CancelTooLate(self.id, turn.token.turn_id, reason)
+                )
+            await turn.settled
+
+    def _mark_ticket_cancelled(self, reason: str) -> None:
+        """标记当前取餐票，覆盖发票后尚未进入调度器的取消窗口。"""
+        if self._ticket is not None:
+            self._cancelled_tickets[self._ticket.ticket_id] = reason
+
+    def _is_ticket_cancelled(self, ticket_id: str) -> bool:
+        """供调度器在真正入队前复查取消标记。"""
+        return ticket_id in self._cancelled_tickets
+
+    def _record_ticket_canceled(self, ticket_id: str, reason: str) -> bool:
+        """把撤票写成记录；同一票只落一次，返回是否是首次记录。"""
+        if ticket_id in self._reported_ticket_cancels:
+            return False
+        self._reported_ticket_cancels.add(ticket_id)
+        self.runtime._append_record(
+            "ticket_canceled",
+            {
+                "role_id": self.id,
+                "ticket_id": ticket_id,
+                "reason": reason,
+            },
+        )
+        return True
+
+    def _cancel_queued_state(
+        self, reason: str
+    ) -> tuple[list[str], list[object]]:
+        """撤销排队票并返回被撤票号与待广播事件。"""
+        canceled = self._scheduler.cancel_queued(self.id)
+        events: list[object] = []
+        for ticket_id in canceled:
+            if self._record_ticket_canceled(ticket_id, reason):
+                events.append(TicketCanceled(self.id, ticket_id, reason))
+        return canceled, events
+
+    def _supersede_ticket_state(self, reason: str) -> list[object]:
+        """作废旧代次、标记当前票并撤销排队票，返回待广播事件。"""
+        self.bump_generation()
+        self._mark_ticket_cancelled(reason)
+        _, events = self._cancel_queued_state(reason)
+        return events
+
+    async def _cancel_queued(self, reason: str) -> list[str]:
+        """撤销调度器中的排队票，并记录与广播每张票。"""
+        canceled, events = self._cancel_queued_state(reason)
+        for event in events:
+            await self._events.emit(event)
+        return canceled
+
+    # -- 恢复与终态 ------------------------------------------------------
+    def restore_pending(
+        self,
+        trigger: Effect,
+        observation_seq: int,
+        *,
+        required: bool,
+        reason: str = "startup_reconcile",
+    ) -> None:
+        """启动对账把被悬空回合抑制的必跑 pending 重新登记进节点。
+
+        在重开票之后调用：activation_pending 记录落在 turn_ticket 之后，
+        持久折叠不会把 pending 清掉；重开回合 settle 时按正常路径放行。
+        调用方回执跨崩溃不保留，工作本身必须继续。
+        """
+        if not self.enabled or self._pending is not None:
+            return
+        self._pending = PendingActivation(
+            trigger=trigger,
+            meta=dict(trigger.meta),
+            observation_seq=observation_seq,
+            required=required,
+            reason=reason,
+            triggers=(trigger,),
+            futures=[],
+        )
+        self._pending_epoch = self._cancel_epoch
+        self._record_pending(self._pending)
+
     def restart_from_recovery(
         self,
         trigger: Effect,
@@ -1126,40 +1205,38 @@ class RoleRuntime:
             required=required,
         )
 
-    async def drain(
-        self, reason: str = "closing", timeout_seconds: float | None = None
+    def _write_terminal_snapshot(
+        self, turn_id: str, kind: str, seq: int
     ) -> None:
-        """停止接收新工作，撤排队票与 pending，等活跃 Turn 自然收尾。
+        """写一条终态检查点；快照只存派生状态，记录流仍是权威。
 
-        活跃 Turn 是关闭前的最后一件事：默认等它提交/交付/失败；超过
-        `timeout_seconds` 才取消。观察与 effect 入口由 `enabled=False` 先拒绝，
-        调度中的票和 pending 不进入下一回合。
+        快照携带当前未结算 pending：终态记录先于 settle 释放写入，
+        全量兜底重放的水位窗口才不会把必跑意图排除在外。
         """
-        self.enabled = False
-        self._cancel_epoch += 1
-        self._cancel_cause = "drain"
-        if self._active_turn is None:
-            self._mark_ticket_cancelled(reason)
-        await self._clear_pending(reason)
-        await self._cancel_queued(reason)
-        self._notify_idle()
-        turn = self._active_turn
-        if turn is None:
-            return
-        try:
-            if timeout_seconds is None:
-                await turn.settled
-            else:
-                await asyncio.wait_for(
-                    asyncio.shield(turn.settled), timeout_seconds
-                )
-        except asyncio.TimeoutError:
-            outcome = turn.cancel(reason)
-            if outcome == "too_late":
-                await self._events.emit(
-                    CancelTooLate(self.id, turn.token.turn_id, reason)
-                )
-            await turn.settled
+        pending = self._pending
+        self.runtime._append_record(
+            "turn_ledger_snapshot",
+            {
+                "role_id": self.id,
+                "watermark_seq": seq,
+                "last_terminal": {
+                    "turn_id": turn_id,
+                    "kind": kind,
+                    "seq": seq,
+                },
+                "pending": (
+                    {
+                        "trigger": pending.trigger,
+                        "observation_seq": pending.observation_seq,
+                        "required": pending.required,
+                        "reason": pending.reason,
+                        "meta": dict(pending.meta),
+                    }
+                    if pending is not None
+                    else None
+                ),
+            },
+        )
 
     # -- 收敛与观测 ------------------------------------------------------
     async def wait_idle(self) -> None:
