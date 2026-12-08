@@ -11,12 +11,15 @@ import asyncio
 import copy
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from conversation.redaction import Redactor
-from conversation.role.store.record_store import JsonRecordStore, MemoryRecordStore
+from conversation.role.store.record_store import (
+    MemoryRecordStore,
+    SqliteRecordStore,
+)
 from conversation.role.types import to_jsonable
 from conversation.types import Activation
 from inbound.adapters import EngineEvent
@@ -33,8 +36,8 @@ from studio.project import (
 )
 from studio.records import StudioRecorder, SubmissionRecord
 
-_OUTPUT_WINDOW = 500
-_SUBMISSION_WINDOW = 100
+_OUTPUT_WINDOW = 200
+_SUBMISSION_WINDOW = 50
 _CONTENT_FIELDS = ("name", "persona", "goals", "data")
 _CONFIG_FIELDS = {
     "context": "context",
@@ -42,6 +45,19 @@ _CONFIG_FIELDS = {
     "plugin_config": "plugin",
 }
 _DICT_FIELDS = ("data", "context", "tools", "plugin_config")
+
+
+@dataclass(frozen=True)
+class _SnapshotProjection:
+    """按记录水位与项目对象缓存的事件/步骤/脱敏投影。"""
+
+    record_seq: int
+    project: StudioProject
+    redactor: Redactor
+    events: list[dict[str, Any]]
+    events_total: int
+    steps: list[dict[str, Any]]
+    steps_total: int
 
 
 class StudioRuntime:
@@ -64,7 +80,7 @@ class StudioRuntime:
         self._profile: ProfileDefinition = get_profile(project.profile)
         self._save_dir = Path(save_dir) if save_dir is not None else None
         self._store = (
-            JsonRecordStore(self._save_dir / "records.jsonl")
+            SqliteRecordStore(self._save_dir / "records.sqlite3")
             if self._save_dir is not None
             else MemoryRecordStore()
         )
@@ -77,6 +93,7 @@ class StudioRuntime:
         self._adapter: StudioAdapter | None = None
         self._provider: Any = None
         self._skills: Any = None
+        self._snapshot_projection: _SnapshotProjection | None = None
         self._replay()
 
     @property
@@ -109,6 +126,14 @@ class StudioRuntime:
         """停止当前会话并释放运行时句柄；停止失败也回到停止态。"""
         async with self._lock:
             await self._stop_unlocked()
+
+    async def close(self) -> None:
+        """停止会话并关闭自有记录存储；关闭后运行时不可再启动。"""
+        async with self._lock:
+            await self._stop_unlocked()
+            close = getattr(self._store, "close", None)
+            if callable(close):
+                close()
 
     async def _start_unlocked(
         self, previous_state: dict[str, Any] | None = None
@@ -433,13 +458,42 @@ class StudioRuntime:
             save_project(self._project, self._project_path)
             self._dirty = False
 
-    def _redactor(self) -> Redactor:
+    def _redactor(self, records: list[Any] | None = None) -> Redactor:
         """构造覆盖项目配置与全部已知记录的脱敏器。"""
         redactor = Redactor()
         redactor.learn(self._project.to_dict())
-        for record in self._store.read():
+        source = self._store.read() if records is None else records
+        for record in source:
             redactor.learn(record.data)
         return redactor
+
+    def _record_projection(self) -> _SnapshotProjection:
+        """按记录水位与项目对象复用事件、步骤与脱敏投影。"""
+        seq = self._store.latest_seq
+        cached = self._snapshot_projection
+        if (
+            cached is not None
+            and cached.record_seq == seq
+            and cached.project is self._project
+        ):
+            return cached
+        records = self._store.read()
+        redactor = self._redactor(records)
+        events, events_total = self._recorder.events(
+            records=records, redactor=redactor
+        )
+        steps, steps_total = self._recorder.steps(records=records)
+        projection = _SnapshotProjection(
+            record_seq=seq,
+            project=self._project,
+            redactor=redactor,
+            events=events,
+            events_total=events_total,
+            steps=steps,
+            steps_total=steps_total,
+        )
+        self._snapshot_projection = projection
+        return projection
 
     async def snapshot_locked(self) -> dict[str, Any]:
         """在 mutation 锁内返回一致性快照；跨线程读取必须使用此入口。"""
@@ -453,9 +507,12 @@ class StudioRuntime:
         )
         outputs = self._adapter.outputs if self._adapter is not None else []
         submissions = self._recorder.submissions
-        events, event_window_total = self._recorder.events()
-        steps, steps_total = self._recorder.steps()
-        redactor = self._redactor()
+        projection = self._record_projection()
+        redactor = projection.redactor
+        events = projection.events
+        event_window_total = projection.events_total
+        steps = projection.steps
+        steps_total = projection.steps_total
         return redactor.redact({
             "project": self._project.to_dict(),
             "project_dirty": self._dirty,

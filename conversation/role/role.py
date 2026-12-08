@@ -35,8 +35,11 @@ from .types import (
     RoleCard,
     RolePatch,
     RoleView,
+    RoleWritePolicy,
+    RoleWriter,
     ToolPolicy,
     TurnToken,
+    is_assistant_speech,
 )
 from . import services
 
@@ -67,6 +70,7 @@ class Role:
         tool_gateway: ToolGateway | None = None,
         history_renderer: HistoryRendererPort | None = None,
         llm_timeout_seconds: float | None = 20.0,
+        write_policy: RoleWritePolicy | None = None,
         last_seq: int | None = None,
     ) -> None:
         """用角色卡、开放配置与运行期依赖组装角色。"""
@@ -81,6 +85,7 @@ class Role:
         self._role_store = role_store
         self._tool_gateway = tool_gateway
         self._response_parser = response_parser
+        self._write_policy = write_policy or RoleWritePolicy()
         self._history_renderer = history_renderer or HistoryRenderers()
         self._agent = RoleAgent(
             context_builder=context,
@@ -90,6 +95,7 @@ class Role:
             records=records,
             tool_gateway=tool_gateway,
             llm_timeout_seconds=llm_timeout_seconds,
+            write_policy=self._write_policy,
             response_parser=response_parser,
             result_router=result_router,
         )
@@ -126,10 +132,7 @@ class Role:
     def turn_count(self) -> int:
         """已提交的自己发言条目数；观察与旁听条目不计入。"""
         return sum(
-            1
-            for entry in self._history
-            if entry.lane == "assistant"
-            and entry.kind in {"speech", "dialogue"}
+            1 for entry in self._history if is_assistant_speech(entry)
         )
 
     @property
@@ -183,14 +186,16 @@ class Role:
             return copy.deepcopy(observation)
         return self._history_renderer.render(observation)
 
-    def apply_patch(self, patch: RolePatch) -> RolePatch:
-        """原子应用字段更新与历史追加，并一次性提交权威记录。
+    def apply_patch(
+        self, patch: RolePatch, *, writer: RoleWriter = RoleWriter.HOST
+    ) -> RolePatch:
+        """按写入来源校验边界后，原子应用字段更新与历史追加。
 
         `card` 支持 RoleCard 或直接字段映射；configs 按键合并，已知 context/tool
         配置在提交前校验；`history` 只做追加。所有记录在同一 RoleStore 事务内
-        提交，失败回滚全部状态。
+        提交，失败回滚全部状态。越界写入整体拒绝，不做部分应用。
         """
-        return services.apply_patch(self, patch)
+        return services.apply_patch(self, patch, writer=writer)
 
     def restore_history(
         self,

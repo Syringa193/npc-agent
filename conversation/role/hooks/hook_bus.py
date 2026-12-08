@@ -6,8 +6,8 @@ role 是最内层，通用横切设施也放在这里，由上层反向 import�
 - interfaces.boundary.BoundaryHooks：输入/输出边界；
 - conversation.role.hooks.RoleHooks：角色内部 agent 循环。
 
-事件类型到稳定名称的映射归 EventStream；本类只按名称执行钩子。激活 GateChain 是
-activation 的专用否决链，语义与 gate 相同，但保留自己的最小接口，不复用本类。
+事件类型到稳定名称的映射归 EventStream；本类只按名称执行钩子。激活绑定内部的
+闸门链需要聚合否决原因，保留自己的最小接口，不复用本类。
 
 语义：
 - observe   异常吞掉记日志（fail-open）
@@ -62,7 +62,11 @@ class HookBus:
         return self._unsubscriber(handlers, fn)
 
     async def observe(self, name: str, payload: Any) -> None:
-        """依次执行观察钩子；单个失败不影响其余钩子。"""
+        """依次执行观察钩子；单个失败不影响其余钩子。
+
+        每个观察者获得独立副本：事件观察者属于外部/插件边界，保持隔离；
+        context contributor 的共享 trigger 由构建器单独控制。
+        """
         for fn in tuple(self._observers.get(name, ())):
             try:
                 await self._call(fn, copy.deepcopy(payload))

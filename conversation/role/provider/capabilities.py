@@ -222,10 +222,8 @@ def _truncate_last(
 def _message_tokens(
     message: Message, token_counter: HeuristicTokenCounter
 ) -> int:
-    """估算单条消息的 token 开销，与上下文构建器的口径一致。"""
-    return token_counter.estimate(message.content) + 4 + (
-        8 * len(message.tool_calls)
-    )
+    """估算单条消息的 token 开销，复用上下文构建器的口径。"""
+    return token_counter.estimate_messages([message])
 
 
 __all__ = ["ContextWindowExceeded", "prepare_request"]

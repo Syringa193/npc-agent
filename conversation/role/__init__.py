@@ -18,6 +18,8 @@ from .types import (
     RoleUpdateError,
     RoleView,
     RoleViewOptions,
+    RoleWritePolicy,
+    RoleWriter,
     ToolPolicy,
     TrustLevel,
 )
@@ -36,6 +38,8 @@ __all__ = [
     "RoleUpdateError",
     "RoleView",
     "RoleViewOptions",
+    "RoleWritePolicy",
+    "RoleWriter",
     "StoreProtocol",
     "ToolPolicy",
     "TrustLevel",

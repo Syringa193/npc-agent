@@ -2,6 +2,7 @@
 
 
 import json
+import sqlite3
 import tempfile
 import unittest
 from collections.abc import Sequence
@@ -36,9 +37,13 @@ from conversation.role.context.sources import DialogueHistory, RoleStateContribu
 from conversation.role.history import HistoryRenderers
 from conversation.role.hooks import RoleHookAPI, RoleHooks
 from conversation.role.hooks.hook_bus import HookBus
-from conversation.role.protocols import AgentTurnHost, StoreProtocol
+from conversation.role.protocols import StoreProtocol
 from conversation.role.role import Role
-from conversation.role.store.record_store import JsonRecordStore, MemoryRecordStore
+from conversation.role.store.record_store import (
+    JsonRecordStore,
+    MemoryRecordStore,
+    SqliteRecordStore,
+)
 from conversation.role.store.role_store import RoleStore
 from conversation.role.types import (
     AssembledContext,
@@ -55,6 +60,8 @@ from conversation.role.types import (
     RoleHookContext,
     RolePatch,
     RoleUpdate,
+    RoleWritePolicy,
+    RoleWriter,
     StabilityTier,
     ToolCall,
     ToolCallContext,
@@ -113,6 +120,18 @@ def _make_role(
     return Role(card, history, **_role_dependencies(**overrides))
 
 
+class _CharCounter:
+    """按字符计数的确定性 token 计数替身。"""
+
+    def estimate(self, text: str) -> int:
+        """返回文本字符数。"""
+        return len(text)
+
+    def estimate_messages(self, messages) -> int:
+        """返回消息内容字符数合计。"""
+        return sum(len(message.content) for message in messages)
+
+
 def _apply(role: Role, update: RoleUpdate) -> RolePatch:
     """用单字段补丁走 Role 的唯一提交事务。"""
     return role.apply_patch(RolePatch(updates=(update,)))
@@ -148,6 +167,36 @@ def _role_factory(records: StoreProtocol, **overrides):
             **overrides,
         )
     return factory
+
+
+def _checkpoint_manager(
+    backing: MemoryRecordStore,
+    directory: str,
+    *,
+    interval: int = 1,
+    async_checkpoints: bool = False,
+    records: StoreProtocol | None = None,
+) -> tuple[RoleStore, RoleManager]:
+    """创建绑定临时侧车目录的角色管理器与存储。"""
+    store = RoleStore(
+        records if records is not None else backing,
+        checkpoint_interval=interval,
+        checkpoint_dir=directory,
+        async_checkpoints=async_checkpoints,
+    )
+    roles = RoleManager(
+        store,
+        role_factory=lambda state, hooks: _make_role(
+            state.card,
+            list(state.history),
+            configs=state.configs,
+            records=backing,
+            role_store=store,
+            hooks=hooks,
+            last_seq=state.last_seq,
+        ),
+    )
+    return store, roles
 
 
 class RoleViewContractTest(unittest.TestCase):
@@ -248,6 +297,34 @@ class RoleViewContractTest(unittest.TestCase):
         )
         self.assertTrue(self.role.tool_policy.allows("look"))
         self.assertEqual(self.role.tool_policy.max_calls_per_round, 2)
+
+    def test_write_boundary_rejects_disallowed_writer(self):
+        """插件越界写卡字段被拒绝，宿主与插件各自可写自己的范围。"""
+        role = _make_role(
+            RoleCard("x", goals=["旧目标"]),
+            write_policy=RoleWritePolicy(plugin=frozenset({"card.data"})),
+        )
+        with self.assertRaises(RoleUpdateError):
+            role.apply_patch(
+                RolePatch(
+                    updates=(RoleUpdate("card", {"goals": ["插件目标"]}),)
+                ),
+                writer=RoleWriter.PLUGIN,
+            )
+        role.apply_patch(
+            RolePatch(
+                updates=(RoleUpdate("card", {"data": {"mood": "calm"}}),)
+            ),
+            writer=RoleWriter.PLUGIN,
+        )
+        role.apply_patch(
+            RolePatch(
+                updates=(RoleUpdate("card", {"goals": ["宿主目标"]}),)
+            ),
+            writer=RoleWriter.HOST,
+        )
+        self.assertEqual(role.card.data["mood"], "calm")
+        self.assertEqual(role.card.goals, ("宿主目标",))
 
     def test_role_updates_reject_invalid_payload_without_mutation(self):
         """非法配置或未知卡字段不会替换活状态。"""
@@ -365,22 +442,8 @@ class RoleManagerContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             backing = MemoryRecordStore()
             spy = Mock(wraps=backing)
-            store = RoleStore(
-                spy,
-                checkpoint_interval=2,
-                checkpoint_dir=directory,
-            )
-            roles = RoleManager(
-                store,
-                role_factory=lambda state, hooks: _make_role(
-                    state.card,
-                    list(state.history),
-                    configs=state.configs,
-                    records=backing,
-                    role_store=store,
-                    hooks=hooks,
-                    last_seq=state.last_seq,
-                ),
+            store, roles = _checkpoint_manager(
+                backing, directory, interval=2, records=spy
             )
             roles.open(RoleCard("x"))
             for index in range(3):
@@ -402,12 +465,22 @@ class RoleManagerContractTest(unittest.TestCase):
             )
             roles.close("x")
             sidecar = next(
-                Path(directory).glob("*.ckpt.json")
+                Path(directory).glob("*.ckpt.jsonl")
             )
-            checkpoint = json.loads(
-                sidecar.read_text(encoding="utf-8")
-            )
-            self.assertEqual(len(checkpoint["history"]), 3)
+            checkpoint = [
+                json.loads(line)
+                for line in sidecar.read_text(
+                    encoding="utf-8"
+                ).splitlines()
+                if line
+            ]
+            entries = [
+                entry
+                for frame in checkpoint
+                for entry in frame["entries"]
+            ]
+            self.assertEqual(len(entries), 3)
+            self.assertGreaterEqual(len(checkpoint), 2)
             self.assertNotIn(
                 "role_checkpoint",
                 [record.kind for record in roles.records("x")],
@@ -433,23 +506,7 @@ class RoleManagerContractTest(unittest.TestCase):
         """侧车损坏时忽略它，从权威记录完整重放。"""
         with tempfile.TemporaryDirectory() as directory:
             backing = MemoryRecordStore()
-            store = RoleStore(
-                backing,
-                checkpoint_interval=1,
-                checkpoint_dir=directory,
-            )
-            roles = RoleManager(
-                store,
-                role_factory=lambda state, hooks: _make_role(
-                    state.card,
-                    list(state.history),
-                    configs=state.configs,
-                    records=backing,
-                    role_store=store,
-                    hooks=hooks,
-                    last_seq=state.last_seq,
-                ),
-            )
+            store, roles = _checkpoint_manager(backing, directory)
             roles.open(RoleCard("x"))
             roles.apply(
                 "x",
@@ -463,7 +520,7 @@ class RoleManagerContractTest(unittest.TestCase):
                 ),
             )
             roles.close("x")
-            sidecar = next(Path(directory).glob("*.ckpt.json"))
+            sidecar = next(Path(directory).glob("*.ckpt.jsonl"))
             sidecar.write_text("{bad", encoding="utf-8")
             roles.open(RoleCard("x"))
             self.assertEqual(
@@ -471,27 +528,42 @@ class RoleManagerContractTest(unittest.TestCase):
                 ["保留"],
             )
 
+    def test_torn_incremental_frame_keeps_previous_checkpoint_prefix(self):
+        """末帧撕裂时使用上一帧前缀，尾部记录仍从权威流补齐。"""
+        with tempfile.TemporaryDirectory() as directory:
+            backing = MemoryRecordStore()
+            store, roles = _checkpoint_manager(
+                backing, directory, interval=1
+            )
+            roles.open(RoleCard("x"))
+            for text in ("一", "二"):
+                roles.apply(
+                    "x",
+                    RolePatch(
+                        updates=(
+                            RoleUpdate(
+                                "history",
+                                HistoryEntry("observation", {"text": text}),
+                            ),
+                        )
+                    ),
+                )
+            roles.close("x")
+            sidecar = next(Path(directory).glob("*.ckpt.jsonl"))
+            raw = sidecar.read_bytes()
+            complete = raw.rfind(b"\n", 0, len(raw) - 1)
+            sidecar.write_bytes(raw[: complete + 1] + b'{"torn":')
+            roles.open(RoleCard("x"))
+            self.assertEqual(
+                [entry.payload["text"] for entry in _history(roles, "x")],
+                ["一", "二"],
+            )
+
     def test_checkpoint_anchor_mismatch_falls_back_to_full_replay(self):
         """记录流被重写后侧车锚点失效，回退到全量重放。"""
         with tempfile.TemporaryDirectory() as directory:
             backing = MemoryRecordStore()
-            store = RoleStore(
-                backing,
-                checkpoint_interval=1,
-                checkpoint_dir=directory,
-            )
-            roles = RoleManager(
-                store,
-                role_factory=lambda state, hooks: _make_role(
-                    state.card,
-                    list(state.history),
-                    configs=state.configs,
-                    records=backing,
-                    role_store=store,
-                    hooks=hooks,
-                    last_seq=state.last_seq,
-                ),
-            )
+            store, roles = _checkpoint_manager(backing, directory)
             roles.open(RoleCard("x"))
             roles.apply(
                 "x",
@@ -522,23 +594,8 @@ class RoleManagerContractTest(unittest.TestCase):
         """可选异步侧车写在线程池完成，flush 后可被重新打开读取。"""
         with tempfile.TemporaryDirectory() as directory:
             backing = MemoryRecordStore()
-            store = RoleStore(
-                backing,
-                checkpoint_interval=1,
-                checkpoint_dir=directory,
-                async_checkpoints=True,
-            )
-            roles = RoleManager(
-                store,
-                role_factory=lambda state, hooks: _make_role(
-                    state.card,
-                    list(state.history),
-                    configs=state.configs,
-                    records=backing,
-                    role_store=store,
-                    hooks=hooks,
-                    last_seq=state.last_seq,
-                ),
+            store, roles = _checkpoint_manager(
+                backing, directory, async_checkpoints=True
             )
             roles.open(RoleCard("x"))
             roles.apply(
@@ -553,9 +610,16 @@ class RoleManagerContractTest(unittest.TestCase):
                 ),
             )
             store.flush_checkpoints()
-            sidecar = next(Path(directory).glob("*.ckpt.json"))
-            checkpoint = json.loads(sidecar.read_text(encoding="utf-8"))
-            self.assertEqual(checkpoint["history"][0]["payload"]["text"], "异步")
+            sidecar = next(Path(directory).glob("*.ckpt.jsonl"))
+            entries = [
+                entry
+                for line in sidecar.read_text(
+                    encoding="utf-8"
+                ).splitlines()
+                if line
+                for entry in json.loads(line)["entries"]
+            ]
+            self.assertEqual(entries[0]["payload"]["text"], "异步")
             store.close_checkpoints()
 
     def test_replay_restores_card_and_config_snapshot(self):
@@ -676,56 +740,6 @@ class RoleHooksContractTest(unittest.IsolatedAsyncioTestCase):
         calls.clear()
         await run_phases()
         self.assertEqual(calls, [])
-
-
-class _RoleToolProvider:
-    """先请求工具，再返回最终台词的 provider。"""
-
-    def __init__(self, tool_name: str = "ping") -> None:
-        """保存两次模型请求与首轮工具名。"""
-        self.requests: list[LLMRequest] = []
-        self.tool_name = tool_name
-
-    async def complete(self, request: LLMRequest) -> LLMResponse:
-        """第一轮返回原生工具调用，第二轮返回台词。"""
-        self.requests.append(request)
-        if len(self.requests) == 1:
-            return LLMResponse(
-                text="",
-                tool_calls=[ToolCall("call:1", self.tool_name, {})],
-            )
-        return LLMResponse(text='{"say": "done", "actions": []}')
-
-
-class _RoleTurnHost(AgentTurnHost):
-    """RoleAgent 需要的最小回合宿主。"""
-
-    def __init__(self, token: TurnToken) -> None:
-        """保存当前令牌与相位。"""
-        self._token = token
-        self._phase = TurnPhase.IDLE
-
-    @property
-    def phase(self) -> TurnPhase:
-        """观测相位。"""
-        return self._phase
-
-    @property
-    def current_token(self) -> TurnToken:
-        """当前令牌。"""
-        return self._token
-
-    def advance_phase(self, phase: TurnPhase) -> None:
-        """更新观测相位。"""
-        self._phase = phase
-
-    def raise_if_aborted(self) -> None:
-        """测试宿主不中止。"""
-        return None
-
-    def raise_if_token_invalid(self, token: TurnToken) -> None:
-        """测试宿主不淘汰令牌。"""
-        return None
 
 
 class _FailOnCommitStore:
@@ -1065,6 +1079,35 @@ class ContextOrderTest(unittest.TestCase):
             [block.source for block in build.blocks],
             ["five", "ten", "default", "history", "state"],
         )
+
+    def test_contributors_share_one_trigger_snapshot(self):
+        """同一次构建只复制一份 trigger，来源按只读快照共享。"""
+        seen = []
+
+        class _Spy:
+            """记录收到的 trigger 身份。"""
+
+            tier = StabilityTier.VOLATILE
+            order = 0
+            trust = TrustLevel.SYSTEM
+
+            def __init__(self, source):
+                """保存来源名。"""
+                self.source = source
+
+            def render(self, role, trigger):
+                """记录 trigger 对象身份。"""
+                seen.append(id(trigger))
+                return []
+
+        builder = ContextBuilder()
+        builder.register(_Spy("a"))
+        builder.register(_Spy("b"))
+        trigger = {"text": "当前"}
+        builder.build(self._Role(), trigger)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(trigger, {"text": "当前"})
 
     def test_trusted_sources_are_marked_and_system_stays_clean(self):
         """非 SYSTEM 来源加数据边界，SYSTEM 来源保持原内容。"""
@@ -1766,17 +1809,6 @@ class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
     async def test_token_budget_truncates_old_rounds_and_keeps_latest(self):
         """token 预算触发时保留最近完整轮，静态层与 trigger 不变。"""
 
-        class _CharCounter:
-            """按字符计数的确定性替身。"""
-
-            def estimate(self, text):
-                """返回字符数。"""
-                return len(text)
-
-            def estimate_messages(self, messages):
-                """返回消息字符数合计。"""
-                return sum(len(message.content) for message in messages)
-
         build = AssembledContext(
             [
                 ContextBlock(
@@ -1813,17 +1845,6 @@ class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_token_compactor_summary_and_fallback(self):
         """token 预算下自定义压缩器可产出摘要；超预算输出回退整轮截断。"""
-
-        class _CharCounter:
-            """按字符计数的确定性替身。"""
-
-            def estimate(self, text):
-                """返回字符数。"""
-                return len(text)
-
-            def estimate_messages(self, messages):
-                """返回消息字符数合计。"""
-                return sum(len(message.content) for message in messages)
 
         def build():
             """构造带新旧两轮历史的上下文。"""
@@ -1900,17 +1921,6 @@ class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_llm_summary_compactor_keeps_recent_and_updates_cache(self):
         """LLM 摘要保留最新轮，旧前缀命中后只摘要新增轮次。"""
-
-        class _CharCounter:
-            """按字符计数的确定性替身。"""
-
-            def estimate(self, text):
-                """返回字符数。"""
-                return len(text)
-
-            def estimate_messages(self, messages):
-                """返回消息字符数合计。"""
-                return sum(len(message.content) for message in messages)
 
         class _Provider:
             """记录请求并返回递增摘要。"""
@@ -1994,17 +2004,6 @@ class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_llm_summary_compactor_falls_back_on_failure(self):
         """摘要 provider 失败时回退整轮截断，不抛出压缩错误。"""
-
-        class _CharCounter:
-            """按字符计数的确定性替身。"""
-
-            def estimate(self, text):
-                """返回字符数。"""
-                return len(text)
-
-            def estimate_messages(self, messages):
-                """返回消息字符数合计。"""
-                return sum(len(message.content) for message in messages)
 
         class _Provider:
             """始终失败的 provider。"""
@@ -2187,17 +2186,6 @@ class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
                     text="old summary" if len(self.calls) == 1 else "merged"
                 )
 
-        class _CharCounter:
-            """按字符估算。"""
-
-            def estimate(self, text):
-                """字符数。"""
-                return len(text)
-
-            def estimate_messages(self, messages):
-                """消息总字符数。"""
-                return sum(len(message.content) for message in messages)
-
         provider = _Provider()
         compactor = LLMSummaryCompactor(
             provider, model="summary", max_summary_tokens=20
@@ -2248,56 +2236,47 @@ class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
             ["latest-2", "ok-2"],
         )
 
-    async def test_non_history_over_budget_is_rejected_before_compaction(self):
-        """非历史上下文超预算时直接失败，不把其它层交给压缩策略。"""
-        called = []
+    async def test_non_history_over_budget_is_rejected_with_or_without_history(
+        self,
+    ):
+        """非历史层超预算时直接失败；有历史时也不把其它层交给压缩策略。"""
+        for has_history in (True, False):
+            with self.subTest(has_history=has_history):
+                called = []
 
-        def compact(request):
-            """记录不应发生的调用。"""
-            called.append(request)
-            return request.history
+                def compact(request):
+                    """记录不应发生的调用。"""
+                    called.append(request)
+                    return request.history
 
-        build = AssembledContext(
-            [
-                ContextBlock(
-                    "instructions",
-                    StabilityTier.STATIC,
-                    (Message("system", "系统"),),
-                ),
-                ContextBlock(
-                    "history",
-                    StabilityTier.APPEND_ONLY,
-                    (Message("user", "历史"),),
-                ),
-            ],
-            trigger=(Message("user", "当前"),),
-        )
-        with self.assertRaises(ContextCompactionError):
-            await ContextBuilder(compactor=compact).compact(
-                build,
-                max_prompt_chars=2,
-                options={},
-            )
-        self.assertEqual(called, [])
-
-    async def test_no_history_still_checks_non_history_budget(self):
-        """没有可压缩历史时，非历史层超预算也直接失败。"""
-        build = AssembledContext(
-            [
-                ContextBlock(
-                    "instructions",
-                    StabilityTier.STATIC,
-                    (Message("system", "系统"),),
+                blocks = [
+                    ContextBlock(
+                        "instructions",
+                        StabilityTier.STATIC,
+                        (Message("system", "系统"),),
+                    )
+                ]
+                if has_history:
+                    blocks.append(
+                        ContextBlock(
+                            "history",
+                            StabilityTier.APPEND_ONLY,
+                            (Message("user", "历史"),),
+                        )
+                    )
+                build = AssembledContext(
+                    blocks, trigger=(Message("user", "当前"),)
                 )
-            ],
-            trigger=(Message("user", "当前"),),
-        )
-        with self.assertRaises(ContextCompactionError):
-            await ContextBuilder(compactor=compact_characters).compact(
-                build,
-                max_prompt_chars=2,
-                options={},
-            )
+                with self.assertRaises(ContextCompactionError):
+                    await ContextBuilder(
+                        compactor=compact if has_history else compact_characters
+                    ).compact(
+                        build,
+                        max_prompt_chars=2,
+                        options={},
+                    )
+                if has_history:
+                    self.assertEqual(called, [])
 
     async def test_multiple_history_blocks_are_rejected(self):
         """上下文中只能有一个 APPEND_ONLY 历史块。"""
@@ -2569,3 +2548,96 @@ class JsonRecordStoreTest(unittest.TestCase):
             self.assertEqual(records[0].data["entry"]["source_id"], "y")
             self.assertEqual(records[0].data["entry"]["meta"], {"zone": "square"})
             self.assertEqual([record.seq for record in records], [1, 2])
+
+    def test_uncommitted_tail_is_rolled_back_to_marker(self):
+        """崩溃时已写入但未更新提交标记的尾部批次在重开时被回卷。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.jsonl"
+            store = JsonRecordStore(path)
+            store.append_many([("a", {"v": 1}), ("b", {"v": 2})])
+            committed_size = path.stat().st_size
+            with path.open("ab") as handle:
+                handle.write(
+                    json.dumps(
+                        {"seq": 3, "kind": "x", "data": {"v": 3}}
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                handle.flush()
+            self.assertGreater(path.stat().st_size, committed_size)
+            reopened = JsonRecordStore(path)
+            self.assertEqual(
+                [record.seq for record in reopened.read()], [1, 2]
+            )
+            self.assertEqual(path.stat().st_size, committed_size)
+            appended = reopened.append("c", {"v": 4})
+            self.assertEqual(appended.seq, 3)
+            self.assertEqual(
+                [record.data["v"] for record in reopened.read()], [1, 2, 4]
+            )
+
+
+class SqliteRecordStoreTest(unittest.TestCase):
+    """SQLite 后端的批次事务、WAL 设置与读取语义。"""
+
+    def test_roundtrip_filters_reopen_and_clear(self):
+        """追加、过滤、限额、重开与清空保持连续序号。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.sqlite3"
+            store = SqliteRecordStore(path)
+            store.append_many(
+                [("a", {"v": 1}), ("b", {"v": 2}), ("a", {"v": 3})]
+            )
+            self.assertEqual(
+                [record.data["v"] for record in store.read(kind="a")],
+                [1, 3],
+            )
+            self.assertEqual(
+                [record.seq for record in store.read(after_seq=1, limit=1)],
+                [2],
+            )
+            store.close()
+            reopened = SqliteRecordStore(path)
+            self.assertEqual(
+                [record.data["v"] for record in reopened.read()], [1, 2, 3]
+            )
+            self.assertEqual(reopened.latest_seq, 3)
+            reopened.clear()
+            self.assertEqual(reopened.read(), [])
+            self.assertEqual(reopened.append("x", {"v": 4}).seq, 1)
+            reopened.close()
+
+    def test_failed_batch_rolls_back_without_gap(self):
+        """批次中途失败时整批回滚，后续序号不跳号。"""
+        with tempfile.TemporaryDirectory() as directory:
+            store = SqliteRecordStore(Path(directory) / "records.sqlite3")
+            store.append("ok", {"v": 1})
+            connection = store._connection
+            self.assertIsNotNone(connection)
+            connection.execute(
+                "CREATE TRIGGER reject_boom BEFORE INSERT ON records "
+                "WHEN NEW.kind = 'boom' BEGIN "
+                "SELECT RAISE(ABORT, 'boom'); END"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.append_many(
+                    [("ok", {"v": 2}), ("boom", {"v": 3}), ("ok", {"v": 4})]
+                )
+            self.assertEqual(
+                [record.data["v"] for record in store.read()], [1]
+            )
+            self.assertEqual(store.append("ok", {"v": 5}).seq, 2)
+            store.close()
+
+    def test_wal_mode_and_close_are_explicit(self):
+        """数据库使用 WAL，关闭后拒绝继续读写且重复关闭幂等。"""
+        with tempfile.TemporaryDirectory() as directory:
+            store = SqliteRecordStore(Path(directory) / "records.sqlite3")
+            connection = store._connection
+            self.assertIsNotNone(connection)
+            mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+            self.assertEqual(mode, "wal")
+            store.close()
+            store.close()
+            with self.assertRaises(RuntimeError):
+                store.append("x", {"v": 1})

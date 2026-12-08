@@ -14,7 +14,11 @@ from typing import Any
 
 from conversation.graph.subgraph import GraphScope
 from conversation.role.protocols import StoreProtocol
-from conversation.role.types import HistoryEntry, Record, to_jsonable
+from conversation.role.types import (
+    Record,
+    is_assistant_speech,
+    to_jsonable,
+)
 from conversation.turn_events import HistoryCommitted, ResponseParsed
 from conversation.types import EventStream
 
@@ -33,22 +37,6 @@ def action_data(action: Any) -> dict:
     return {"type": type(action).__name__, "value": repr(action)}
 
 
-def _history_entries(event: HistoryCommitted) -> list[HistoryEntry]:
-    """按更新顺序展开已提交补丁中的历史条目。"""
-    entries: list[HistoryEntry] = []
-    for update in event.patch.updates:
-        if update.field != "history":
-            continue
-        value = update.value
-        if isinstance(value, HistoryEntry):
-            entries.append(value)
-        elif isinstance(value, (list, tuple)):
-            entries.extend(
-                entry for entry in value if isinstance(entry, HistoryEntry)
-            )
-    return entries
-
-
 def build_act(
     scope: MeetingScope,
     event: HistoryCommitted,
@@ -61,10 +49,8 @@ def build_act(
     """
     lines = [
         entry.text
-        for entry in _history_entries(event)
-        if entry.lane == "assistant"
-        and entry.kind in {"speech", "dialogue"}
-        and entry.text
+        for entry in event.patch.history_entries()
+        if is_assistant_speech(entry) and entry.text
     ]
     say = "\n".join(lines) if lines else None
     kind = "speech" if say is not None else "action" if actions else "silence"

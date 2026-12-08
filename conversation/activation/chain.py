@@ -23,8 +23,8 @@ log = logging.getLogger(__name__)
 class GateChain:
     """按注册快照执行 fail-closed 闸门链，聚合激活决策与原因。
 
-    否决优先于更强强度，其次保持普通激活；策略必须返回 ActivationDecision，
-    非法返回值与异常都视为否决。当前发行不受退订或新增注册影响。
+    否决优先于普通放行；策略必须返回 ActivationDecision，非法返回值与异常
+    都视为否决。当前发行不受退订或新增注册影响。
     """
 
     def __init__(self) -> None:
@@ -48,7 +48,7 @@ class GateChain:
         return unregister
 
     async def gate(self, payload: ActivationContext) -> ActivationDecision:
-        """依次询问策略；否决优先，其次取更强强度，默认放行。
+        """依次询问策略；否决优先，否则保留带原因的一方。
 
         使用注册快照避免回调修改链影响当前发行；任一异常或非 ActivationDecision
         返回值立即 fail-closed，其余策略不再有机会把否决结果翻成放行。

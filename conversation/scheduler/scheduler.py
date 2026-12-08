@@ -38,11 +38,10 @@ TicketExecutor = Callable[[AdmissionTicket], Awaitable["TurnResult | None"]]
 class QueueFullError(RuntimeError):
     """排队票超过上限时由调度器抛出，调用方负责记录丢弃事实。"""
 
-    def __init__(self, reason: str, limit: int | None = None) -> None:
-        """保存稳定原因与上限，供上层记录和观测。"""
+    def __init__(self, reason: str) -> None:
+        """保存稳定原因，供上层记录和观测。"""
         super().__init__(reason)
         self.reason = reason
-        self.limit = limit
 
 
 @dataclass
@@ -96,8 +95,20 @@ class Scheduler:
         )
         self._capacity = asyncio.Event()
         self._capacity.set()
+        self._state_event = asyncio.Event()
         self._queue_dropped = 0
         self._closed = False
+
+    @property
+    def state_event(self) -> asyncio.Event:
+        """队列/在途状态变化的等待事件；等待方应在检查谓词前捕获当前事件。"""
+        return self._state_event
+
+    def _notify_state(self) -> None:
+        """唤醒等待调度状态变化的协程；每次通知换一个新事件避免丢唤醒。"""
+        event = self._state_event
+        self._state_event = asyncio.Event()
+        event.set()
 
     # -- 规则 ------------------------------------------------------------
     def set_base_rule(self, rule: SchedulerRule | None) -> None:
@@ -192,6 +203,7 @@ class Scheduler:
         )
         self._queue.append(entry)
         self._refresh_capacity()
+        self._notify_state()
         try:
             await self._events.emit(
                 TicketQueued(ticket.role_id, ticket.ticket_id)
@@ -203,6 +215,7 @@ class Scheduler:
                 self._queue.remove(entry)
                 entry.cancelled = True
             self._refresh_capacity()
+            self._notify_state()
             if not entry.future.done():
                 entry.future.set_result(None)
             raise
@@ -225,10 +238,10 @@ class Scheduler:
             return
         if self._queue_policy == "discard":
             self._queue_dropped += 1
-            raise QueueFullError("queue_full", limit)
+            raise QueueFullError("queue_full")
         while self._queued_count() >= limit:
             if self._closed:
-                raise QueueFullError("scheduler_closed", limit)
+                raise QueueFullError("scheduler_closed")
             self._capacity.clear()
             if self._queued_count() < limit:
                 break
@@ -241,14 +254,15 @@ class Scheduler:
                     )
             except asyncio.TimeoutError as exc:
                 self._queue_dropped += 1
-                raise QueueFullError("queue_timeout", limit) from exc
+                raise QueueFullError("queue_timeout") from exc
         if self._closed:
-            raise QueueFullError("scheduler_closed", limit)
+            raise QueueFullError("scheduler_closed")
 
     def _try_dispatch(self) -> None:
         """在有空槽时派发第一个就绪票；持留的跳过。"""
         if self._closed:
             return
+        dispatched = False
         while len(self._inflight) < self._limit:
             entry = self._pick_ready()
             if entry is None:
@@ -260,6 +274,9 @@ class Scheduler:
             task = asyncio.create_task(self._run(entry))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
+            dispatched = True
+        if dispatched:
+            self._notify_state()
 
     def _pick_ready(self) -> _QueuedTicket | None:
         """按规则顺序取第一个就绪且未撤销的票；规则故障安全降级。"""
@@ -304,11 +321,6 @@ class Scheduler:
             result = await entry.executor(entry.ticket)
         except TurnAbortedError as exc:
             await self._abort(entry.ticket, exc)
-        except asyncio.CancelledError:
-            if entry.cancelled:
-                result = None
-            else:
-                raise
         except Exception:
             log.exception("[%s] 取餐票执行异常", entry.ticket.role_id)
             await self._abort(
@@ -319,6 +331,7 @@ class Scheduler:
             self._inflight.discard(ticket_id)
             if not entry.future.done():
                 entry.future.set_result(result)
+            self._notify_state()
             self._try_dispatch()
 
     async def _abort(
@@ -349,6 +362,7 @@ class Scheduler:
                 entry.future.set_result(None)
         if entries:
             self._refresh_capacity()
+            self._notify_state()
 
     def cancel_queued(self, role_id: str) -> list[str]:
         """撤回角色全部排队票（不涉及活跃 Turn）；返回被撤销票号。"""
@@ -371,6 +385,26 @@ class Scheduler:
             for e in self._queue
             if e.ticket.role_id == role_id and not e.cancelled
         ]
+
+    def is_held(self, ticket_id: str) -> bool:
+        """票仍在队列且未被当前 READY 规则放行。
+
+        尚在发票与入队之间、已叫号或已撤销的票返回 False，调用方应按
+        "尚未收敛"处理；规则异常时按持留处理，与调度器的 fail-safe 一致。
+        """
+        for entry in self._queue:
+            if entry.ticket.ticket_id != ticket_id or entry.cancelled:
+                continue
+            try:
+                return not self._rule.is_ready(entry.ticket)
+            except Exception:
+                return True
+        return False
+
+    @property
+    def inflight_count(self) -> int:
+        """当前占槽执行中的票数；READY 规则只需计数，不必复制快照。"""
+        return len(self._inflight)
 
     @property
     def idle(self) -> bool:

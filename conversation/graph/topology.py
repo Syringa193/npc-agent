@@ -32,10 +32,6 @@ class GraphTopology:
         """移除一个在场角色。"""
         self._members.discard(role_id)
 
-    def has_member(self, role_id: str) -> bool:
-        """判断角色是否在场。"""
-        return role_id in self._members
-
     def members(self) -> tuple[str, ...]:
         """返回排序后的在场角色 id。"""
         return tuple(sorted(self._members))

@@ -1,10 +1,10 @@
-"""角色记录与侧车检查点的 10k 轮基准。
+"""角色记录与检查点的 10k 轮基准。
 
 运行方式：
     python -m tests.benchmarks.bench_records
-    python -m tests.benchmarks.bench_records --rounds 10000 --checkpoint-interval 200
+    python -m tests.benchmarks.bench_records --rounds 10000 --backend sqlite
 
-脚本只使用公开的 RoleStore 与 JsonRecordStore，不写入仓库目录；输出 JSON
+脚本只使用公开的 RoleStore 与记录存储实现，不写入仓库目录；输出 JSON
 供人工比较 append、checkpoint 与重新打开的成本。
 """
 
@@ -17,7 +17,10 @@ import tempfile
 import time
 from pathlib import Path
 
-from conversation.role.store.record_store import JsonRecordStore
+from conversation.role.store.record_store import (
+    JsonRecordStore,
+    SqliteRecordStore,
+)
 from conversation.role.store.role_store import RoleStore
 from conversation.role.types import HistoryEntry, RoleCard
 
@@ -31,12 +34,19 @@ def _percentile(values: list[float], ratio: float) -> float:
     return ordered[index]
 
 
-def run_benchmark(rounds: int, checkpoint_interval: int) -> dict:
+def run_benchmark(
+    rounds: int, checkpoint_interval: int, backend: str = "json"
+) -> dict:
     """跑一轮追加/检查点/重开基准并返回指标。"""
     card = RoleCard("bench", "基准角色", "基准设定")
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        records = JsonRecordStore(root / "records.jsonl")
+        if backend == "sqlite":
+            records = SqliteRecordStore(root / "records.sqlite3")
+            record_path = root / "records.sqlite3"
+        else:
+            records = JsonRecordStore(root / "records.jsonl")
+            record_path = root / "records.jsonl"
         checkpoints = root / "role-checkpoints"
         store = RoleStore(
             records,
@@ -89,9 +99,18 @@ def run_benchmark(rounds: int, checkpoint_interval: int) -> dict:
             last_seq=last_seq,
         )
         final_checkpoint_ms = (time.perf_counter() - started) * 1000
+        checkpoint_frames = sum(
+            len(path.read_text(encoding="utf-8").splitlines())
+            for path in checkpoints.glob("*.ckpt.jsonl")
+        )
 
+        reopened_records = (
+            SqliteRecordStore(record_path)
+            if backend == "sqlite"
+            else JsonRecordStore(record_path)
+        )
         reopened = RoleStore(
-            records,
+            reopened_records,
             checkpoint_interval=checkpoint_interval,
             checkpoint_dir=checkpoints,
         )
@@ -102,13 +121,17 @@ def run_benchmark(rounds: int, checkpoint_interval: int) -> dict:
         open_ms = (time.perf_counter() - started) * 1000
         sidecar_bytes = sum(
             path.stat().st_size
-            for path in checkpoints.glob("*.ckpt.json")
+            for path in checkpoints.glob("*.ckpt.jsonl")
         )
+        _close(records)
+        _close(reopened_records)
         return {
+            "backend": backend,
             "rounds": rounds,
             "checkpoint_interval": checkpoint_interval,
-            "record_bytes": (root / "records.jsonl").stat().st_size,
+            "record_bytes": record_path.stat().st_size,
             "sidecar_bytes": sidecar_bytes,
+            "checkpoint_frames": checkpoint_frames,
             "append_p50_ms": statistics.median(append_times),
             "append_p95_ms": _percentile(append_times, 0.95),
             "checkpoint_writes": checkpoint_writes,
@@ -121,17 +144,38 @@ def run_benchmark(rounds: int, checkpoint_interval: int) -> dict:
         }
 
 
+def _close(store: object) -> None:
+    """关闭可选存储连接。"""
+    close = getattr(store, "close", None)
+    if callable(close):
+        close()
+
+
 def main() -> None:
     """解析参数并打印基准结果。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--rounds", type=int, default=10000)
     parser.add_argument("--checkpoint-interval", type=int, default=200)
+    parser.add_argument(
+        "--backend", choices=("json", "sqlite", "both"), default="both"
+    )
     args = parser.parse_args()
+    backends = (
+        ("json", "sqlite") if args.backend == "both" else (args.backend,)
+    )
+    result = {
+        backend: run_benchmark(
+            max(1, args.rounds),
+            max(1, args.checkpoint_interval),
+            backend,
+        )
+        for backend in backends
+    }
     print(
         json.dumps(
-            run_benchmark(
-                max(1, args.rounds), max(1, args.checkpoint_interval)
-            ),
+            result[backends[0]]
+            if len(backends) == 1
+            else result,
             ensure_ascii=False,
             indent=2,
         )

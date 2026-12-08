@@ -8,15 +8,36 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
+from functools import lru_cache
 
 from conversation.role.types import Message
 
 _CJK_START = 0x2E80
 _CJK_END = 0x9FFF
-_EMOJI_RANGES = (
-    (0x1F300, 0x1FAFF),
-    (0x2600, 0x27BF),
-)
+_EMOJI_START = 0x1F300
+_EMOJI_END = 0x1FAFF
+_SYMBOL_START = 0x2600
+_SYMBOL_END = 0x27BF
+
+
+@lru_cache(maxsize=256)
+def _class_counts(text: str) -> tuple[int, int, int]:
+    """统计 CJK、emoji 与其它字符数量；同一文本在多次构建间复用。"""
+    cjk = 0
+    emoji = 0
+    other = 0
+    for char in text:
+        code = ord(char)
+        if (
+            _EMOJI_START <= code <= _EMOJI_END
+            or _SYMBOL_START <= code <= _SYMBOL_END
+        ):
+            emoji += 1
+        elif _CJK_START <= code <= _CJK_END:
+            cjk += 1
+        else:
+            other += 1
+    return cjk, emoji, other
 
 
 class HeuristicTokenCounter:
@@ -38,15 +59,8 @@ class HeuristicTokenCounter:
         """估算一段文本的 token 数，至少为 1。"""
         if not text:
             return 0
-        total = 0.0
-        for char in text:
-            code = ord(char)
-            if any(start <= code <= end for start, end in _EMOJI_RANGES):
-                total += self._emoji
-            elif _CJK_START <= code <= _CJK_END:
-                total += self._cjk
-            else:
-                total += self._other
+        cjk, emoji, other = _class_counts(text)
+        total = cjk * self._cjk + emoji * self._emoji + other * self._other
         return max(1, int(math.ceil(total)))
 
     def estimate_messages(self, messages: Iterable[Message]) -> int:

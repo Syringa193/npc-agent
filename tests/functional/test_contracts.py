@@ -46,7 +46,6 @@ from conversation.types import (
     Activation,
     ActivationContext,
     ActivationDecision,
-    ActivationStrength,
     Effect,
     EffectResult,
     merge_activation_decision,
@@ -121,7 +120,24 @@ class InputAdapterTest(unittest.TestCase):
         self.assertEqual(event.kind, "perceive")
         self.assertEqual(event.message_role, "user")
         self.assertEqual(event.activation, Activation.FORCE)
+        self.assertFalse(event.preempt)
         self.assertEqual(event.data, payload)
+        self.assertTrue(
+            direct_event("a", payload, preempt=True).preempt
+        )
+
+    def test_broadcast_forwards_preempt_and_rejects_auto_preempt(self):
+        """广播透传 FORCE+preempt；AUTO+preempt 在构造 Effect 时 fail-fast。"""
+        adapter = BroadcastAdapter(lambda event: ["a"])
+        effect = adapter.adapt(
+            EngineEvent(activation=Activation.FORCE, preempt=True)
+        )[0]
+        self.assertIs(effect.activation, Activation.FORCE)
+        self.assertTrue(effect.preempt)
+        with self.assertRaises(ValueError):
+            adapter.adapt(
+                EngineEvent(activation=Activation.AUTO, preempt=True)
+            )
 
     def test_broadcast_expands_and_excludes_source(self):
         """广播按 resolver 展开；exclude_source 跳过发起者；载荷透传。"""
@@ -316,31 +332,28 @@ class ActivationDecisionTest(unittest.IsolatedAsyncioTestCase):
             role=RoleView(make_card("x"), {}, 0),
         )
 
-    def test_strength_is_typed(self):
-        """强度是固定枚举；激活结论与原因仍做类型校验。"""
-        decision = ActivationDecision(
-            True, strength=ActivationStrength.QUEUED, reason="urgent"
-        )
+    def test_decision_is_typed(self):
+        """激活结论与原因做类型校验，不再携带强度。"""
+        decision = ActivationDecision(True, reason="urgent")
         self.assertTrue(decision.activate)
-        self.assertIs(decision.strength, ActivationStrength.QUEUED)
+        self.assertEqual(decision.reason, "urgent")
         with self.assertRaises(TypeError):
             ActivationDecision(1)
         with self.assertRaises(TypeError):
-            ActivationDecision(True, strength="queued")
+            ActivationDecision(True, reason=1)
 
-    def test_merge_keeps_deny_and_strongest_strength(self):
-        """链聚合中否决优先，其次取更强强度，普通允许不覆盖已提升的结论。"""
+    def test_merge_keeps_deny_and_prefers_reason(self):
+        """链聚合中否决优先；允许时保留带原因的一方。"""
+        bare = ActivationDecision(True)
         allow = ActivationDecision(True, reason="allow")
-        queued = ActivationDecision(
-            True, strength=ActivationStrength.QUEUED, reason="urgent"
-        )
         deny = ActivationDecision(False, reason="deny")
-        self.assertIs(merge_activation_decision(allow, queued), queued)
-        self.assertIs(merge_activation_decision(queued, allow), queued)
-        self.assertIs(merge_activation_decision(queued, deny), deny)
+        self.assertIs(merge_activation_decision(bare, allow), allow)
+        self.assertIs(merge_activation_decision(allow, bare), allow)
+        self.assertIs(merge_activation_decision(allow, deny), deny)
+        self.assertIs(merge_activation_decision(deny, allow), deny)
 
     async def test_threshold_maps_scores_to_fixed_decision(self):
-        """阈值策略对外只返回激活结论与强度，不暴露分数。"""
+        """阈值策略对外只返回激活结论与原因，不暴露分数。"""
         context = self._context()
         below = await threshold_activation(
             lambda _: 0.2,
@@ -348,7 +361,6 @@ class ActivationDecisionTest(unittest.IsolatedAsyncioTestCase):
             activate_threshold=0.6,
         )(context)
         self.assertFalse(below.activate)
-        self.assertIs(below.strength, ActivationStrength.DEFER)
 
         above = await threshold_activation(
             lambda _: 0.4,
@@ -356,25 +368,30 @@ class ActivationDecisionTest(unittest.IsolatedAsyncioTestCase):
             activate_threshold=0.6,
         )(context)
         self.assertTrue(above.activate)
-        self.assertIs(above.strength, ActivationStrength.DEFER)
-
-        queued = await threshold_activation(
-            lambda _: 0.6,
-            lambda _: ActivationScore(0.4, "urgent"),
-            activate_threshold=0.6,
-            queued_threshold=1.0,
-        )(context)
-        self.assertTrue(queued.activate)
-        self.assertIs(queued.strength, ActivationStrength.QUEUED)
 
     def test_threshold_configuration_is_validated(self):
-        """排队阈值不能低于激活阈值，评分值必须是有限数字。"""
-        with self.assertRaises(ValueError):
-            threshold_activation(activate_threshold=0.8, queued_threshold=0.5)
+        """评分值必须是有限数字；非法配置直接拒绝。"""
         with self.assertRaises(TypeError):
             ActivationScore(True)
         with self.assertRaises(ValueError):
             ActivationScore(float("nan"))
+        with self.assertRaises(TypeError):
+            threshold_activation(activate_threshold="0.5")
+        with self.assertRaises(TypeError):
+            threshold_activation(queued_threshold=0.9)
+
+    def test_effect_preempt_requires_force(self):
+        """抢占修饰只属于 FORCE，不能与 AUTO/NEVER 组合。"""
+        with self.assertRaises(ValueError):
+            Effect("a", "b", "perceive", activation=Activation.AUTO, preempt=True)
+        with self.assertRaises(ValueError):
+            Effect("a", "b", "perceive", activation=Activation.NEVER, preempt=True)
+        with self.assertRaises(TypeError):
+            Effect("a", "b", "perceive", activation=Activation.FORCE, preempt=1)
+        effect = Effect(
+            "a", "b", "perceive", activation=Activation.FORCE, preempt=True
+        )
+        self.assertTrue(effect.preempt)
 
 
 class ResponseSchemaTest(unittest.TestCase):
@@ -535,7 +552,6 @@ class HookBusTest(unittest.IsolatedAsyncioTestCase):
         await bus.observe("event", None)
         self.assertEqual(calls, ["first", "late"])
 
-
 class RedactionTest(unittest.TestCase):
     """敏感字段与已知秘密值的递归脱敏。"""
 
@@ -647,8 +663,8 @@ class RecordContractTest(unittest.TestCase):
                 "kind": "perceive",
                 "data": {"text": "hi"},
                 "message_role": "user",
-                "activation": Activation.AUTO.value,
-                "strength": ActivationStrength.QUEUED.value,
+                "activation": Activation.FORCE.value,
+                "preempt": True,
                 "reason": "",
                 "meta": {"trace_id": "tr"},
                 "idempotency_key": "k1",
@@ -660,7 +676,8 @@ class RecordContractTest(unittest.TestCase):
         self.assertIsNotNone(rebuilt)
         self.assertEqual(rebuilt.target_id, "b")
         self.assertEqual(rebuilt.data["text"], "hi")
-        self.assertIs(rebuilt.strength, ActivationStrength.QUEUED)
+        self.assertIs(rebuilt.activation, Activation.FORCE)
+        self.assertTrue(rebuilt.preempt)
         receipt = Record(2, "effect_receipt", {
             "idempotency_key": "k1", "accepted": True, "reason": "",
         })
@@ -684,7 +701,7 @@ class RecordContractTest(unittest.TestCase):
         records = [
             Record(1, "turn_started", {
                 "role_id": "a", "turn_id": "t1", "trigger": {},
-                "observation_seq": 0, "strength": "defer", "meta": {},
+                "observation_seq": 0, "required": False, "meta": {},
             }),
             Record(2, "role_patch_committed", {
                 "role_id": "a", "turn_id": "t1", "step": 0,
@@ -705,11 +722,12 @@ class RecordContractTest(unittest.TestCase):
         """activation_pending 恢复为未完成意图，cleared 后消失。"""
         pending = Record(1, "activation_pending", {
             "role_id": "a", "trigger": {}, "observation_seq": 5,
-            "required": True, "strength": "queued", "meta": {},
+            "required": True, "meta": {},
         })
         turns = incomplete_turns(project_turn_ledger([pending]))
         self.assertEqual(len(turns), 1)
         self.assertEqual(turns[0].status, "pending")
+        self.assertTrue(turns[0].required)
         cleared = Record(2, "activation_pending_cleared", {
             "role_id": "a", "reason": "released",
         })

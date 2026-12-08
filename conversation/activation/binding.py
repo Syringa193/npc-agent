@@ -1,7 +1,7 @@
 """激活绑定：全局硬闸门、默认策略与角色级策略的唯一所有者。
 
-ActivationBindings 负责注册、覆盖、回退与最终裁决；RoleActivation 是交给单
-个 RoleRuntime 的稳定入口，只把上下文转交给绑定账本。激活语义不进入 runtime。
+ActivationBindings 负责注册、覆盖、回退与最终裁决；RoleRuntime 直接持有绑定
+账本并以角色 id 裁决，不再经过逐角色包装对象。激活语义不进入 runtime。
 """
 
 from __future__ import annotations
@@ -18,25 +18,6 @@ from conversation.types import (
 from .chain import GateChain
 
 
-class RoleActivation:
-    """单个角色的激活入口；绑定关系与裁决由 ActivationBindings 解释。"""
-
-    __slots__ = ("role_id", "_bindings")
-
-    def __init__(self, role_id: str, bindings: "ActivationBindings") -> None:
-        """绑定角色 id 与共享的激活账本。"""
-        self.role_id = role_id
-        self._bindings = bindings
-
-    async def decide(self, context: ActivationContext) -> ActivationDecision:
-        """按当前绑定裁决一次激活。"""
-        return await self._bindings.decide(self.role_id, context)
-
-    async def gate(self, context: ActivationContext) -> ActivationDecision:
-        """只执行全局硬闸门，不执行角色级策略。"""
-        return await self._bindings.gate(context)
-
-
 class ActivationBindings:
     """全局/默认/角色级激活策略的注册账本与裁决入口。
 
@@ -51,12 +32,6 @@ class ActivationBindings:
         self._role_strategies: dict[str, ActivationStrategy] = {}
         self._role_gates: dict[str, GateChain] = {}
         self._closed = False
-
-    def for_role(self, role_id: str) -> RoleActivation:
-        """返回绑定到角色的稳定激活入口。"""
-        if not isinstance(role_id, str) or not role_id:
-            raise ValueError("role_id 必须是非空字符串")
-        return RoleActivation(role_id, self)
 
     def register_global_policy(
         self, policy: ActivationStrategy
@@ -171,4 +146,4 @@ class ActivationBindings:
         return len(self._role_strategies)
 
 
-__all__ = ["ActivationBindings", "RoleActivation"]
+__all__ = ["ActivationBindings"]

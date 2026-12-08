@@ -26,7 +26,7 @@ class SerialRule:
 
     def is_ready(self, ticket: "AdmissionTicket") -> bool:
         """没有在途回合时放行。"""
-        return not self._view.snapshot().get("inflight")
+        return self._view.inflight_count == 0
 
 
 __all__ = ["SerialRule"]

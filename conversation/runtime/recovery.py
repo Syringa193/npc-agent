@@ -23,7 +23,6 @@ from conversation.role.store.json_file import atomic_write_json, read_json
 from conversation.role.types import Record
 from conversation.types import (
     Activation,
-    ActivationStrength,
     Effect,
     IncompleteAction,
     IncompleteEffect,
@@ -33,7 +32,7 @@ from conversation.types import (
 
 TERMINAL_KINDS = frozenset({"turn_completed", "turn_aborted", "turn_recovered"})
 TURN_LEDGER_SNAPSHOT = "turn_ledger_snapshot"
-RECOVERY_CACHE_VERSION = 5
+RECOVERY_CACHE_VERSION = 6
 
 log = logging.getLogger(__name__)
 
@@ -171,6 +170,7 @@ def save_recovery_cache(path: str | Path, cache: RecoveryCache) -> None:
             "restart_intents": copy.deepcopy(cache.restart_intents),
             "anchor": copy.deepcopy(cache.anchor),
         },
+        compact=True,
     )
 
 
@@ -263,18 +263,15 @@ def fold_restart_intents(
                 data.get("action") == RecoveryAction.REPAIR_AND_RESTART.value
                 and isinstance(data.get("trigger"), dict)
             ):
+                trigger_data = data["trigger"]
                 intents[role_id] = {
                     "role_id": role_id,
                     "turn_id": str(data.get("turn_id", "")),
-                    "trigger": dict(data["trigger"]),
+                    "trigger": dict(trigger_data),
                     "observation_seq": _non_negative_int(
                         data.get("observation_seq")
                     ),
-                    "strength": str(
-                        data.get(
-                            "strength", ActivationStrength.DEFER.value
-                        )
-                    ),
+                    "required": _required(data),
                 }
         elif record.kind in {"turn_ticket", "turn_started"}:
             intent = intents.get(role_id)
@@ -289,29 +286,40 @@ def fold_restart_intents(
     return intents
 
 
+def effect_payload(effect: Effect) -> dict[str, Any]:
+    """把 Effect 编码为记录中可持久化、可重建的完整载荷。"""
+    return {
+        "source_id": effect.source_id,
+        "target_id": effect.target_id,
+        "kind": effect.kind,
+        "data": copy.deepcopy(effect.data),
+        "message_role": effect.message_role,
+        "activation": effect.activation.value,
+        "preempt": effect.preempt,
+        "reason": effect.reason,
+        "meta": copy.deepcopy(effect.meta),
+        "idempotency_key": effect.idempotency_key,
+    }
+
+
 def effect_from_data(data: Any) -> Effect | None:
-    """从记录中的 JSON 投影重建 Effect；非法数据返回 None。"""
+    """从记录中的 JSON 投影重建 Effect；非法数据返回 None。
+
+    记录直接带 activation/preempt；缺失字段按默认值处理。重启时没有活跃
+    Turn，preempt 只作为审计事实保留。
+    """
     if not isinstance(data, dict):
         return None
     try:
-        activation = data.get("activation", Activation.NEVER.value)
-        strength = data.get("strength", ActivationStrength.DEFER.value)
+        activation, preempt = _decode_activation(data)
         return Effect(
             source_id=str(data.get("source_id", "")),
             target_id=str(data.get("target_id", "")),
             kind=str(data.get("kind", "")),
             data=dict(data.get("data") or {}),
             message_role=str(data.get("message_role", "system")),
-            activation=(
-                activation
-                if isinstance(activation, Activation)
-                else Activation(activation)
-            ),
-            strength=(
-                strength
-                if isinstance(strength, ActivationStrength)
-                else ActivationStrength(strength)
-            ),
+            activation=activation,
+            preempt=preempt,
             reason=str(data.get("reason", "")),
             meta=dict(data.get("meta") or {}),
             idempotency_key=str(data.get("idempotency_key", "")),
@@ -334,7 +342,7 @@ def restart_turn_from_intent(
         status="started_precommit",
         trigger=trigger,
         observation_seq=_non_negative_int(data.get("observation_seq")),
-        strength=_strength(data.get("strength")),
+        required=_required(data),
     )
 
 
@@ -417,15 +425,6 @@ def project_turn_ledger(
             state.open_turn = dict(data)
             state.open_turn.setdefault("steps_committed", 0)
             state.admitted = None
-        elif record.kind == "turn_built":
-            if (
-                state.open_turn is not None
-                and state.open_turn.get("turn_id") == data.get("turn_id")
-            ):
-                state.open_turn["knowledge_upto"] = data.get(
-                    "knowledge_upto", 0
-                )
-                state.open_turn["context"] = dict(data.get("context") or {})
         elif record.kind == "role_patch_committed":
             if (
                 state.open_turn is not None
@@ -501,10 +500,7 @@ def incomplete_turns(
                     observation_seq=_non_negative_int(
                         data.get("observation_seq")
                     ),
-                    knowledge_upto=_non_negative_int(
-                        data.get("knowledge_upto")
-                    ),
-                    strength=_strength(data.get("strength")),
+                    required=_required(data),
                     committed=committed,
                     steps_committed=_non_negative_int(
                         data.get("steps_committed")
@@ -523,7 +519,7 @@ def incomplete_turns(
                     observation_seq=_non_negative_int(
                         data.get("observation_seq")
                     ),
-                    strength=_strength(data.get("strength")),
+                    required=_required(data),
                     ticket_meta=dict(data.get("meta") or {}),
                 )
             )
@@ -549,7 +545,7 @@ def incomplete_turns(
                         status="pending",
                         trigger=effect_from_data(pending.get("trigger")),
                         observation_seq=observation_seq,
-                        strength=_strength(pending.get("strength")),
+                        required=_required(pending),
                         ticket_meta=dict(pending.get("meta") or {}),
                     )
                 )
@@ -662,16 +658,19 @@ def _non_negative_int(value: Any) -> int:
     return max(0, value)
 
 
-def _strength(value: Any) -> ActivationStrength:
-    """读取激活强度；非法值回退 DEFER。"""
+def _decode_activation(data: dict[str, Any]) -> tuple[Activation, bool]:
+    """读取激活三态与抢占标记；缺失或非法值按默认值处理。"""
+    raw = data.get("activation", Activation.NEVER.value)
     try:
-        return (
-            value
-            if isinstance(value, ActivationStrength)
-            else ActivationStrength(value)
-        )
+        activation = raw if isinstance(raw, Activation) else Activation(raw)
     except (TypeError, ValueError):
-        return ActivationStrength.DEFER
+        activation = Activation.NEVER
+    return activation, data.get("preempt") is True
+
+
+def _required(data: dict[str, Any]) -> bool:
+    """读取必跑标记；缺失或非布尔值按 False。"""
+    return data.get("required") is True
 
 
 __all__ = [
@@ -682,6 +681,7 @@ __all__ = [
     "TERMINAL_KINDS",
     "detect_committed_steps",
     "effect_from_data",
+    "effect_payload",
     "fold_action_outbox",
     "fold_effect_outbox",
     "fold_restart_intents",

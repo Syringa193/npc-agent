@@ -124,23 +124,6 @@ class MeetingRuntime(SingleRuntime):
         """从共享记录流重放会议快照；不依赖内存活动/终态缓存。"""
         return self._recorder.rebuild(meeting_id)
 
-    async def wait_meeting(self, meeting_id: str) -> MeetingSnapshot:
-        """等待指定会议结束并返回终态快照。
-
-        使用 shield 隔离等待者取消，取消当前等待不会取消会议 owner；重复调用
-        只观察同一 owner，终态快照始终深拷贝。
-        """
-        scope = self._sessions.get(meeting_id)
-        if scope is None:
-            snapshot = self._terminal.get(meeting_id)
-            if snapshot is None:
-                raise MeetingError("unknown_meeting")
-            return copy.deepcopy(snapshot)
-        task = scope.owner_task
-        if task is not None and task is not asyncio.current_task():
-            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
-        return copy.deepcopy(self._terminal.get(meeting_id, scope.snapshot()))
-
     async def _ensure_recovered(self) -> None:
         """在回合对账后补会议级对账：未完结会议只补偿一次，不重开。"""
         await super()._ensure_recovered()
@@ -543,14 +526,33 @@ class MeetingRuntime(SingleRuntime):
     ) -> MeetingSnapshot:
         """结算当前回合，再释放预约、保存终态并发布事件。
 
-        重复进入同一终态返回已有深拷贝快照；活动 scope 先标记终态并等待真实 Turn
-        settle，随后 end_act、移除双索引、写入 LRU 终态缓存，最后才通知观察者。
+        同一 scope 只允许一个终态任务；并发调用共享该任务并返回同一快照，
+        避免重复 end_act、终态记录或 MeetingFinished 事件。等待者被取消只
+        取消自己的等待，不取消仍在执行的清理。
         """
         terminal = self._terminal.get(scope.meeting_id)
         if terminal is not None and self._sessions.get(scope.meeting_id) is not scope:
             return copy.deepcopy(terminal)
         if scope.status != "open" and self._sessions.get(scope.meeting_id) is not scope:
             return scope.snapshot()
+        task = scope.finish_task
+        if task is None:
+            task = asyncio.create_task(
+                self._finish_scope_once(scope, status, reason)
+            )
+            scope.finish_task = task
+        try:
+            snapshot = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # 调用方取消只结束等待；清理任务继续，完成后仍向调用方传播取消。
+            await task
+            raise
+        return copy.deepcopy(snapshot)
+
+    async def _finish_scope_once(
+        self, scope: MeetingScope, status: str, reason: str
+    ) -> MeetingSnapshot:
+        """执行唯一的 scope 终态流程，由 _finish_scope 的任务共享结果。"""
         scope.finish(status, reason)
         await self._settle_scope_turn(scope, reason)
         scope.end_act()

@@ -78,7 +78,6 @@ class PluginHost:
         precommit_policy: PrecommitChain,
         effects: EffectRegistry,
         action_registry: ActionRegistry,
-        next_turn_barrier_timeout: float | None = 30.0,
     ) -> None:
         """保存 runtime 组件并初始化各类注册表。"""
         self.events = events
@@ -88,37 +87,27 @@ class PluginHost:
         self.precommit_policy = precommit_policy
         self.effects = effects
         self.action_registry = action_registry
-        self._route_middlewares: list[tuple[str | None, str | None, Callable]] = []
+        self._route_middlewares: list[Callable] = []
         self._scheduler_orders: list[Callable] = []
         self._scheduler_readiness: list[Callable] = []
         self._scheduler_restore: Callable[[], None] | None = None
         self._work: dict[str, _WorkItem] = {}
         self._work_seq = itertools.count(1)
         self._cancel_unsubscribers: dict[str, Callable[[], None]] = {}
-        self._next_turn_barrier_timeout = (
-            max(0.0, float(next_turn_barrier_timeout))
-            if next_turn_barrier_timeout is not None
-            else None
-        )
         self._registration_claims: dict[tuple[str, str], object] = {}
         self._registration_conflicts = 0
 
     # -- 注册 ------------------------------------------------------------
     def register_route_middleware(
-        self,
-        middleware: Callable,
-        *,
-        source_id: str | None = None,
-        target_id: str | None = None,
+        self, middleware: Callable
     ) -> Callable[[], None]:
-        """注册带可选边过滤的效果中间件，返回撤销函数。"""
-        entry = (source_id, target_id, middleware)
-        self._route_middlewares.append(entry)
+        """注册效果路由中间件，返回撤销函数。"""
+        self._route_middlewares.append(middleware)
 
         def remove() -> None:
             """从中间件表中移除该条目。"""
-            if entry in self._route_middlewares:
-                self._route_middlewares.remove(entry)
+            if middleware in self._route_middlewares:
+                self._route_middlewares.remove(middleware)
 
         return remove
 
@@ -370,12 +359,9 @@ class PluginHost:
         )
 
     async def wait_before_next_turn(
-        self, timeout: float | None = None
+        self, timeout: float | None = 30.0
     ) -> bool:
         """在下一轮 prepare 前等待 blocking 派生工作；超时只记录并放行。"""
-        timeout = (
-            self._next_turn_barrier_timeout if timeout is None else timeout
-        )
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
         while True:
@@ -431,13 +417,7 @@ class PluginHost:
 
     async def route(self, effect: Effect) -> Effect | EffectDrop | None:
         """按注册顺序应用路由中间件；EffectDrop/None 表示丢弃。"""
-        for source_filter, target_filter, middleware in list(
-            self._route_middlewares
-        ):
-            if source_filter is not None and source_filter != effect.source_id:
-                continue
-            if target_filter is not None and target_filter != effect.target_id:
-                continue
+        for middleware in list(self._route_middlewares):
             try:
                 result = middleware(effect)
                 if inspect.isawaitable(result):

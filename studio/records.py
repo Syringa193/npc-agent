@@ -15,7 +15,7 @@ from conversation.redaction import Redactor
 from conversation.role.protocols import StoreProtocol
 from conversation.role.types import to_jsonable
 
-EVENT_WINDOW = 1000
+EVENT_WINDOW = 200
 
 
 @dataclass(frozen=True)
@@ -134,19 +134,27 @@ class StudioRecorder:
             {"fact_id": fact_id, "holders": list(holders)},
         )
 
-    def events(self, after_seq: int = 0) -> tuple[list[dict[str, Any]], int]:
+    def events(
+        self,
+        after_seq: int = 0,
+        *,
+        records: list[Any] | None = None,
+        redactor: Redactor | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
         """返回窗口内的事件投影与窗口起点的记录总数。
 
-        先读取 `after_seq` 之后的全部记录以获得准确总数，再保留末尾
-        EVENT_WINDOW 条；UI 只需最近事件，完整记录仍由导出提供。
+        先取得 `after_seq` 之后的全部记录以获得准确总数，再保留末尾
+        EVENT_WINDOW 条；UI 只需最近事件，完整记录仍由导出提供。调用方可在
+        同一次快照中传入已读取的记录与脱敏器，避免重复全量读取。
         """
-        all_records = self._store.read()
-        records = [
+        all_records = self._store.read() if records is None else records
+        window = [
             record for record in all_records if record.seq > after_seq
         ]
-        redactor = Redactor()
-        for record in all_records:
-            redactor.learn(record.data)
+        if redactor is None:
+            redactor = Redactor()
+            for record in all_records:
+                redactor.learn(record.data)
         return (
             [
                 {
@@ -155,19 +163,23 @@ class StudioRecorder:
                     "type": record.kind,
                     "data": redactor.redact(to_jsonable(record.data)),
                 }
-                for record in records[-EVENT_WINDOW:]
+                for record in window[-EVENT_WINDOW:]
             ],
-            len(records),
+            len(window),
         )
 
-    def steps(self, limit: int = 200) -> tuple[list[dict[str, Any]], int]:
+    def steps(
+        self, limit: int = 200, *, records: list[Any] | None = None
+    ) -> tuple[list[dict[str, Any]], int]:
         """从 turn_completed 记录投影 step 摘要，供 Studio 分步展示。
 
         每条完成记录携带聚合结果与 steps；旧记录没有 steps 时退化为该结果
         本身。只保留展示所需字段，避免把上下文块与完整动作复制进快照。
+        调用方可传入已读取的记录，与事件窗口共用同一次快照读取。
         """
         steps: list[dict[str, Any]] = []
-        for record in self._store.read():
+        source = self._store.read() if records is None else records
+        for record in source:
             if record.kind not in {"turn_completed", "turn_aborted"}:
                 continue
             data = record.data if isinstance(record.data, dict) else {}

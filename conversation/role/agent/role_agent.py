@@ -34,6 +34,7 @@ from conversation.role.types import (
     ModelResponse,
     ResultRouteContext,
     RoleHookContext,
+    RoleWritePolicy,
     StepMetrics,
     ToolCall,
     ToolResult,
@@ -68,6 +69,7 @@ class RoleAgent:
         result_router: ResultRouter,
         tool_gateway: ToolGateway | None = None,
         llm_timeout_seconds: float | None = None,
+        write_policy: RoleWritePolicy | None = None,
     ) -> None:
         """保存回合执行所需的里层依赖。"""
         self._context_builder = context_builder
@@ -77,8 +79,22 @@ class RoleAgent:
         self._records = records
         self._tool_gateway = tool_gateway
         self._llm_timeout_seconds = llm_timeout_seconds
+        self._write_policy = write_policy or RoleWritePolicy()
         self._response_parser = response_parser
         self._result_router = result_router
+
+    def _sanitize_model_response(
+        self, response: ModelResponse
+    ) -> ModelResponse:
+        """按模型写入边界过滤 role_updates；越界项不进入 ResultRouter。"""
+        accepted, rejected = self._write_policy.filter_model_updates(
+            response.role_updates
+        )
+        if rejected:
+            log.warning("模型角色更新越界，已丢弃: %s", ", ".join(rejected))
+        if accepted != response.role_updates:
+            response.role_updates = accepted
+        return response
 
     async def run(
         self,
@@ -116,6 +132,7 @@ class RoleAgent:
         hook_context = RoleHookContext(token)
         build_state: dict[str, Any] = {
             "assembled": None,
+            "trigger": trigger,
             "knowledge_upto": 0,
             "context_ms": 0.0,
             "version": (),
@@ -129,6 +146,7 @@ class RoleAgent:
             """按当前活视图重建基础上下文并追加本轮 transcript。"""
             refreshed = role_runtime.refresh_trigger()
             trigger_payload = refreshed or trigger
+            build_state["trigger"] = trigger_payload
             started = time.perf_counter()
             assembled = self._context_builder.build(
                 role,
@@ -228,7 +246,7 @@ class RoleAgent:
                 raise RuntimeError("AgentLoop 响应前缺少上下文")
             route_context = ResultRouteContext(
                 token=token,
-                trigger=trigger,
+                trigger=build_state["trigger"],
                 role_view=role.view(),
                 assembled_context=assembled,
             )
@@ -258,6 +276,7 @@ class RoleAgent:
             # 工具声明与白名单每次请求/调用实时读活配置；数值预算在本轮
             # 工具循环内保持稳定，刷新轮重新读取。
             loop_policy = role.tool_policy
+            has_tools = bool(role.tool_schemas())
             loop_result = await run_agent_loop(
                 LLMRequest(
                     messages=[],
@@ -272,7 +291,8 @@ class RoleAgent:
                 hook_context=hook_context,
                 response_parser=self._response_parser,
                 say_stream=say_stream,
-                tool_executor=execute_tool,
+                sanitize_response=self._sanitize_model_response,
+                tool_executor=execute_tool if has_tools else None,
                 allow_tool=lambda name: role.tool_policy.allows(name),
                 max_tool_rounds=loop_policy.max_rounds,
                 max_tool_calls_per_round=loop_policy.max_calls_per_round,

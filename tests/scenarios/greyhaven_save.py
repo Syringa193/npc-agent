@@ -113,6 +113,17 @@ async def load_combined(
     return harness
 
 
+async def seed_save_path(harness: GreyhavenHarness) -> None:
+    """推进到组合存档用例共享的第二幕结尾。"""
+    await harness.director.beacon_out()
+    await harness.director.player_talk("eileen", "你看见谁上塔了吗？")
+    await harness.director.mill_fire(save_lea=True)
+    await harness.director.next_day()
+    await harness.director.act2_council("mara")
+    await harness.director.act2_eileen_talk(promise=True)
+    await harness.director.act2_night_transfer()
+
+
 async def run() -> dict:
     """运行灰港组合存档的保存与恢复示例。"""
     provider = GreyhavenPolicyProvider()
@@ -120,13 +131,7 @@ async def run() -> dict:
         save_path = Path(directory) / "greyhaven_save.json"
         with tempfile.TemporaryDirectory() as save_dir:
             harness = await build_greyhaven(provider, save_dir)
-            await harness.director.beacon_out()
-            await harness.director.player_talk("eileen", "你看见谁上塔了吗？")
-            await harness.director.mill_fire(save_lea=True)
-            await harness.director.next_day()
-            await harness.director.act2_council("mara")
-            await harness.director.act2_eileen_talk(promise=True)
-            await harness.director.act2_night_transfer()
+            await seed_save_path(harness)
             save_combined(harness, save_path)
 
         loaded_provider = GreyhavenPolicyProvider()

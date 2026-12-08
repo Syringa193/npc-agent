@@ -18,6 +18,7 @@ from conversation.role.protocols import (
     ToolGateway,
 )
 from conversation.role.store.record_store import MemoryRecordStore
+from conversation.role.types import RoleWritePolicy
 from conversation.runtime import SingleRuntime
 from inbound.adapters import InputAdapter
 from pipeline.core import Pipeline
@@ -41,11 +42,12 @@ def build_game_session(
     runtime_cls: type[SingleRuntime] = SingleRuntime,
     response_parser: ResponseParser | None = None,
     result_router: ResultRouter | None = None,
+    role_write_policy: RoleWritePolicy | None = None,
     preset: str | None = "standard",
     channel_permissions: dict | None = None,
     recovery_policy=None,
     recovery_cache_path: str | Path | None = None,
-    turn_timeout_seconds: float | None = None,
+    processing_timeout_seconds: float | None = None,
     usage_pricer=None,
     max_queued_turns: int | None = None,
     queue_policy: str = "discard",
@@ -78,9 +80,10 @@ def build_game_session(
         runtime_cls=runtime_cls,
         response_parser=response_parser,
         result_router=result_router,
+        role_write_policy=role_write_policy,
         recovery_policy=recovery_policy,
         recovery_cache_path=recovery_cache_path,
-        turn_timeout_seconds=turn_timeout_seconds,
+        processing_timeout_seconds=processing_timeout_seconds,
         usage_pricer=usage_pricer,
         max_queued_turns=max_queued_turns,
         queue_policy=queue_policy,

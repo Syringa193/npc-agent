@@ -31,8 +31,8 @@ class StudioService:
         await self._runtime.start()
 
     async def close(self) -> None:
-        """停止底层会话。"""
-        await self._runtime.stop()
+        """停止底层会话并关闭其记录存储。"""
+        await self._runtime.close()
 
     async def snapshot(self) -> dict[str, Any]:
         """返回工作台状态。"""

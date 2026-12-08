@@ -32,7 +32,8 @@ class MeetingScope:
     """一场会议的私有状态，由唯一 owner task 单线程推进。
 
     只保存轮次、行为、当前话轮和 GraphScope；活动索引与角色预约由 MeetingSessions
-    另行维护。取消或失败时必须先 end_act，避免旧话轮误关联后续提交。
+    另行维护。取消或失败时必须先 end_act，避免旧话轮误关联后续提交；finish_task
+    是共享的终态屏障，保证并发收尾只执行一次。
     """
 
     meeting_id: str
@@ -60,6 +61,7 @@ class MeetingScope:
     current_has_tools: bool = False
     current_tools_step: int = -1
     owner_task: asyncio.Task | None = None
+    finish_task: asyncio.Task | None = None
 
     def __post_init__(self) -> None:
         """默认建立排除自身的完全有向图。"""

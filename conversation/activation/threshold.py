@@ -1,7 +1,8 @@
 """阈值激活策略：把多条评分规则汇总成固定激活结论。
 
 评分规则只提供数值与可选原因，本模块负责求和、阈值映射与最终原因；分数
-不会进入 runtime 或插件 API，外部看到的仍是 activate 与固定强度。
+不会进入 runtime 或插件 API，外部看到的仍是 activate 与原因。策略只能决定
+"现在要不要"，不能把结果升级为必做工作。
 """
 
 from __future__ import annotations
@@ -16,7 +17,6 @@ from conversation.types import (
     ActivationContext,
     ActivationDecision,
     ActivationStrategy,
-    ActivationStrength,
 )
 
 
@@ -80,21 +80,13 @@ def _threshold_reason(
 def threshold_activation(
     *rules: ScoreRule,
     activate_threshold: float = 0.6,
-    queued_threshold: float | None = None,
 ) -> ActivationStrategy:
-    """构造阈值策略：分数决定是否激活，达到更高阈值时进入必排队强度。
+    """构造阈值策略：所有规则分值求和后越过激活线即开工。
 
-    所有规则分值直接求和；规则可通过 ActivationScore.reason 提供原因。
-    activate_threshold 是激活线，queued_threshold 是可选的忙时必排队线，必须
-    不低于激活线。最终仍返回 ActivationDecision，不暴露分数。
+    规则可通过 ActivationScore.reason 提供原因。最终仍返回
+    ActivationDecision，不暴露分数。
     """
     activate_threshold = _finite_value("activate_threshold", activate_threshold)
-    if queued_threshold is not None:
-        queued_threshold = _finite_value(
-            "queued_threshold", queued_threshold
-        )
-        if queued_threshold < activate_threshold:
-            raise ValueError("queued_threshold 不能低于 activate_threshold")
 
     async def evaluate(context: ActivationContext) -> ActivationDecision:
         """汇总规则分值并映射为固定激活结论。"""
@@ -114,14 +106,6 @@ def threshold_activation(
                 False,
                 reason=_threshold_reason(
                     "below", total, activate_threshold, details
-                ),
-            )
-        if queued_threshold is not None and total >= queued_threshold:
-            return ActivationDecision(
-                True,
-                strength=ActivationStrength.QUEUED,
-                reason=_threshold_reason(
-                    "queued", total, queued_threshold, details
                 ),
             )
         return ActivationDecision(
