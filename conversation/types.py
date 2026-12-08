@@ -565,7 +565,6 @@ class IncompleteTurn:
     phase: str = ""
     trigger: Effect | None = None
     observation_seq: int = 0
-    knowledge_upto: int = 0
     required: bool = False
     committed: bool = False
     steps_committed: int = 0

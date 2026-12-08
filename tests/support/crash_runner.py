@@ -13,6 +13,7 @@ from pathlib import Path
 from conversation.role.context.builder import ContextBuilder
 from conversation.role.store.record_store import JsonRecordStore
 from conversation.role.types import LLMResponse
+from conversation.extension.meeting import MeetingRequest, MeetingRuntime
 from conversation.runtime import SingleRuntime
 from conversation.runtime.role_runtime import RoleRuntime
 from conversation.turn_events import TurnRecovered
@@ -69,10 +70,10 @@ async def _run(mode: str, directory: str, marker: Path) -> None:
     game = _CrashGame(marker, block_dispatch=mode == "postcommit")
     provider = _CrashProvider(
         marker,
-        block_request=mode == "precommit",
+        block_request=mode in {"precommit", "meeting"},
         with_effect=mode == "effect",
     )
-    runtime_cls = SingleRuntime
+    runtime_cls = MeetingRuntime if mode == "meeting" else SingleRuntime
 
     if mode == "commit":
         class _CommitRoleRuntime(RoleRuntime):
@@ -117,9 +118,15 @@ async def _run(mode: str, directory: str, marker: Path) -> None:
 
         pipeline.events.on_event(TurnRecovered, hold_recovered)
     await pipeline.open_role(make_card("npc"))
-    if mode == "effect":
+    if mode in {"effect", "meeting"}:
         await pipeline.open_role(make_card("other"))
-    if mode != "recover":
+    if mode == "meeting":
+        asyncio.create_task(
+            pipeline.submit(
+                MeetingRequest(("npc", "other"), "crash", "meeting:crash")
+            )
+        )
+    elif mode != "recover":
         asyncio.create_task(
             pipeline.perceive_role(
                 "npc",

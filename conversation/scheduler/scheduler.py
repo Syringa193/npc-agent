@@ -38,11 +38,10 @@ TicketExecutor = Callable[[AdmissionTicket], Awaitable["TurnResult | None"]]
 class QueueFullError(RuntimeError):
     """排队票超过上限时由调度器抛出，调用方负责记录丢弃事实。"""
 
-    def __init__(self, reason: str, limit: int | None = None) -> None:
-        """保存稳定原因与上限，供上层记录和观测。"""
+    def __init__(self, reason: str) -> None:
+        """保存稳定原因，供上层记录和观测。"""
         super().__init__(reason)
         self.reason = reason
-        self.limit = limit
 
 
 @dataclass
@@ -239,10 +238,10 @@ class Scheduler:
             return
         if self._queue_policy == "discard":
             self._queue_dropped += 1
-            raise QueueFullError("queue_full", limit)
+            raise QueueFullError("queue_full")
         while self._queued_count() >= limit:
             if self._closed:
-                raise QueueFullError("scheduler_closed", limit)
+                raise QueueFullError("scheduler_closed")
             self._capacity.clear()
             if self._queued_count() < limit:
                 break
@@ -255,9 +254,9 @@ class Scheduler:
                     )
             except asyncio.TimeoutError as exc:
                 self._queue_dropped += 1
-                raise QueueFullError("queue_timeout", limit) from exc
+                raise QueueFullError("queue_timeout") from exc
         if self._closed:
-            raise QueueFullError("scheduler_closed", limit)
+            raise QueueFullError("scheduler_closed")
 
     def _try_dispatch(self) -> None:
         """在有空槽时派发第一个就绪票；持留的跳过。"""
@@ -322,11 +321,6 @@ class Scheduler:
             result = await entry.executor(entry.ticket)
         except TurnAbortedError as exc:
             await self._abort(entry.ticket, exc)
-        except asyncio.CancelledError:
-            if entry.cancelled:
-                result = None
-            else:
-                raise
         except Exception:
             log.exception("[%s] 取餐票执行异常", entry.ticket.role_id)
             await self._abort(
@@ -406,6 +400,11 @@ class Scheduler:
             except Exception:
                 return True
         return False
+
+    @property
+    def inflight_count(self) -> int:
+        """当前占槽执行中的票数；READY 规则只需计数，不必复制快照。"""
+        return len(self._inflight)
 
     @property
     def idle(self) -> bool:

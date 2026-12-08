@@ -4,8 +4,8 @@
 
 `npc-agent` 把游戏输入转换为节点 Effect，管理 NPC 的激活、排队、模型回合、角色间通信和游戏输出。核心只负责稳定机制，具体语义由插件、角色 Hooks 或扩展实现。
 
-- 当前版本：`0.91.0`
-- Python：`>= 3.10`
+- 当前版本：`0.92.0`
+- Python：`>= 3.11`
 - 核心依赖：无
 - 真实模型：通过 OpenAI 兼容 Provider 接入，支持能力声明与回退；密钥只读环境变量
 
@@ -35,13 +35,13 @@ RuntimeCommands 交付为台词、动作和 Effect
 ## 它能做什么
 
 - 为多个 NPC 提供独立、并行的对话回合。
-- 使用统一的 `NEVER / AUTO / FORCE` 激活三态。
+- 使用统一的 `NEVER / AUTO / FORCE` 激活三态；`FORCE` 可带 `preempt` 在提交点前抢占当前回合。
 - 保证同一角色单票单回合与忙时准入。
 - 提供 FIFO、优先级、aging、因果依赖和全局单飞调度。
 - 支持沿通道传播已交付台词，以及受众、可见性和权限过滤。
 - 支持可选 say 流式呈现：外部按增量接收，内部仍以完整回合原子提交。
 - 将角色状态与历史建模为有序记录流的投影。
-- 通过插件注册激活、调度、路由、Effect、工具和动作；角色更新随模型输出声明。
+- 通过插件注册激活、调度、路由、Effect、工具和动作；角色更新按模型/插件/宿主写入边界提交，模型默认只能写卡开放数据。
 - 提供 `MeetingRuntime` 编排多角色会议。
 - 提供独立 Studio 工作台进行项目编辑、运行、追踪与回放。
 
@@ -50,7 +50,7 @@ RuntimeCommands 交付为台词、动作和 Effect
 - 不拥有游戏世界、剧情真相或角色可见性规则。
 - 不内置通用记忆、信念、关系、心情、检索、摘要或规划算法。
 - 不做消息去重，不承诺批次屏障或跨角色原子提交。
-- 不提供动作、效果或角色提交的流式执行；也不提供插件热重载或沙箱。
+- 不提供动作、效果或角色提交的流式执行；不提供插件沙箱或依赖管理（loader 只负责装载、启停与 reload）。
 - 不允许角色给自己发送 Effect，也不允许角色自行修改拓扑。
 
 ## 架构总览
@@ -141,7 +141,7 @@ flowchart TB
 | `Role` | 单角色主对象：card / history / 开放 configs、知识水位与统一修改事务；运行依赖交给内部 RoleAgent |
 | `RoleUpdate` | 字段级角色修改命令（card / history / configs） |
 | `RoleManager` | 角色目录、生命周期与唯一跨层写入门面 |
-| `RoleStore` | 角色记录的编码、首次打开、重放、历史重建与原子提交 |
+| `RoleStore` | 角色记录的编码、首次打开、重放、增量检查点与原子提交 |
 | `RoleAgent` | Role 内部的回合引擎：上下文、模型、工具与结果路由 |
 | `Effect` | 外部输入与节点之间修改状态、交流或请求工作的唯一合同；禁止角色指向自己 |
 | `AdmissionTicket` | 准入账本发出的取餐票；此时还不是 Turn |
@@ -155,7 +155,7 @@ flowchart TB
 | `Message` | 发送给模型的请求消息，不等同于持久历史 |
 | `EventStream` | 实时观测已经发生的事实，不是控制协议 |
 
-### 激活三态与固定裁决
+### 激活三态与工作需求
 
 `Effect.activation` 是输入控制，所有触发共用同一条激活路径：
 
@@ -339,8 +339,9 @@ python -m studio serve my-npc-project
 然后访问终端显示的本地地址，默认绑定 `127.0.0.1:8765`。
 
 Studio 支持角色与场景编辑、场景运行、脚本回放、事件追踪、项目显式保存和状态导出；
-UI 快照与事件窗口会按敏感字段和已知秘密值脱敏，`export_state` 保留完整记录供恢复；
-未保存编辑会在顶栏标示，输出与事件只展示最近窗口。
+指定 `save_dir` 时记录写入 SQLite WAL 存档 `records.sqlite3`；UI 快照与事件窗口会按
+敏感字段和已知秘密值脱敏，`export_state` 保留完整记录供恢复；未保存编辑会在顶栏标示，
+输出与事件只展示最近窗口。
 
 > Studio 没有鉴权，不应直接暴露到公网。
 
@@ -524,9 +525,10 @@ read(after_seq=..., limit=..., kind=...)
 默认实现：
 
 - `MemoryRecordStore`：内存记录；
-- `JsonRecordStore`：原子 JSONL 持久化。
+- `JsonRecordStore`：提交标记 JSONL 持久化，批量追加掉电不留前缀；
+- `SqliteRecordStore`：SQLite WAL，单事务原子批次，Studio 存档默认后端。
 
-角色卡和交互历史都是记录流的投影。关闭角色不会额外 flush，因为所有变更已经在写入时提交；历史投影可从记录流重建，重开角色即恢复权威历史。
+角色卡和交互历史都是记录流的投影。关闭角色不会额外 flush，因为所有变更已经在写入时提交；历史投影可从记录流重建，重开角色即恢复权威历史。角色检查点是增量日志：基帧保存完整状态，后续帧只追加新增历史，日志膨胀时压缩成新基帧；检查点损坏或锚点不符时回退到记录流全量重放。
 
 StoreProtocol 是**无语义的共享底层设施**，不是 role 专属功能：组合根创建唯一实例并注入 role / runtime / meeting，全局 seq 使一条记录流即可全量回放。各域拥有自己的编码门面，只写自己的 kinds——`RoleStore`（role_*）、runtime（turn_*/effect_* 等）、`MeetingRecorder`（meeting_*）。**写是窄口追加、立即提交、不跨域写；读是分层投影**：组合根/审计读全量做存档回放，域门面按 identity+kind 投影，角色只见自己的历史投影，永不接触原始流，插件经窄口 `PluginRecords` 读写。
 
@@ -555,9 +557,9 @@ python -m tests.scenarios.run_all
 
 当前离线基线（全量回归通过）：
 
-- 全量套件：401 项（功能测试 + 场景验收）；
+- 全量套件：426 项（功能测试 + 场景验收）；
 - 业务场景脚本：12 个（12/12 通过）；
-- Studio 测试：46 项。
+- Studio 测试：48 项。
 
 场景覆盖村庄广播、多轮对话、因果传播、记忆、会议、主动型角色、灰港故事与组合存档。
 
@@ -578,7 +580,8 @@ python -m unittest tests.functional.test_architecture
 ## 进一步阅读
 
 - [AGENTS.md](AGENTS.md)：当前架构、编码规范、不变量和接手清单。
-- [PLAN.md](PLAN.md)：设计依据、扩展判断、版本演进和未排期方向。
+- [PLAN.md](PLAN.md)：设计依据、扩展判断、版本演进和路线。
+- [PLAN-CHANGES.md](PLAN-CHANGES.md)：已执行项、未完成 backlog 与测试审计。
 - [tests/examples/demo.py](tests/examples/demo.py)：完整游戏接入示例。
 - [tests/scenarios](tests/scenarios)：端到端业务场景。
 - [studio](studio)：独立项目工作台。

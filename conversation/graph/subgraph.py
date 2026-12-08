@@ -64,12 +64,4 @@ class GraphScope:
             if self.allows(source, target)
         )
 
-    def snapshot(self) -> dict:
-        """返回成员与剪边快照。"""
-        return {
-            "members": list(self.members()),
-            "blocked": [list(edge) for edge in sorted(self._blocked)],
-        }
-
-
 __all__ = ["GraphScope"]

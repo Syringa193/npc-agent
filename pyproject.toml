@@ -1,8 +1,8 @@
 [project]
 name = "npc-agent"
-version = "0.91.0"
+version = "0.92.0"
 description = "可扩展、低耦合的游戏 NPC 对话 agent 框架（核心只做机制，语义由插件/扩展组合）"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
@@ -13,4 +13,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["conversation*", "inbound*", "interfaces*", "outbound*", "pipeline*", "studio*"]
+include = ["conversation*", "examples*", "inbound*", "interfaces*", "outbound*", "pipeline*", "studio*"]
+
+[tool.setuptools.package-data]
+studio = ["web/*", "examples/*"]

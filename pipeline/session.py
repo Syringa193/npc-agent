@@ -58,6 +58,7 @@ class GameSession:
         self._preset_stack = preset_stack
         self._state_port = state_port
         self._events = EventStreamView(pipeline.events)
+        self._started = False
 
     @property
     def events(self) -> EventStreamView:
@@ -116,9 +117,12 @@ class GameSession:
         return self._pipeline.trace_records(trace_id)
 
     async def start(self) -> None:
-        """启动可选游戏适配器。"""
+        """启动可选游戏适配器；重复启动不重复调用生命周期。"""
+        if self._started:
+            return
         if self._lifecycle is not None:
             await self._lifecycle.start()
+        self._started = True
 
     async def stop(self) -> None:
         """按 wait_idle→runtime close→preset close→adapter stop 固定顺序清理。
@@ -136,8 +140,11 @@ class GameSession:
                     if self._preset_stack is not None:
                         self._preset_stack.close()
                 finally:
-                    if self._lifecycle is not None:
-                        await self._lifecycle.stop()
+                    try:
+                        if self._lifecycle is not None:
+                            await self._lifecycle.stop()
+                    finally:
+                        self._started = False
 
     # -- 插件装配 --------------------------------------------------------
     def make_api(self) -> PluginAPI:

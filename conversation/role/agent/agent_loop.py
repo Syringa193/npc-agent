@@ -77,7 +77,7 @@ class StepDecision(str, Enum):
 
 @dataclass
 class AgentLoopResult:
-    """一次 agent 循环的产物：模型中间响应、用量、耗时与本轮 transcript。"""
+    """一次 agent 循环的产物：模型中间响应、用量、耗时与未提交的 transcript。"""
 
     response: ModelResponse
     usage: dict = field(default_factory=dict)
@@ -98,6 +98,7 @@ async def run_agent_loop(
     response_parser: ResponseParser,
     records: StoreProtocol | None = None,
     say_stream: SayDeltaPort | None = None,
+    sanitize_response: Callable[[ModelResponse], ModelResponse] | None = None,
     tool_executor: Callable[[ToolCall], Awaitable[ToolResult]] | None = None,
     allow_tool: Callable[[str], bool] | None = None,
     max_tool_rounds: int = 0,
@@ -115,8 +116,9 @@ async def run_agent_loop(
 
     文本 JSON 工具信封与原生 function calling 共用同一循环；每轮工具回填后
     重新请求模型，轮数、单批调用数、单次超时、白名单与闸门共同限制能力。
-    provider/parse 失败返回 fallback，任务取消继续向上传播；工具不得产生游戏
-    状态副作用。
+    `sanitize_response` 在模型解析之后、`after_parse` 之前执行，用于模型
+    写入边界过滤；provider/parse 失败返回 fallback，任务取消继续向上传播；
+    工具不得产生游戏状态副作用。
     """
     role_id = role_card.id
     turn_id = role_runtime.current_token.turn_id if role_runtime.current_token else ""
@@ -132,6 +134,7 @@ async def run_agent_loop(
     transcript: list[Message] = copy.deepcopy(list(initial_transcript or ()))
     if request_provider is None and not initial_transcript:
         transcript = copy.deepcopy(list(request.messages))
+    tool_transcript_start = len(transcript)
     request_data = copy.deepcopy(request.data)
     usage: dict = {}
     request_total = 0.0
@@ -139,6 +142,18 @@ async def run_agent_loop(
     tool_total = 0.0
     rounds = 0
     current_streaming: StreamingCompletion | None = None
+
+    def drop_committed_transcript() -> None:
+        """丢弃已随 step 提交的工具 transcript。
+
+        `on_step` 成功返回时，真实宿主已把之前的工具交换写入历史；
+        后续请求会从历史重建这些内容，因此 transcript 只保留尚未落盘的尾段。
+        """
+        nonlocal tool_transcript_start
+        if on_step is None:
+            return
+        del transcript[tool_transcript_start:]
+        tool_transcript_start = len(transcript)
 
     def finish(
         response: ModelResponse,
@@ -170,6 +185,7 @@ async def run_agent_loop(
             copy.deepcopy(result.response),
             step_metrics or StepMetrics(),
         )
+        drop_committed_transcript()
         if decision is StepDecision.STOP:
             result.stopped = True
         return result
@@ -377,6 +393,10 @@ async def run_agent_loop(
                 _timings(request_total, parse_total, tool_total, rounds),
                 step_metrics,
             )
+        if sanitize_response is not None:
+            response = sanitize_response(response)
+            if not isinstance(response, ModelResponse):
+                raise TypeError("sanitize_response 必须返回 ModelResponse")
         response = copy.deepcopy(
             await role_hooks.after_parse(hook_context, response)
         )
@@ -396,6 +416,7 @@ async def run_agent_loop(
             decision = await on_step(
                 copy.deepcopy(response), step_metrics
             )
+            drop_committed_transcript()
             if decision is StepDecision.STOP:
                 return finish(response, stopped=True)
 

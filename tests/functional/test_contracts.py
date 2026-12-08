@@ -120,7 +120,24 @@ class InputAdapterTest(unittest.TestCase):
         self.assertEqual(event.kind, "perceive")
         self.assertEqual(event.message_role, "user")
         self.assertEqual(event.activation, Activation.FORCE)
+        self.assertFalse(event.preempt)
         self.assertEqual(event.data, payload)
+        self.assertTrue(
+            direct_event("a", payload, preempt=True).preempt
+        )
+
+    def test_broadcast_forwards_preempt_and_rejects_auto_preempt(self):
+        """广播透传 FORCE+preempt；AUTO+preempt 在构造 Effect 时 fail-fast。"""
+        adapter = BroadcastAdapter(lambda event: ["a"])
+        effect = adapter.adapt(
+            EngineEvent(activation=Activation.FORCE, preempt=True)
+        )[0]
+        self.assertIs(effect.activation, Activation.FORCE)
+        self.assertTrue(effect.preempt)
+        with self.assertRaises(ValueError):
+            adapter.adapt(
+                EngineEvent(activation=Activation.AUTO, preempt=True)
+            )
 
     def test_broadcast_expands_and_excludes_source(self):
         """广播按 resolver 展开；exclude_source 跳过发起者；载荷透传。"""
@@ -358,6 +375,10 @@ class ActivationDecisionTest(unittest.IsolatedAsyncioTestCase):
             ActivationScore(True)
         with self.assertRaises(ValueError):
             ActivationScore(float("nan"))
+        with self.assertRaises(TypeError):
+            threshold_activation(activate_threshold="0.5")
+        with self.assertRaises(TypeError):
+            threshold_activation(queued_threshold=0.9)
 
     def test_effect_preempt_requires_force(self):
         """抢占修饰只属于 FORCE，不能与 AUTO/NEVER 组合。"""
@@ -530,7 +551,6 @@ class HookBusTest(unittest.IsolatedAsyncioTestCase):
         calls.clear()
         await bus.observe("event", None)
         self.assertEqual(calls, ["first", "late"])
-
 
 class RedactionTest(unittest.TestCase):
     """敏感字段与已知秘密值的递归脱敏。"""
@@ -707,6 +727,7 @@ class RecordContractTest(unittest.TestCase):
         turns = incomplete_turns(project_turn_ledger([pending]))
         self.assertEqual(len(turns), 1)
         self.assertEqual(turns[0].status, "pending")
+        self.assertTrue(turns[0].required)
         cleared = Record(2, "activation_pending_cleared", {
             "role_id": "a", "reason": "released",
         })

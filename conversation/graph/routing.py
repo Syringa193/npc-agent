@@ -61,12 +61,8 @@ class ChannelRouting:
             self._install_permissions()
         self._ensure_route()
 
-    def enable_permissions(
-        self, permissions: dict[tuple[str, str], dict] | None = None
-    ) -> None:
-        """在已安装的路由层上追加或替换权限表。"""
-        if permissions is not None:
-            self._permissions = permissions
+    def enable_permissions(self) -> None:
+        """在已安装的路由层上开启权限校验；权限表由装配方直接维护。"""
         self._enforce_permissions = True
         if self._api is None:
             return
@@ -141,21 +137,31 @@ class ChannelRouting:
         self._permissions_installed = True
 
     # -- 路由变换 --------------------------------------------------------
-    def prepare(self, edge: Edge, effect: Effect) -> Effect | EffectDrop | None:
-        """按有向边策略、定向受众与 transform 处理 Graph 生成的效果。"""
-        turn_id = effect_turn_id(effect)
-        allowed = self._directed.get(turn_id)
-        visible = True
-        if allowed is not None:
-            if effect.target_id not in allowed:
-                return EffectDrop(effect, "outside_audience")
-            visible = False
+    def _classify(
+        self, effect: Effect
+    ) -> tuple[bool, bool, EffectDrop | None]:
+        """返回 (visible, directed, drop)；权限按源/目标实时查表。"""
+        directed = self._directed.get(effect_turn_id(effect))
+        if directed is not None and effect.target_id not in directed:
+            return True, True, EffectDrop(effect, "outside_audience")
+        visible = directed is None
         if self._enforce_permissions:
-            permission = edge.policy
-            if not permission.get("can_activate", False):
-                return EffectDrop(effect, "channel_denied")
-            if not permission.get("visible", True):
+            permission = permission_for(
+                self._permissions, effect.source_id, effect.target_id
+            )
+            if permission is None or not permission["can_activate"]:
+                return visible, directed is not None, EffectDrop(
+                    effect, "channel_denied"
+                )
+            if not permission["visible"]:
                 visible = False
+        return visible, directed is not None, None
+
+    def prepare(self, edge: Edge, effect: Effect) -> Effect | EffectDrop | None:
+        """按定向受众、通道权限与边 transform 处理 Graph 生成的效果。"""
+        visible, directed, rejected = self._classify(effect)
+        if rejected is not None:
+            return rejected
         if edge.transform is not None:
             try:
                 effect = edge.transform(effect)
@@ -166,36 +172,31 @@ class ChannelRouting:
                 return None
             if not isinstance(effect, Effect):
                 return EffectDrop(effect, "edge_transform_invalid")
-        meta = {**effect.meta, GRAPH_ROUTED: True}
-        if allowed is not None:
+        meta = dict(effect.meta)
+        if self._route_installed:
+            meta[GRAPH_ROUTED] = True
+        if directed:
             meta["relation"] = "direct"
         if not visible:
             meta["visible"] = False
         return replace(effect, meta=meta)
 
     def _route(self, effect: Effect) -> Effect | EffectDrop | None:
-        """处理绕过 Graph 的外部 speech；Graph 已处理的效果直接放行。"""
+        """处理绕过 Graph 的外部 speech；Graph 已处理的效果放行并清除内部标记。"""
         if effect.meta.get(GRAPH_ROUTED):
-            return effect
+            meta = {
+                key: value
+                for key, value in effect.meta.items()
+                if key != GRAPH_ROUTED
+            }
+            return replace(effect, meta=meta)
         if effect.kind != "speech":
             return effect
-        turn_id = effect_turn_id(effect)
-        allowed = self._directed.get(turn_id)
-        visible = True
-        if allowed is not None:
-            if effect.target_id not in allowed:
-                return EffectDrop(effect, "outside_audience")
-            visible = False
-        if self._enforce_permissions:
-            permission = permission_for(
-                self._permissions, effect.source_id, effect.target_id
-            )
-            if permission is None or not permission["can_activate"]:
-                return EffectDrop(effect, "channel_denied")
-            if not permission["visible"]:
-                visible = False
+        visible, directed, rejected = self._classify(effect)
+        if rejected is not None:
+            return rejected
         meta = dict(effect.meta)
-        if allowed is not None:
+        if directed:
             meta["relation"] = "direct"
         if not visible:
             meta["visible"] = False

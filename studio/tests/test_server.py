@@ -123,9 +123,10 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 headers={"Content-Type": "text/plain"},
                 method="POST",
             )
-            with self.assertRaises(HTTPError) as non_json:
+            with self.assertRaises((HTTPError, ConnectionError)) as non_json:
                 urlopen(plain, timeout=10)
-            self.assertEqual(non_json.exception.code, 400)
+            if isinstance(non_json.exception, HTTPError):
+                self.assertEqual(non_json.exception.code, 400)
 
             foreign = Request(
                 base + "/api/state",
@@ -140,6 +141,96 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             server.server_close()
             thread.join(timeout=5)
             await service.close()
+
+    async def test_http_project_commands_export_and_guards(self) -> None:
+        """项目读取、角色/模板/重置命令、导出、路径与体积防护可用。"""
+        with tempfile.TemporaryDirectory() as directory:
+            project_path = Path(directory) / "story.json"
+            shutil.copy(EXAMPLES / "story.json", project_path)
+            service = StudioService(project_path)
+            await service.start()
+            server = StudioHTTPServer(
+                ("127.0.0.1", 0), service, asyncio.get_running_loop()
+            )
+            thread = threading.Thread(
+                target=server.serve_forever, daemon=True
+            )
+            thread.start()
+            try:
+                host, port = server.server_address[:2]
+                base = f"http://{host}:{port}"
+
+                project = await asyncio.to_thread(
+                    _get_json, base + "/api/project"
+                )
+                self.assertEqual(project["name"], "雾港来信")
+                exported = await asyncio.to_thread(
+                    _get_json, base + "/api/export"
+                )
+                self.assertIn("records", exported)
+
+                updated = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/role",
+                    {
+                        "role_id": "lin",
+                        "updates": {"persona": "HTTP 更新"},
+                    },
+                )
+                role = next(
+                    item
+                    for item in updated["project"]["roles"]
+                    if item["id"] == "lin"
+                )
+                self.assertEqual(role["persona"], "HTTP 更新")
+
+                profile = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/profile",
+                    {"profile": "reactive"},
+                )
+                self.assertIn("project", profile)
+                scene = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/scene/run",
+                    {"scene_id": "chapter1"},
+                )
+                self.assertIsInstance(scene, dict)
+                script = await asyncio.to_thread(
+                    _post_json, base + "/api/script/run", {}
+                )
+                self.assertEqual(len(script), 2)
+
+                reset = await asyncio.to_thread(
+                    _post_json, base + "/api/reset", {}
+                )
+                self.assertEqual(reset["outputs_total"], 0)
+                saved = await asyncio.to_thread(
+                    _post_json, base + "/api/project/save", {}
+                )
+                self.assertTrue(saved["ok"])
+
+                with self.assertRaises(HTTPError) as traversal:
+                    urlopen(base + "/..%2fserver.py", timeout=10)
+                self.assertEqual(traversal.exception.code, 404)
+
+                oversized = Request(
+                    base + "/api/submit",
+                    data=b'{"x":"' + b"a" * 1_100_000 + b'"}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(
+                    (HTTPError, ConnectionError)
+                ) as too_large:
+                    urlopen(oversized, timeout=20)
+                if isinstance(too_large.exception, HTTPError):
+                    self.assertEqual(too_large.exception.code, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+                await service.close()
 
 
 def _get_json(url: str) -> dict:

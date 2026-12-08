@@ -11,7 +11,11 @@ from tests.scenarios.greyhaven_chain import (
     GreyhavenPolicyProvider,
     build_greyhaven,
 )
-from tests.scenarios.greyhaven_save import load_combined, save_combined
+from tests.scenarios.greyhaven_save import (
+    load_combined,
+    save_combined,
+    seed_save_path,
+)
 
 
 class GreyhavenCombinedSaveTest(unittest.IsolatedAsyncioTestCase):
@@ -21,13 +25,7 @@ class GreyhavenCombinedSaveTest(unittest.IsolatedAsyncioTestCase):
         """游戏状态、历史、记忆与卡补丁都能恢复。"""
         with tempfile.TemporaryDirectory() as save_dir:
             h = await build_greyhaven(GreyhavenPolicyProvider(), save_dir)
-            await h.director.beacon_out()
-            await h.director.player_talk("eileen", "你看见谁上塔了吗？")
-            await h.director.mill_fire(save_lea=True)
-            await h.director.next_day()
-            await h.director.act2_council("mara")
-            await h.director.act2_eileen_talk(promise=True)
-            await h.director.act2_night_transfer()
+            await seed_save_path(h)
             await h.pipeline.deliver_effect(
                 Effect(
                     "test",

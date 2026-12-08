@@ -176,8 +176,6 @@ class TurnSettled:
     name: ClassVar[str] = "turn_settled"
     role_id: str
     turn_id: str
-    phase: TurnPhase
-    completed: bool = True
 
 
 @dataclass(frozen=True)

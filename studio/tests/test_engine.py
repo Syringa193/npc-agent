@@ -130,33 +130,44 @@ class StudioRedactionTests(unittest.TestCase):
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     """验证装配、提交、事实揭示、策略切换与状态导出。"""
 
+    async def asyncSetUp(self) -> None:
+        """为使用标准故事项目的用例启动独立运行时与存档目录。"""
+        self._temp_dir = tempfile.TemporaryDirectory()
+        self.runtime = open_runtime(
+            EXAMPLES / "story.json", save_dir=self._temp_dir.name
+        )
+        await self.runtime.start()
+
+    async def asyncTearDown(self) -> None:
+        """关闭标准运行时并释放临时目录。"""
+        try:
+            await self.runtime.close()
+        finally:
+            self._temp_dir.cleanup()
+
     async def test_speech_submission_records_text_only(self) -> None:
         """纯说话项目只产生 Say 输出并记录完整事件链。"""
-        runtime = open_runtime(EXAMPLES / "story.json")
-        await runtime.start()
-        try:
-            result = await runtime.submit("lin", "hello")
-            snapshot = runtime.snapshot()
-            self.assertEqual(result["submission"]["status"], "completed")
-            self.assertEqual(len(snapshot["outputs"]), 1)
-            self.assertEqual(snapshot["outputs"][0]["action_type"], "Say")
-            self.assertEqual(len(snapshot["steps"]), 1)
-            self.assertEqual(snapshot["steps"][0]["role_id"], "lin")
-            self.assertEqual(snapshot["steps"][0]["step_index"], 0)
-            self.assertEqual(
-                snapshot["steps"][0]["say"],
-                "你终于来了。我一直担心那封信根本到不了你手上。",
-            )
-            event_names = {event["name"] for event in result["events"]}
-            self.assertIn("turn_completed", event_names)
-            self.assertIn("action_result", event_names)
-            self.assertNotIn("output_dispatch_failed", event_names)
-            self.assertNotIn("compensation_needed", event_names)
-            self.assertEqual(len(runtime.provider.requests), 1)
-            self.assertEqual(snapshot["submissions_total"], 1)
-            self.assertEqual(snapshot["submissions"][0]["status"], "completed")
-        finally:
-            await runtime.stop()
+        runtime = self.runtime
+        result = await runtime.submit("lin", "hello")
+        snapshot = runtime.snapshot()
+        self.assertEqual(result["submission"]["status"], "completed")
+        self.assertEqual(len(snapshot["outputs"]), 1)
+        self.assertEqual(snapshot["outputs"][0]["action_type"], "Say")
+        self.assertEqual(len(snapshot["steps"]), 1)
+        self.assertEqual(snapshot["steps"][0]["role_id"], "lin")
+        self.assertEqual(snapshot["steps"][0]["step_index"], 0)
+        self.assertEqual(
+            snapshot["steps"][0]["say"],
+            "你终于来了。我一直担心那封信根本到不了你手上。",
+        )
+        event_names = {event["name"] for event in result["events"]}
+        self.assertIn("turn_completed", event_names)
+        self.assertIn("action_result", event_names)
+        self.assertNotIn("output_dispatch_failed", event_names)
+        self.assertNotIn("compensation_needed", event_names)
+        self.assertEqual(len(runtime.provider.requests), 1)
+        self.assertEqual(snapshot["submissions_total"], 1)
+        self.assertEqual(snapshot["submissions"][0]["status"], "completed")
 
     async def test_project_skills_keep_role_scopes_separate(self) -> None:
         """一个角色省略 names 不会把其他角色的受限技能集合并集化。"""
@@ -305,32 +316,24 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scene_reveals_fact_before_context(self) -> None:
         """场景揭示应在生成上下文前更新知识持有者。"""
-        runtime = open_runtime(EXAMPLES / "story.json")
-        await runtime.start()
-        try:
-            await runtime.run_scene("chapter2")
-            fact = next(item for item in runtime.snapshot()["facts"] if item["id"] == "cut_wire")
-            self.assertIn("lin", fact["holders"])
-            self.assertIn("zhou", fact["holders"])
-            self.assertTrue(runtime.provider.requests)
-            for request in runtime.provider.requests:
-                content = "\n".join(message.content for message in request.messages)
-                self.assertIn("主线路被人为切断", content)
-        finally:
-            await runtime.stop()
+        runtime = self.runtime
+        await runtime.run_scene("chapter2")
+        fact = next(item for item in runtime.snapshot()["facts"] if item["id"] == "cut_wire")
+        self.assertIn("lin", fact["holders"])
+        self.assertIn("zhou", fact["holders"])
+        self.assertTrue(runtime.provider.requests)
+        for request in runtime.provider.requests:
+            content = "\n".join(message.content for message in request.messages)
+            self.assertIn("主线路被人为切断", content)
 
     async def test_role_update_preserves_history(self) -> None:
         """编辑角色并重建会话后仍应恢复已有历史。"""
-        runtime = open_runtime(EXAMPLES / "story.json")
-        await runtime.start()
-        try:
-            await runtime.submit("lin", "hello")
-            await runtime.update_role("lin", {"persona": "新的记者人设"})
-            exported = await runtime.export_state()
-            self.assertEqual(runtime.project.role_map()["lin"].persona, "新的记者人设")
-            self.assertTrue(exported["records"]["lin"])
-        finally:
-            await runtime.stop()
+        runtime = self.runtime
+        await runtime.submit("lin", "hello")
+        await runtime.update_role("lin", {"persona": "新的记者人设"})
+        exported = await runtime.export_state()
+        self.assertEqual(runtime.project.role_map()["lin"].persona, "新的记者人设")
+        self.assertTrue(exported["records"]["lin"])
 
     async def test_records_restore_submissions_and_outputs_on_restart(self) -> None:
         """同一记录目录重启后恢复提交摘要与输出投影。"""
@@ -338,7 +341,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             first = open_runtime(EXAMPLES / "story.json", save_dir=directory)
             await first.start()
             await first.submit("lin", "hello")
-            await first.stop()
+            await first.close()
 
             second = open_runtime(EXAMPLES / "story.json", save_dir=directory)
             await second.start()
@@ -348,58 +351,46 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(snapshot["submissions"])
                 self.assertEqual(snapshot["submissions"][0]["status"], "completed")
             finally:
-                await second.stop()
+                await second.close()
 
     async def test_role_dictionary_updates_merge_project_and_live_card(self) -> None:
         """字典字段更新在项目定义与活角色卡之间保持相同合并语义。"""
-        runtime = open_runtime(EXAMPLES / "story.json")
-        await runtime.start()
-        try:
-            before = runtime.project.role_map()["lin"].data
-            await runtime.update_role("lin", {"data": {"review_key": "new"}})
-            self.assertEqual(
-                runtime.project.role_map()["lin"].data["review_key"], "new"
-            )
-            for key, value in before.items():
-                self.assertEqual(runtime.project.role_map()["lin"].data[key], value)
-            card = runtime._session.get_role_view("lin").card
-            self.assertEqual(card.data["review_key"], "new")
-        finally:
-            await runtime.stop()
+        runtime = self.runtime
+        before = runtime.project.role_map()["lin"].data
+        await runtime.update_role("lin", {"data": {"review_key": "new"}})
+        self.assertEqual(
+            runtime.project.role_map()["lin"].data["review_key"], "new"
+        )
+        for key, value in before.items():
+            self.assertEqual(runtime.project.role_map()["lin"].data[key], value)
+        card = runtime._session.get_role_view("lin").card
+        self.assertEqual(card.data["review_key"], "new")
 
     async def test_profile_switch_preserves_outputs(self) -> None:
         """切换策略应保留输出与运行状态。"""
-        runtime = open_runtime(EXAMPLES / "story.json")
-        await runtime.start()
-        try:
-            await runtime.submit("lin", "hello")
-            await runtime.set_profile("reactive")
-            snapshot = runtime.snapshot()
-            self.assertEqual(snapshot["profile"]["name"], "reactive")
-            self.assertEqual(len(snapshot["outputs"]), 1)
-            self.assertTrue(snapshot["running"])
-        finally:
-            await runtime.stop()
+        runtime = self.runtime
+        await runtime.submit("lin", "hello")
+        await runtime.set_profile("reactive")
+        snapshot = runtime.snapshot()
+        self.assertEqual(snapshot["profile"]["name"], "reactive")
+        self.assertEqual(len(snapshot["outputs"]), 1)
+        self.assertTrue(snapshot["running"])
 
     async def test_reset_clears_outputs_and_trace(self) -> None:
         """重置运行应清空输出、提交与事件记录。"""
-        runtime = open_runtime(EXAMPLES / "story.json")
-        await runtime.start()
-        try:
-            await runtime.submit("lin", "hello")
-            await runtime.reset()
-            snapshot = runtime.snapshot()
-            self.assertEqual(snapshot["outputs"], [])
-            self.assertEqual(snapshot["submissions"], [])
-            self.assertTrue(
-                snapshot["events"]
-                and all(
-                    event["name"] == "role_opened"
-                    for event in snapshot["events"]
-                )
+        runtime = self.runtime
+        await runtime.submit("lin", "hello")
+        await runtime.reset()
+        snapshot = runtime.snapshot()
+        self.assertEqual(snapshot["outputs"], [])
+        self.assertEqual(snapshot["submissions"], [])
+        self.assertTrue(
+            snapshot["events"]
+            and all(
+                event["name"] == "role_opened"
+                for event in snapshot["events"]
             )
-        finally:
-            await runtime.stop()
+        )
 
     async def test_speech_profile_strips_mock_tool_calls(self) -> None:
         """纯说话模板应把 mock 的工具调用收敛为文本输出。"""
@@ -433,38 +424,30 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_audience_is_rejected(self) -> None:
         """未知受众应在提交前报错。"""
-        runtime = open_runtime(EXAMPLES / "story.json")
-        await runtime.start()
-        try:
-            with self.assertRaisesRegex(ValueError, "受众不存在"):
-                await runtime.submit("missing", "hello")
-        finally:
-            await runtime.stop()
+        runtime = self.runtime
+        with self.assertRaisesRegex(ValueError, "受众不存在"):
+            await runtime.submit("missing", "hello")
 
     async def test_unknown_reveal_does_not_partially_apply_other_facts(self) -> None:
         """一次提交包含未知事实时，已知事实也不会被提前写入台账。"""
-        runtime = open_runtime(EXAMPLES / "story.json")
-        await runtime.start()
-        try:
-            before = next(
-                fact
-                for fact in runtime.snapshot()["facts"]
-                if fact["id"] == "cut_wire"
-            )["holders"]
-            with self.assertRaisesRegex(ValueError, "事实不存在"):
-                await runtime.submit(
-                    "lin",
-                    "hello",
-                    reveals=["cut_wire", "missing"],
-                )
-            after = next(
-                fact
-                for fact in runtime.snapshot()["facts"]
-                if fact["id"] == "cut_wire"
-            )["holders"]
-            self.assertEqual(after, before)
-        finally:
-            await runtime.stop()
+        runtime = self.runtime
+        before = next(
+            fact
+            for fact in runtime.snapshot()["facts"]
+            if fact["id"] == "cut_wire"
+        )["holders"]
+        with self.assertRaisesRegex(ValueError, "事实不存在"):
+            await runtime.submit(
+                "lin",
+                "hello",
+                reveals=["cut_wire", "missing"],
+            )
+        after = next(
+            fact
+            for fact in runtime.snapshot()["facts"]
+            if fact["id"] == "cut_wire"
+        )["holders"]
+        self.assertEqual(after, before)
 
     async def test_submit_results_and_events_redact_project_secrets(self) -> None:
         """提交返回值中的结果与事件不泄露项目 secrets 值。"""
@@ -507,10 +490,13 @@ class FactReplayTests(unittest.IsolatedAsyncioTestCase):
                 names = [event["name"] for event in first.snapshot()["events"]]
                 self.assertEqual(names.count("studio_reveal"), 1)
             finally:
-                await first.stop()
+                await first.close()
 
             second = open_runtime(EXAMPLES / "story.json", save_dir=directory)
-            self.assertEqual(_holders(second, "cut_wire"), ["lin", "zhou"])
+            try:
+                self.assertEqual(_holders(second, "cut_wire"), ["lin", "zhou"])
+            finally:
+                await second.close()
 
 
 class MutationLockTests(unittest.IsolatedAsyncioTestCase):
@@ -632,6 +618,19 @@ class SnapshotWindowTests(unittest.TestCase):
         self.assertEqual(
             snapshot["events"][-1]["data"]["index"], EVENT_WINDOW + 99
         )
+
+    def test_record_projection_reuses_cache_until_records_change(self) -> None:
+        """无新记录时复用投影；追加记录后重新构建。"""
+        runtime = StudioRuntime(
+            StudioProject.from_dict(make_template("game"))
+        )
+        runtime.snapshot()
+        first = runtime._snapshot_projection
+        runtime.snapshot()
+        self.assertIs(runtime._snapshot_projection, first)
+        runtime._store.append("dummy", {"index": 0})
+        runtime.snapshot()
+        self.assertIsNot(runtime._snapshot_projection, first)
 
 
 def _holders(runtime: StudioRuntime, fact_id: str) -> list[str]:

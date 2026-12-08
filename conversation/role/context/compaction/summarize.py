@@ -28,6 +28,7 @@ from .compact import (
 from .strategy import (
     _split_rounds,
     compact_characters,
+    split_recent_rounds,
     truncate_history_to_tokens,
 )
 
@@ -67,11 +68,6 @@ class _SummaryEntry:
 
     digests: tuple[str, ...]
     summary: str
-
-    @property
-    def covered(self) -> int:
-        """已覆盖的消息条数。"""
-        return len(self.digests)
 
 
 def _overlap_len(cached: tuple[str, ...], new: tuple[str, ...]) -> int:
@@ -355,16 +351,9 @@ def _split_recent_rounds(
 ) -> tuple[list[list[Message]], list[list[Message]]]:
     """按比例保留最近整轮；最新轮即使超预算也保留。"""
     budget = max(1, int(max_tokens * ratio))
-    recent: list[list[Message]] = []
-    used = 0
-    for round_messages in reversed(rounds):
-        round_tokens = counter.estimate_messages(round_messages)
-        if recent and used + round_tokens > budget:
-            break
-        recent.append(round_messages)
-        used += round_tokens
-    recent.reverse()
-    return recent, rounds[: len(rounds) - len(recent)]
+    return split_recent_rounds(
+        rounds, budget, counter.estimate_messages
+    )
 
 
 def _clamp_ratio(value) -> float:

@@ -25,7 +25,6 @@ from conversation.role.agent.tools import (
 from conversation.role.context.builder import ContextBuilder
 from conversation.role.context.sources import DialogueHistory
 from conversation.role.hooks import RoleHookAPI, RoleHooks
-from conversation.role.protocols import AgentTurnHost
 from conversation.role.provider.capabilities import (
     ContextWindowExceeded,
     prepare_request,
@@ -59,6 +58,7 @@ from conversation.role.types import (
     RolePatch,
     RoleUpdate,
     RoleViewOptions,
+    RoleWritePolicy,
     RuntimeCommands,
     StabilityTier,
     ToolCall,
@@ -73,6 +73,7 @@ from conversation.role.types import (
 )
 from conversation.turn_events import HistoryCommitted, TurnAborted
 from conversation.types import EffectResult, EventStream
+from tests.support.fakes import RoleTurnHost, ToolThenSpeechProvider
 from tests.support.harness import build as build_scenario
 from tests.support.mock_provider import MockProvider
 
@@ -287,55 +288,6 @@ class ToolOutputLimitTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(files[0].read_text(encoding="utf-8"), text)
 
 
-class _ToolThenSpeechProvider:
-    """首轮请求工具，次轮返回台词的 provider。"""
-
-    def __init__(self) -> None:
-        """保存模型请求。"""
-        self.requests = []
-
-    async def complete(self, request):
-        """按请求次数返回工具调用或最终台词。"""
-        self.requests.append(request)
-        if len(self.requests) == 1:
-            return LLMResponse(
-                text="",
-                tool_calls=[ToolCall("call:1", "look", {})],
-            )
-        return LLMResponse(text='{"say": "done", "actions": []}')
-
-
-class _TurnHost(AgentTurnHost):
-    """RoleAgent 的最小宿主替身。"""
-
-    def __init__(self, token):
-        """保存当前令牌与相位。"""
-        self._token = token
-        self._phase = TurnPhase.IDLE
-
-    @property
-    def phase(self):
-        """观测相位。"""
-        return self._phase
-
-    @property
-    def current_token(self):
-        """当前令牌。"""
-        return self._token
-
-    def advance_phase(self, phase):
-        """忽略测试相位变化。"""
-        return None
-
-    def raise_if_aborted(self):
-        """测试不中止。"""
-        return None
-
-    def raise_if_token_invalid(self, token):
-        """测试不淘汰令牌。"""
-        return None
-
-
 class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
     """工具调用身份、失败观测与单批额度保持一致。"""
 
@@ -381,11 +333,11 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
         token = TurnToken("npc:1", "npc", 1, 0)
         await run_agent_loop(
             LLMRequest(messages=[Message("user", "查看")]),
-            _ToolThenSpeechProvider(),
+            ToolThenSpeechProvider(),
             hooks,
             EventStream(),
             RoleCard("npc"),
-            _TurnHost(token),
+            RoleTurnHost(token),
             hook_context=RoleHookContext(token),
             response_parser=DefaultResponseParser(),
             tool_executor=look,
@@ -437,7 +389,7 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
             hooks,
             EventStream(),
             RoleCard("npc"),
-            _TurnHost(token),
+            RoleTurnHost(token),
             hook_context=RoleHookContext(token),
             response_parser=DefaultResponseParser(),
             tool_executor=look,
@@ -476,11 +428,11 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
                 token = TurnToken("npc:1", "npc", 1, 0)
                 await run_agent_loop(
                     LLMRequest(messages=[Message("user", "查看")]),
-                    _ToolThenSpeechProvider(),
+                    ToolThenSpeechProvider(),
                     hooks,
                     events,
                     RoleCard("npc"),
-                    _TurnHost(token),
+                    RoleTurnHost(token),
                     hook_context=RoleHookContext(token),
                     response_parser=DefaultResponseParser(),
                     tool_executor=broken,
@@ -527,7 +479,7 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
             RoleHooks(),
             events,
             RoleCard("npc"),
-            _TurnHost(token),
+            RoleTurnHost(token),
             hook_context=RoleHookContext(token),
             response_parser=DefaultResponseParser(),
             tool_executor=look,
@@ -565,7 +517,7 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
             RoleHooks(),
             EventStream(),
             RoleCard("npc"),
-            _TurnHost(token),
+            RoleTurnHost(token),
             hook_context=RoleHookContext(token),
             response_parser=DefaultResponseParser(),
             tool_executor=look,
@@ -633,7 +585,7 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
             RoleHooks(),
             events,
             RoleCard("npc"),
-            _TurnHost(token),
+            RoleTurnHost(token),
             hook_context=RoleHookContext(token),
             response_parser=DefaultResponseParser(),
             tool_executor=look,
@@ -660,7 +612,7 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
             RoleHooks(),
             EventStream(),
             RoleCard("npc", fallback_lines=("离线",)),
-            _TurnHost(token),
+            RoleTurnHost(token),
             hook_context=RoleHookContext(token),
             response_parser=DefaultResponseParser(),
         )
@@ -685,7 +637,7 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
                 RoleHooks(),
                 EventStream(),
                 RoleCard("npc", fallback_lines=("离线",)),
-                _TurnHost(token),
+                RoleTurnHost(token),
                 hook_context=RoleHookContext(token),
                 response_parser=DefaultResponseParser(),
             )
@@ -727,7 +679,7 @@ class AgentEventIsolationTest(unittest.IsolatedAsyncioTestCase):
             RoleHooks(),
             EventStream(),
             RoleCard("npc"),
-            _TurnHost(token),
+            RoleTurnHost(token),
             hook_context=RoleHookContext(token),
             response_parser=DefaultResponseParser(),
             tool_executor=look,
@@ -749,7 +701,7 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
 
         tools = ToolRegistry()
         tools.register("look", look)
-        provider = _ToolThenSpeechProvider()
+        provider = ToolThenSpeechProvider()
         hooks = RoleHooks()
         decisions = []
 
@@ -782,7 +734,7 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
             tool_gateway=tools,
             response_parser=DefaultResponseParser(),
             result_router=DefaultResultRouter(),
-        ).run(role, {"text": "看"}, token, _TurnHost(token))
+        ).run(role, {"text": "看"}, token, RoleTurnHost(token))
         self.assertIsNone(outcome.model_response.say)
         self.assertEqual(outcome.model_response.tool_calls, [])
         self.assertEqual(len(provider.requests), 1)
@@ -799,7 +751,7 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
 
         tools = ToolRegistry()
         tools.register("look", look)
-        provider = _ToolProvider("look")
+        provider = ToolThenSpeechProvider("look")
         hooks = RoleHooks()
         calls = 0
 
@@ -820,7 +772,7 @@ class ToolLoopDecisionTest(unittest.IsolatedAsyncioTestCase):
             tool_gateway=tools,
         )
         token = TurnToken("npc:1", "npc", 1, 0)
-        await role.run_turn({"text": "看"}, token, _RoleContractTurnHost(token))
+        await role.run_turn({"text": "看"}, token, RoleTurnHost(token))
         self.assertEqual(len(provider.requests), 2)
         self.assertEqual(provider.requests[0].data, {"trace": "x"})
         self.assertEqual(provider.requests[1].data, {"trace": "x"})
@@ -835,7 +787,7 @@ class RoleHookContextTest(unittest.IsolatedAsyncioTestCase):
         """LLM、parse 与 tool 钩子通过公共 Pipeline 路径端到端执行。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(
-                _ToolProvider("look"), save_dir=directory
+                ToolThenSpeechProvider("look"), save_dir=directory
             )
             seen = []
             contexts = []
@@ -893,7 +845,7 @@ class RoleHookContextTest(unittest.IsolatedAsyncioTestCase):
     async def test_async_role_hooks_are_awaited(self):
         """异步请求变换、响应变换与工具闸门都必须真实执行。"""
         with tempfile.TemporaryDirectory() as directory:
-            provider = _ToolProvider("look")
+            provider = ToolThenSpeechProvider("look")
             h = await build_scenario(provider, save_dir=directory)
             seen = []
 
@@ -931,56 +883,6 @@ class RoleHookContextTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(
                 all(request.model == "cheap" for request in provider.requests)
             )
-
-
-class _ToolProvider:
-    """先请求工具，再返回最终台词的 provider。"""
-
-    def __init__(self, tool_name: str = "ping") -> None:
-        """保存两次模型请求与首轮工具名。"""
-        self.requests: list[LLMRequest] = []
-        self.tool_name = tool_name
-
-    async def complete(self, request: LLMRequest) -> LLMResponse:
-        """第一轮返回原生工具调用，第二轮返回台词。"""
-        self.requests.append(request)
-        if len(self.requests) == 1:
-            return LLMResponse(
-                text="",
-                tool_calls=[ToolCall("call:1", self.tool_name, {})],
-            )
-        return LLMResponse(text='{"say": "done", "actions": []}')
-
-
-class _RoleContractTurnHost(AgentTurnHost):
-    """RoleAgent 需要的最小回合宿主。"""
-
-    def __init__(self, token: TurnToken) -> None:
-        """保存当前令牌与相位。"""
-        self._token = token
-        self._phase = TurnPhase.IDLE
-
-    @property
-    def phase(self) -> TurnPhase:
-        """观测相位。"""
-        return self._phase
-
-    @property
-    def current_token(self) -> TurnToken:
-        """当前令牌。"""
-        return self._token
-
-    def advance_phase(self, phase: TurnPhase) -> None:
-        """更新观测相位。"""
-        self._phase = phase
-
-    def raise_if_aborted(self) -> None:
-        """测试宿主不中止。"""
-        return None
-
-    def raise_if_token_invalid(self, token: TurnToken) -> None:
-        """测试宿主不淘汰令牌。"""
-        return None
 
 
 class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
@@ -1030,7 +932,7 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
             )
         )
         token = TurnToken("x:1", "x", 1, 0)
-        await role.run_turn({"text": "go"}, token, _RoleContractTurnHost(token))
+        await role.run_turn({"text": "go"}, token, RoleTurnHost(token))
         self.assertEqual(len(requests), 1)
         history = requests[0].history
         self.assertEqual(history[0].content.split("\n")[-1], "已知")
@@ -1060,6 +962,41 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(role.tool_schemas(), [])
         schema = role.response_schema()
         self.assertEqual(schema["properties"]["tools"]["items"], {"type": "object"})
+
+    async def test_model_tools_without_declared_schema_are_rejected_once(self):
+        """未声明工具时模型仍输出工具调用：一次拒绝后结束，不反复请求。"""
+        requests = []
+
+        class Provider:
+            """始终返回工具调用，验证没有执行入口时不会进入工具循环。"""
+
+            async def complete(self, request):
+                """记录请求并返回带工具调用的响应。"""
+                requests.append(request)
+                return LLMResponse(
+                    text=json.dumps(
+                        {
+                            "say": None,
+                            "actions": [],
+                            "tools": [{"name": "look", "arguments": {}}],
+                        }
+                    )
+                )
+
+        rejected = []
+        events = EventStream()
+        events.on_event(ToolRejected, rejected.append)
+        role = _make_role(
+            RoleCard("x"),
+            provider=Provider(),
+            events=events,
+        )
+        token = TurnToken("x:1", "x", 1, 0)
+        await role.run_turn({"text": "go"}, token, RoleTurnHost(token))
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(
+            [event.reason for event in rejected], ["tools_not_configured"]
+        )
 
     async def test_role_accepts_custom_context_pipeline(self):
         """Role 只依赖 ContextProtocol 协议，可替换上下文实现。"""
@@ -1101,7 +1038,7 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
         role = _make_role(RoleCard("x"), context=_Pipeline())
         token = TurnToken("x:1", "x", 1, 0)
-        await role.run_turn({"text": "go"}, token, _RoleContractTurnHost(token))
+        await role.run_turn({"text": "go"}, token, RoleTurnHost(token))
         self.assertEqual(calls, ["build", "compact"])
 
     async def test_tool_declarations_read_live_configs_mid_turn(self):
@@ -1144,7 +1081,7 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
             )
             return ToolResult(call.call_id, True, {})
 
-        class CommittingHost(_RoleContractTurnHost):
+        class CommittingHost(RoleTurnHost):
             """真正提交 step 补丁。"""
 
             def __init__(self, token, role):
@@ -1192,7 +1129,7 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 "properties": {},
             },
         )
-        provider = _ToolProvider()
+        provider = ToolThenSpeechProvider("ping")
         card = RoleCard("x", "测试", "设定")
         role = _make_role(
             card,
@@ -1202,7 +1139,7 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
         )
         token = TurnToken("x:1", "x", 1, 0)
         outcome = await role.run_turn(
-            {"text": "go"}, token, _RoleContractTurnHost(token)
+            {"text": "go"}, token, RoleTurnHost(token)
         )
         self.assertEqual(outcome.model_response.say, "done")
         self.assertEqual(len(provider.requests), 2)
@@ -1246,7 +1183,7 @@ class RoleAgentIntegrationTest(unittest.IsolatedAsyncioTestCase):
             RoleHooks(),
             EventStream(),
             RoleCard("x", "测试"),
-            _TurnHost(token),
+            RoleTurnHost(token),
             hook_context=RoleHookContext(token),
             response_parser=DefaultResponseParser(),
             tool_executor=look,
@@ -1300,6 +1237,39 @@ class AgentMoodSpeak:
                             "field": "card",
                             "value": {"data": {"mood": "calm"}},
                         }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        )
+
+
+class AgentEscalatingSpeak:
+    """模型尝试同时写卡的多个字段与工具配置。"""
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """返回跨越默认模型边界的角色更新。"""
+        return LLMResponse(
+            text=json.dumps(
+                {
+                    "say": "我记住了。",
+                    "actions": [],
+                    "role_updates": [
+                        {
+                            "field": "card",
+                            "value": {
+                                "data": {"mood": "calm"},
+                                "persona": "被模型改写的人设",
+                            },
+                        },
+                        {
+                            "field": "card",
+                            "value": {"goals": ["模型目标"]},
+                        },
+                        {
+                            "field": "configs",
+                            "value": {"tool": {"allowed": "*"}},
+                        },
                     ],
                 },
                 ensure_ascii=False,
@@ -1386,6 +1356,83 @@ class TurnProductTest(unittest.IsolatedAsyncioTestCase):
             )
             api.close()
 
+    async def test_result_router_sees_refreshed_trigger(self):
+        """ResultRouter 收到的 trigger 与本轮上下文刷新结果一致。"""
+        seen = []
+
+        class Router:
+            """记录路由时看到的 trigger。"""
+
+            def route(self, context, response):
+                """返回空产品并记录 trigger。"""
+                seen.append(context.trigger)
+                return TurnProduct(
+                    role_patch=RolePatch(),
+                    runtime=RuntimeCommands(),
+                )
+
+        class RefreshingHost(RoleTurnHost):
+            """刷新 trigger 并保持稳定版本。"""
+
+            def refresh_trigger(self):
+                """返回刷新后的触发载荷。"""
+                return {"text": "refreshed"}
+
+            def state_version(self):
+                """返回稳定版本。"""
+                return ()
+
+        role = _make_role(
+            RoleCard("x"),
+            provider=AgentPlainSpeak(),
+            result_router=Router(),
+        )
+        token = TurnToken("x:1", "x", 1, 0)
+        await role.run_turn(
+            {"text": "original"}, token, RefreshingHost(token)
+        )
+        self.assertEqual(seen[-1]["text"], "refreshed")
+
+    async def test_model_write_boundary_filters_card_configs(self):
+        """默认模型边界只保留 card.data，人设、目标与配置提权被丢弃。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(
+                AgentEscalatingSpeak(), save_dir=directory
+            )
+            before = h.pipeline.get_role_view("blacksmith")
+            result = await h.pipeline.perceive_role(
+                "blacksmith",
+                {"text": "记住"},
+                source_id="player",
+                message_role="user",
+            )
+            after = h.pipeline.get_role_view("blacksmith")
+            self.assertIsNotNone(result)
+            self.assertEqual(after.card.data["mood"], "calm")
+            self.assertEqual(after.card.persona, before.card.persona)
+            self.assertEqual(after.card.goals, before.card.goals)
+            self.assertEqual(after.configs, before.configs)
+
+    async def test_model_write_boundary_accepts_configured_fields(self):
+        """策略显式加入 card.goals 后，模型无需把目标塞进 data。"""
+        policy = RoleWritePolicy(
+            model=frozenset({"card.data", "card.goals"})
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(
+                AgentEscalatingSpeak(),
+                save_dir=directory,
+                role_write_policy=policy,
+            )
+            await h.pipeline.perceive_role(
+                "blacksmith",
+                {"text": "记住"},
+                source_id="player",
+                message_role="user",
+            )
+            view = h.pipeline.get_role_view("blacksmith")
+            self.assertEqual(view.card.goals, ("模型目标",))
+            self.assertEqual(view.card.data["mood"], "calm")
 
     async def test_custom_result_router_controls_role_patch_and_runtime(self):
         """开发者可取消默认历史、改角色卡并指定唯一 Runtime 输出。"""

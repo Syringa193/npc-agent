@@ -128,71 +128,57 @@ class CrashRecoveryTest(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
-    async def test_postcommit_kill_repairs_without_restart(self):
-        """动作分发中 kill：只补偿，不重放模型或动作。"""
+    async def test_meeting_kill_reports_interruption_not_restart(self):
+        """会议回合中 kill：只修复并补偿，不重开为单角色回合。"""
         with tempfile.TemporaryDirectory() as directory:
-            self._kill_child("postcommit", directory)
+            self._kill_child("meeting", directory)
             pipeline, provider, recovered, compensations = await self._recover(
                 directory
             )
             self.assertEqual(
                 [turn.status for turn in pipeline.recovery_report.turns],
-                ["started_postcommit"],
+                ["started_precommit"],
             )
             self.assertEqual(provider.calls, 0)
             self.assertEqual(len(recovered), 1)
-            self.assertEqual(len(compensations), 1)
             self.assertEqual(
-                compensations[0].kind, "recovered_postcommit"
+                [item.kind for item in compensations],
+                ["meeting_interrupted"],
             )
             self.assertTrue(
                 any(
-                    record.kind == "action_intent"
+                    record.kind == "meeting_opened"
                     for record in pipeline.records.read()
                 )
             )
 
-
-    async def test_commit_kill_repairs_without_restart(self):
-        """提交后、effect 发送前 kill：只补偿，不重放模型或动作。"""
-        with tempfile.TemporaryDirectory() as directory:
-            self._kill_child("commit", directory)
-            pipeline, provider, recovered, compensations = await self._recover(
-                directory
-            )
-            self.assertEqual(
-                [turn.status for turn in pipeline.recovery_report.turns],
-                ["started_postcommit"],
-            )
-            self.assertEqual(provider.calls, 0)
-            self.assertEqual(len(recovered), 1)
-            self.assertEqual(
-                [item.kind for item in compensations],
-                ["recovered_postcommit"],
-            )
-            kinds = [record.kind for record in pipeline.records.read()]
-            self.assertIn("role_patch_committed", kinds)
-            self.assertNotIn("action_intent", kinds)
-
-    async def test_effect_send_kill_leaves_sent_without_result(self):
-        """效果发送中 kill：保留发送事实，恢复只补偿且不重发。"""
-        with tempfile.TemporaryDirectory() as directory:
-            self._kill_child("effect", directory)
-            pipeline, provider, recovered, compensations = await self._recover(
-                directory
-            )
-            self.assertEqual(
-                [turn.status for turn in pipeline.recovery_report.turns],
-                ["started_postcommit"],
-            )
-            self.assertEqual(provider.calls, 0)
-            self.assertEqual(
-                [item.kind for item in compensations],
-                ["recovered_postcommit"],
-            )
-            kinds = [record.kind for record in pipeline.records.read()]
-            self.assertIn("effect_sent", kinds)
-            self.assertNotIn("effect_result", kinds)
+    async def test_postcommit_kill_modes_repair_without_restart(self):
+        """三种提交后窗口都只补偿，并保留各自已落地的事实。"""
+        cases = (
+            ("postcommit", "action_intent", None),
+            ("commit", "role_patch_committed", "action_intent"),
+            ("effect", "effect_sent", "effect_result"),
+        )
+        for mode, present, absent in cases:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                self._kill_child(mode, directory)
+                pipeline, provider, recovered, compensations = await self._recover(
+                    directory
+                )
+                self.assertEqual(
+                    [turn.status for turn in pipeline.recovery_report.turns],
+                    ["started_postcommit"],
+                )
+                self.assertEqual(provider.calls, 0)
+                self.assertEqual(len(recovered), 1)
+                self.assertEqual(
+                    [item.kind for item in compensations],
+                    ["recovered_postcommit"],
+                )
+                kinds = [record.kind for record in pipeline.records.read()]
+                self.assertIn(present, kinds)
+                if absent is not None:
+                    self.assertNotIn(absent, kinds)
 
     async def test_recovery_kill_resumes_persisted_restart(self):
         """恢复中再崩：事实不重复上报，已记录的重开意图继续执行。"""

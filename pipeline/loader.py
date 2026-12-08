@@ -405,7 +405,7 @@ def _host_version() -> str:
     try:
         return importlib.metadata.version("npc-agent")
     except importlib.metadata.PackageNotFoundError:
-        return "0.91.0"
+        return "0.92.0"
 
 
 def _version_tuple(value: str) -> tuple[int, ...]:

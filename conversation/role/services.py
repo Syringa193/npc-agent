@@ -19,6 +19,7 @@ from .types import (
     RolePatch,
     RoleUpdate,
     RoleUpdateError,
+    RoleWriter,
     ToolPolicy,
     _tuple_field,
 )
@@ -86,16 +87,31 @@ def _restore_state(role: "Role", state: _RoleSnapshot) -> None:
     role._local_seq = state.local_seq
 
 
-def apply_patch(role: "Role", patch: RolePatch) -> RolePatch:
-    """原子应用字段更新与历史追加，并一次性提交角色记录。
+def apply_patch(
+    role: "Role",
+    patch: RolePatch,
+    *,
+    writer: RoleWriter = RoleWriter.HOST,
+) -> RolePatch:
+    """按写入来源校验边界，原子应用字段更新与历史追加并提交角色记录。
 
     `card` 支持 RoleCard 或直接字段映射；configs 按键合并，已知的 context/tool
-    配置在提交前校验，未知键原样保存；`history` 只做追加。角色状态先在本事务
-    内修改，再由 RoleStore 一次提交记录，失败回滚全部状态。返回值仍是 RolePatch：
-    已提交的历史以一条 `RoleUpdate("history", 已提交历史)` 表示。
+    配置在提交前校验，未知键原样保存；`history` 只做追加。越界更新整体拒绝，
+    不进行部分应用。角色状态先在本事务内修改，再由 RoleStore 一次提交记录，
+    失败回滚全部状态。返回值仍是 RolePatch：已提交的历史以一条
+    `RoleUpdate("history", 已提交历史)` 表示。
     """
+    if not isinstance(writer, RoleWriter):
+        raise RoleUpdateError("未知的角色写入来源")
     if not patch.updates:
         return RolePatch()
+
+    for update in patch.updates:
+        filtered = role._write_policy.filter_update(writer, update)
+        if filtered is None or filtered != update:
+            raise RoleUpdateError(
+                f"写入来源 {writer.value} 无权修改字段: {update.field}"
+            )
 
     previous = _capture_state(role)
     audit_updates: list[RoleUpdate] = []

@@ -22,6 +22,7 @@ from .types import (
     RoleViewOptions,
     RoleState,
     RoleUpdateError,
+    RoleWriter,
 )
 
 if TYPE_CHECKING:
@@ -93,35 +94,36 @@ class RoleManager:
             say_stream=say_stream,
         )
 
-    def apply(self, role_id: str, patch: RolePatch) -> RolePatch:
+    def apply(
+        self,
+        role_id: str,
+        patch: RolePatch,
+        *,
+        writer: RoleWriter = RoleWriter.HOST,
+    ) -> RolePatch:
         """通过唯一写入口提交字段补丁；角色不存在时明确拒绝。"""
         role = self._roles.get(role_id)
         if role is None:
             raise RoleUpdateError(f"角色不存在: {role_id}")
-        return role.apply_patch(patch)
+        return role.apply_patch(patch, writer=writer)
 
     def record_observation(
         self,
         role_id: str,
         observation: HistoryObservation | HistoryEntry,
+        *,
+        writer: RoleWriter = RoleWriter.INTERNAL,
     ) -> HistoryEntry:
         """渲染并追加一条角色视角历史；返回实际提交的条目。"""
         role = self._roles.get(role_id)
         if role is None:
             raise RoleUpdateError(f"角色不存在: {role_id}")
         entry = role.render_history(observation)
-        patch = role.apply_patch(RolePatch.history_append(entry))
-        for update in patch.updates:
-            if update.field != "history":
-                continue
-            values = (
-                update.value
-                if isinstance(update.value, (list, tuple))
-                else (update.value,)
-            )
-            if values and isinstance(values[-1], HistoryEntry):
-                return values[-1]
-        return entry
+        patch = role.apply_patch(
+            RolePatch.history_append(entry), writer=writer
+        )
+        entries = patch.history_entries()
+        return entries[-1] if entries else entry
 
     def view(
         self, role_id: str, options: RoleViewOptions | None = None
@@ -140,22 +142,7 @@ class RoleManager:
                 for entry in role.history_snapshot(options.history_limit)
                 if entry.seq > options.history_after_seq
             )
-        records: tuple[Record, ...] = ()
-        if options.include_records:
-            records = tuple(
-                record
-                for record in self._role_store.records(role_id)
-                if (
-                    record.seq > options.record_after_seq
-                    and (
-                        options.record_kinds is None
-                        or record.kind in options.record_kinds
-                    )
-                )
-            )
-            if options.record_limit is not None:
-                records = records[: options.record_limit]
-        return replace(base, history=history, records=records)
+        return replace(base, history=history)
 
     def records(self, role_id: str) -> list["Record"]:
         """返回角色全部权威记录，包含已关闭角色；供审计与存档读取。"""

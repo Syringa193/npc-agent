@@ -8,24 +8,8 @@ from conversation.extension.meeting import (
     MeetingRuntime,
     MeetingTurn,
 )
-from conversation.role.types import LLMRequest, LLMResponse
-
+from tests.support.fakes import NumberedProvider
 from tests.support.harness import build
-
-
-class NumberedProvider:
-    """按调用顺序返回可识别的离线发言。"""
-
-    def __init__(self) -> None:
-        """初始化调用计数。"""
-        self.calls = 0
-
-    async def complete(self, request: LLMRequest) -> LLMResponse:
-        """返回一句带序号的发言。"""
-        self.calls += 1
-        return LLMResponse(
-            text='{"say": "发言%d", "actions": []}' % self.calls
-        )
 
 
 def _floor(view, candidates):

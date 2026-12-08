@@ -40,8 +40,6 @@ _register(
     "msg_append", "role", _S, "RoleStore.save",
     "RoleStore._Projection / detect_committed_steps",
 )
-_register("msg_modify", "role", _S, "遗留（已停产）", "RoleStore._Projection")
-_register("msg_delete", "role", _S, "遗留（已停产）", "RoleStore._Projection")
 _register("role_update", "role", _A, "RoleStore.save", "RoleStore.records 审计")
 _register(
     "role_checkpoint", "role", _D,
@@ -52,7 +50,7 @@ _register(
 # -- runtime 域：准入/回合/效果/用量账本 ↔ recovery 投影 ------------------
 _register("turn_ticket", "runtime", _S, "RoleRuntime._admit", "project_turn_ledger")
 _register("turn_started", "runtime", _S, "Turn._run", "project_turn_ledger")
-_register("turn_built", "runtime", _S, "Turn._generate", "project_turn_ledger")
+_register("turn_built", "runtime", _A, "Turn._generate", "事件窗口 + trace_records")
 _register(
     "role_patch_committed", "runtime", _S,
     "Turn.commit_step/Turn._commit_spoken_partial", "project_turn_ledger",
@@ -103,8 +101,7 @@ _register(
 )
 _register(
     "turn_ledger_snapshot", "runtime", _D,
-    "RoleRuntime._write_terminal_snapshot/"
-    "SingleRuntime._write_ledger_snapshot/_ensure_recovered",
+    "RoleRuntime._write_terminal_snapshot/SingleRuntime._ensure_recovered",
     "initial_states_from_snapshots",
 )
 _register(

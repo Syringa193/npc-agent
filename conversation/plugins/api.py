@@ -77,12 +77,6 @@ class PluginAPI:
         self._subscriptions.append(unsub)
         return unsub
 
-    def on_observe(self, name: str, fn: Callable) -> Callable[[], None]:
-        """按稳定名称订阅事件，返回退订函数。"""
-        unsub = self._events.on_observe(name, fn)
-        self._subscriptions.append(unsub)
-        return unsub
-
     # -- 固定相位 --------------------------------------------------------
     def _track(self, handle: Callable[[], None] | None) -> None:
         """把注册返回的撤销句柄记入插件账本。"""
@@ -148,16 +142,9 @@ class PluginAPI:
     def register_route_middleware(
         self,
         middleware: Callable[[Effect], Effect | EffectDrop | None],
-        *,
-        source_id: str | None = None,
-        target_id: str | None = None,
     ) -> None:
-        """注册按边过滤的效果路由中间件，支持改写或带原因丢弃。"""
-        self._track(
-            self._register_route_middleware(
-                middleware, source_id=source_id, target_id=target_id
-            )
-        )
+        """注册效果路由中间件，支持改写或带原因丢弃。"""
+        self._track(self._register_route_middleware(middleware))
 
     def register_effect(
         self,

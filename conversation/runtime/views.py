@@ -82,6 +82,11 @@ class SchedulerReadPort(Protocol):
         """返回调度器状态快照。"""
         ...
 
+    @property
+    def inflight_count(self) -> int:
+        """返回占槽执行中的票数。"""
+        ...
+
     def queued_tickets(self, role_id: str) -> list[Any]:
         """返回某角色排队中的取餐票。"""
         ...
@@ -265,6 +270,11 @@ class SchedulerView:
     def snapshot(self) -> dict:
         """返回调度器快照。"""
         return self._scheduler.snapshot()
+
+    @property
+    def inflight_count(self) -> int:
+        """返回占槽执行中的票数。"""
+        return self._scheduler.inflight_count
 
     def queued_tickets(self, role_id: str) -> list[Any]:
         """返回某角色排队中的取餐票快照。"""

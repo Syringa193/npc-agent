@@ -1,6 +1,7 @@
 """Pipeline 与 GameSession 测试：预设、边界、门面生命周期及动作回执。"""
 
 
+import asyncio
 import tempfile
 import unittest
 from dataclasses import replace
@@ -11,7 +12,7 @@ from conversation.actions import Emote, Say
 from conversation.role.context.builder import ContextBuilder
 from conversation.role.context.sources import dialogue_sources
 from conversation.role.store.record_store import JsonRecordStore
-from conversation.role.types import LLMRequest, LLMResponse
+from conversation.role.types import HistoryEntry, LLMRequest, LLMResponse
 from conversation.runtime import SingleRuntime
 from conversation.turn_events import (
     ActionExecuted,
@@ -25,8 +26,9 @@ from conversation.types import (
     Effect,
     EventStream,
     GameResponse,
-    GameView,
     InboundDrop,
+    RecoveryAction,
+    TurnAbortOutcome,
 )
 from inbound import BroadcastAdapter, EngineEvent, direct_event, group_resolver
 from interfaces import ActionContext, BoundaryHooks
@@ -48,6 +50,21 @@ class CountingProvider:
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """返回一句固定台词。"""
         self.calls += 1
+        return LLMResponse(text='{"say": "话", "actions": []}')
+
+
+class GatedProvider(CountingProvider):
+    """调用后等待显式放行的 provider。"""
+
+    def __init__(self) -> None:
+        """创建闸门。"""
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """计数后等待放行。"""
+        self.calls += 1
+        await self.gate.wait()
         return LLMResponse(text='{"say": "话", "actions": []}')
 
 
@@ -152,22 +169,6 @@ class BoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await hooks.event_received(object()))
 
 
-class _Game:
-    """最小游戏端口替身。"""
-
-    def get_world_state(self):
-        """返回空世界状态。"""
-        return {}
-
-    def get_role_view(self, role_id):
-        """返回空角色视图。"""
-        return GameView(role_id)
-
-    async def dispatch(self, role_id, response, turn_id="", step=0):
-        """不交付任何动作。"""
-        return []
-
-
 class DefaultsTest(unittest.IsolatedAsyncioTestCase):
     """预设档位与逐项开关。"""
 
@@ -192,7 +193,7 @@ class DefaultsTest(unittest.IsolatedAsyncioTestCase):
             builder = ContextBuilder()
             for contributor in dialogue_sources("世界"):
                 builder.register(contributor)
-            game = _Game()
+            game = HeadlessGameAdapter()
             pipeline = Pipeline(
                 llm_provider=None,
                 context_builder=builder,
@@ -223,7 +224,7 @@ class DefaultsTest(unittest.IsolatedAsyncioTestCase):
                 context_builder=ContextBuilder(),
                 record_store=JsonRecordStore(Path(directory) / "records.jsonl"),
                 game_input=None,
-                game_output=_Game(),
+                game_output=HeadlessGameAdapter(),
             )
             with self.assertRaisesRegex(ValueError, "未知预设"):
                 install_preset(pipeline, preset="missing")
@@ -339,6 +340,154 @@ class GameSessionTest(unittest.IsolatedAsyncioTestCase):
             await session.stop()
 
 
+    async def test_start_is_idempotent(self):
+        """重复 start 只启动一次适配器生命周期。"""
+        class CountingLifecycle(HeadlessGameAdapter):
+            """统计 start 调用次数的适配器。"""
+
+            def __init__(self) -> None:
+                """初始化父类与调用计数。"""
+                super().__init__()
+                self.starts = 0
+
+            async def start(self) -> None:
+                """记录启动并交给父类。"""
+                self.starts += 1
+                await super().start()
+
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(save_dir=directory)
+            adapter = CountingLifecycle()
+            session = GameSession(h.pipeline, lifecycle=adapter)
+            await session.start()
+            await session.start()
+            self.assertEqual(adapter.starts, 1)
+            await session.stop()
+
+    async def test_build_forwards_timeout_and_recovery_policy(self):
+        """build_game_session 把处理超时与恢复策略传给 Pipeline。"""
+        policy = lambda turn: RecoveryAction.REPAIR
+
+        with tempfile.TemporaryDirectory() as directory:
+            builder = ContextBuilder()
+            for contributor in dialogue_sources("世界"):
+                builder.register(contributor)
+            session = build_game_session(
+                adapter=HeadlessGameAdapter(),
+                input_adapter=BroadcastAdapter(lambda event: []),
+                llm_provider=MockProvider(),
+                context_builder=builder,
+                record_store=JsonRecordStore(Path(directory) / "records.jsonl"),
+                processing_timeout_seconds=0.25,
+                recovery_policy=policy,
+            )
+            runtime = session._pipeline.runtime
+            self.assertEqual(runtime.processing_timeout_seconds, 0.25)
+            self.assertIs(runtime._recovery_policy, policy)
+            await session.stop()
+
+    async def test_session_forwards_abort_turn(self):
+        """GameSession.abort_turn 转发到 runtime，调用方拿到 None。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = GatedProvider()
+            h = await build_scenario(provider, save_dir=directory)
+            session = GameSession(h.pipeline)
+            await session.open_role(make_card("blacksmith"))
+            running = asyncio.create_task(
+                session.perceive_role(
+                    "blacksmith",
+                    {"text": "first"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            for _ in range(200):
+                if provider.calls >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            outcome = await session.abort_turn("blacksmith")
+            self.assertIs(outcome, TurnAbortOutcome.ABORTED)
+            self.assertIsNone(
+                await asyncio.wait_for(running, timeout=1.0)
+            )
+            await h.pipeline.close()
+
+    async def test_session_forwards_recovery_resolutions(self):
+        """GameSession 的 resolve_action/resolve_effect 能清空恢复报告。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(CountingProvider(), save_dir=directory)
+            await h.pipeline.close()
+            h.store.append(
+                "action_intent",
+                {
+                    "role_id": "blacksmith",
+                    "turn_id": "blacksmith:1",
+                    "action_id": "blacksmith:1:action:0",
+                    "action_type": "Say",
+                    "action": {"text": "x"},
+                },
+            )
+            h.store.append(
+                "effect_intent",
+                {
+                    "role_id": "blacksmith",
+                    "source_id": "player",
+                    "kind": "perceive",
+                    "turn_id": "t-1",
+                    "idempotency_key": "effect-1",
+                },
+            )
+            h2 = await build_scenario(CountingProvider(), save_dir=directory)
+            session = GameSession(h2.pipeline)
+            self.assertEqual(len(session.recovery_report.actions), 1)
+            self.assertEqual(len(session.recovery_report.effects), 1)
+            session.resolve_action(
+                "blacksmith",
+                "blacksmith:1",
+                "blacksmith:1:action:0",
+                ok=False,
+                reason="interrupted",
+            )
+            session.resolve_effect("effect-1", delivered=True)
+            self.assertEqual(session.recovery_report.actions, ())
+            self.assertEqual(session.recovery_report.effects, ())
+            await h2.pipeline.close()
+
+    async def test_session_registers_history_renderer(self):
+        """GameSession.register_history_renderer 影响实际写入的历史条目。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(save_dir=directory)
+            session = GameSession(h.pipeline)
+            await session.open_role(make_card("blacksmith"))
+
+            def render(observation):
+                """把自定义感官渲染成角色视角条目。"""
+                return HistoryEntry(
+                    "custom_sense",
+                    {"text": f"custom:{observation.content.get('text')}"},
+                    lane="user",
+                )
+
+            session.register_history_renderer("custom_sense", render)
+            await session.deliver_effect(
+                Effect(
+                    "game",
+                    "blacksmith",
+                    "perceive",
+                    data={"text": "vibration"},
+                    activation=Activation.NEVER,
+                    meta={
+                        "event_kind": "custom_sense",
+                        "modality": "tactile",
+                        "relation": "direct",
+                    },
+                )
+            )
+            entry = session.get_role_history("blacksmith")[0]
+            self.assertEqual(entry.kind, "custom_sense")
+            self.assertEqual(entry.payload["text"], "custom:vibration")
+            await h.pipeline.close()
+
     async def test_optional_capabilities_fail_explicitly(self):
         """未配置输入适配器或状态端口时，相关调用明确报错。"""
         with tempfile.TemporaryDirectory() as directory:
@@ -450,7 +599,7 @@ class PipelineCloseTest(unittest.IsolatedAsyncioTestCase):
                 context_builder=ContextBuilder(),
                 record_store=JsonRecordStore(Path(directory) / "records.jsonl"),
                 game_input=None,
-                game_output=_Game(),
+                game_output=HeadlessGameAdapter(),
                 runtime_cls=FailingRuntime,
             )
             with self.assertRaisesRegex(RuntimeError, "runtime close failed"):

@@ -14,8 +14,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from conversation.turn_events import TurnAborted, TurnCompleted
 
 from .causal import CausalPolicy
-from .priority import AgingRule, PriorityRule
-from .serial import SerialRule
+from .priority import PriorityRule
 
 if TYPE_CHECKING:
     from conversation.types import AdmissionTicket
@@ -113,30 +112,12 @@ def install_priority(api: Any) -> None:
     api.register_scheduler_order(PriorityRule().order)
 
 
-def install_aging(
-    api: Any, *, aging_seconds: float = 30.0, max_boost: int = 100
-) -> None:
-    """安装按请求等待时间增长的 aging 排序策略。"""
-    api.register_scheduler_order(
-        AgingRule(
-            aging_seconds=aging_seconds, max_boost=max_boost
-        ).order
-    )
-
-
-def install_serial(api: Any) -> None:
-    """安装全局单飞就绪规则。"""
-    api.register_scheduler_readiness(SerialRule(api.views.scheduler).is_ready)
-
-
 __all__ = [
     "CompositeRule",
     "FifoRule",
     "SchedulerOrder",
     "SchedulerReadiness",
     "SchedulerRule",
-    "install_aging",
     "install_causal",
     "install_priority",
-    "install_serial",
 ]

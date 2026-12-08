@@ -9,7 +9,7 @@ PluginAPI.set_role_activation_strategy 绑定单个角色。
 from conversation.types import ActivationDecision, ActivationStrategy
 
 from .ambient import ActivationSettings, ambient_activation
-from .binding import ActivationBindings, RoleActivation
+from .binding import ActivationBindings
 from .install import install_activation
 from .threshold import ActivationScore, ScoreRule, threshold_activation
 
@@ -19,7 +19,6 @@ __all__ = [
     "ActivationScore",
     "ActivationSettings",
     "ActivationStrategy",
-    "RoleActivation",
     "ScoreRule",
     "ambient_activation",
     "install_activation",

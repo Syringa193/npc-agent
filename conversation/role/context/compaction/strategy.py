@@ -15,9 +15,9 @@ from .compact import CompactedHistory, CompactionRequest
 MAX_TURNS_OPTION = "max_turns"
 
 
-def _history_chars(history: CompactedHistory) -> int:
-    """统计历史消息总字符数。"""
-    return sum(len(message.content) for message in history)
+def _round_chars(round_messages: list[Message]) -> int:
+    """统计一轮消息的总字符数。"""
+    return sum(len(message.content) for message in round_messages)
 
 
 def _split_rounds(history: CompactedHistory) -> list[list[Message]]:
@@ -38,6 +38,44 @@ def _split_rounds(history: CompactedHistory) -> list[list[Message]]:
     return rounds
 
 
+def split_recent_rounds(
+    rounds: list[list[Message]],
+    budget: int | None,
+    measure,
+) -> tuple[list[list[Message]], list[list[Message]]]:
+    """按预算从最新轮次往前装入；最新一轮永远保留。
+
+    返回 (最近轮次, 更早轮次)，轮内顺序与输入一致。
+    """
+    if budget is None:
+        return list(rounds), []
+    recent: list[list[Message]] = []
+    used = 0
+    for round_messages in reversed(rounds):
+        cost = measure(round_messages)
+        if recent and used + cost > budget:
+            break
+        recent.append(round_messages)
+        used += cost
+    recent.reverse()
+    return recent, rounds[: len(rounds) - len(recent)]
+
+
+def keep_recent_rounds(
+    history: CompactedHistory,
+    budget: int | None,
+    measure,
+) -> CompactedHistory:
+    """按整轮预算保留最近历史；不拆分工具调用与结果。"""
+    if budget is None:
+        return copy.deepcopy(history)
+    rounds = _split_rounds(history)
+    recent, _ = split_recent_rounds(rounds, budget, measure)
+    return copy.deepcopy(
+        tuple(message for round_messages in recent for message in round_messages)
+    )
+
+
 def compact_characters(request: CompactionRequest) -> CompactedHistory:
     """在历史字符预算内保留最近轮次，不拆分工具调用与结果。
 
@@ -45,22 +83,7 @@ def compact_characters(request: CompactionRequest) -> CompactedHistory:
     保留最新一轮——宁可超预算也不让模型看不到最近一次交换，与 token 路径
     的保底语义一致。非历史上下文由 builder 单独保证，不进入本策略。
     """
-    limit = request.max_chars
-    if limit is None or _history_chars(request.history) <= limit:
-        return copy.deepcopy(request.history)
-
-    rounds = _split_rounds(request.history)
-    total = _history_chars(request.history)
-    kept_rounds = list(rounds)
-    while len(kept_rounds) > 1 and total > limit:
-        dropped = kept_rounds.pop(0)
-        total -= _history_chars(tuple(dropped))
-    kept = tuple(
-        message
-        for round_messages in kept_rounds
-        for message in round_messages
-    )
-    return copy.deepcopy(kept)
+    return keep_recent_rounds(request.history, request.max_chars, _round_chars)
 
 
 def truncate_history_to_tokens(
@@ -69,20 +92,10 @@ def truncate_history_to_tokens(
     counter,
 ) -> CompactedHistory:
     """按 token 预算保留最近完整轮次；最新一轮永远保留。"""
-    if max_tokens is None or max_tokens < 0:
+    if max_tokens is not None and max_tokens < 0:
         return copy.deepcopy(history)
-    rounds = _split_rounds(history)
-    kept: list[list[Message]] = []
-    total = 0
-    for round_messages in reversed(rounds):
-        round_tokens = counter.estimate_messages(round_messages)
-        if kept and total + round_tokens > max_tokens:
-            break
-        kept.append(round_messages)
-        total += round_tokens
-    kept.reverse()
-    return copy.deepcopy(
-        tuple(message for round_messages in kept for message in round_messages)
+    return keep_recent_rounds(
+        history, max_tokens, counter.estimate_messages
     )
 
 
@@ -106,5 +119,7 @@ __all__ = [
     "MAX_TURNS_OPTION",
     "compact_characters",
     "compact_turns",
+    "keep_recent_rounds",
+    "split_recent_rounds",
     "truncate_history_to_tokens",
 ]

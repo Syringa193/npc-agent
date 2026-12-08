@@ -1,9 +1,9 @@
-# npc-agent 项目指南（v0.91.0）
+# npc-agent 项目指南（v0.92.0）
 
-> 版本：**0.91.0** ｜ 基线日期：2026-12-08
-> 离线测试：**401 个（通过）** ｜ 场景：**12 个（12/12 通过）** ｜ Studio：**46 个（通过）**
+> 版本：**0.92.0** ｜ 基线日期：2026-12-08
+> 离线测试：**426 个（通过）** ｜ 场景：**12 个（12/12 通过）** ｜ Studio：**48 个（通过）**
 > 文档分工：本文件描述“现在是什么、怎么改”；`PLAN.md` 记录设计依据、
-> extension 判断、未排期路线和版本演进。两者冲突时以代码和本文件为准。
+> extension 判断、路线与版本演进。冲突时以代码和本文件为准。
 
 ## 0. 一页速览
 
@@ -197,7 +197,7 @@ role 实现。`plugins` 不依赖 runtime 执行机制（runtime import plugins�
   上下文、模型、记录、钩子与工具等依赖由构造方直接注入 `Role`，回合
   通过内部 `RoleAgent` 执行；`RoleManager` 是角色目录、生命周期与唯一跨层门面，
   `RoleStore` 负责角色记录的加载、重放与提交。runtime 只持有 `RoleManager`，
-  通过 `view(RoleViewOptions)` 读取活角色（历史与记录按需附带），通过 `records` 读取
+  通过 `view(RoleViewOptions)` 读取活角色（历史按需附带），通过 `records` 读取
   含已关闭角色的审计记录，通过 `apply`（字段补丁）写入，不获取活 `Role` 或原始
   `StoreProtocol`；单角色不变式仍由 `Role` 保证。节点内效果处理器在 RoleRuntime
   的串行入口中调用管理器命令。
@@ -219,8 +219,8 @@ role 实现。`plugins` 不依赖 runtime 执行机制（runtime import plugins�
 
 | 位置 | 内容 |
 |---|---|
-| `conversation/role/protocols.py` | 角色层接口总入口：StoreProtocol、RoleStoreProtocol、ContextProtocol/ContextRolePort/ContextContributor、ProviderProtocol/StreamingProviderProtocol、ResponseParser/SayProjector、ResultRouter、ToolGateway、AgentTurnHost（含 commit_step 默认实现）、SayDeltaPort、RoleHooksPort 与六个 hook 回调、EventSink；实现仍在各子文件夹 |
-| `conversation/role/types.py` | 角色层共享数据合同：Record、RoleCard（内容、内容字段常量、tuple 字段常量）、RoleState（card/configs/history/last_seq）、RoleView（card/configs/turn_count/last_seq；history/records 按 RoleViewOptions 填充）、RoleViewOptions（history/records 读取范围）、RolePatch（纯 RoleUpdate 集合；`from_card_mapping` / `history_append` 构造命令）、RoleUpdate（field/value；history 也是字段更新）、HistoryEntry（已渲染视角条目）、HistoryObservation（投递侧感知事件）、Message、LLMRequest/LLMRequestOptions/LLMResponse/LLMStreamChunk、ContextBlock/AssembledContext、ToolCall/ToolResult、ModelResponse、TurnToken/TurnPhase、TurnProduct/RuntimeCommands/AgentTurnOutcome 与 role 自产事件；trigger_text 统一渲染开放触发载荷，strip_code_fence/to_jsonable 提供文本围栏与 JSON 投影 |
+| `conversation/role/protocols.py` | 角色层接口总入口：StoreProtocol、RoleStoreProtocol、ContextProtocol/ContextRolePort/ContextContributor、ProviderProtocol（可选 `stream` 为 duck-typed 能力）、ResponseParser/SayProjector、ResultRouter、ToolGateway、AgentTurnHost（含 commit_step 默认实现）、SayDeltaPort、RoleHooksPort 与六个 hook 回调、EventSink；实现仍在各子文件夹 |
+| `conversation/role/types.py` | 角色层共享数据合同：Record、RoleCard（内容、内容字段常量、tuple 字段常量）、RoleState（card/configs/history/last_seq）、RoleView（card/configs/turn_count/last_seq；history 按 RoleViewOptions 填充）、RoleViewOptions（历史读取范围）、RolePatch（纯 RoleUpdate 集合；`from_card_mapping` / `history_append` / `history_entries` 命令辅助）、RoleUpdate（field/value；history 也是字段更新）、RoleWriter/RoleWritePolicy（模型/插件/宿主/内部写入边界与字段路径白名单）、HistoryEntry（已渲染视角条目）、HistoryObservation（投递侧感知事件）、Message、LLMRequest/LLMRequestOptions/LLMResponse/LLMStreamChunk、ContextBlock/AssembledContext、ToolCall/ToolResult、ModelResponse、TurnToken/TurnPhase、TurnProduct/RuntimeCommands/AgentTurnOutcome 与 role 自产事件；trigger_text 统一渲染开放触发载荷，is_assistant_speech 判定自身发言，strip_code_fence/to_jsonable 提供文本围栏与 JSON 投影 |
 | `conversation/role/hooks/hook_bus.py` | 通用 HookBus（observe/transform/gate），由 EventStream / BoundaryHooks / RoleHooks 分别复用；事件名称映射归 EventStream |
 | `conversation/types.py` | runtime / 插件 / 适配器共用的中性数据、事件总线、接缝载荷与准入投影：EventStream/EventStreamView、GameView、Activation/ActivationDecision（activate/reason）/ActivationStrategy、Effect/EffectCodec/EffectResult/EffectDrop/EffectReceipt、EffectTarget、InboundDrop、GameResponse/ActionDispatchError/OutputSink、TurnResult/RuntimeResolution/TurnOutput、AdmissionTicket/PendingActivation/SlotState、PreparedTurn、ActivationContext 等；Effect 是外部输入与节点操作的唯一合同，effect_turn_id / internal_cancel 提供效果回合与内部取消的共享构造，permission_for 统一精确/通配权限查找；role 不 import 本合同 |
 | `conversation/effects.py` | 效果机制与默认效果实现：EffectRegistry/GenericEffectCodec、EffectGuardPlugin、install_card_updates |
@@ -243,9 +243,9 @@ role 实现。`plugins` 不依赖 runtime 执行机制（runtime import plugins�
 | `conversation/role/context/compaction/compact.py` | 压缩定义与主流程：`CompactionRequest(history, max_chars, options)`、`CompactionStrategy`、`compact_history` 与错误 |
 | `conversation/role/context/compaction/strategy.py` | 具体压缩策略：按字符预算、按最近轮次保留，以及共享的轮次切分 |
 | `conversation/role/context/compaction/validation.py` | 结果适配与校验：把策略输出归一为 `Message` 元组并检查历史预算 |
-| `conversation/role/store/record_store.py` | MemoryRecordStore / JsonRecordStore：最小有序记录实现，只认识 seq/kind/data |
+| `conversation/role/store/record_store.py` | MemoryRecordStore / JSONL 提交标记日志 / SQLite WAL：最小有序记录实现，只认识 seq/kind/data |
 | `conversation/scheduler/rules.py` | SchedulerRule 协议 + FifoRule/CompositeRule + ORDER/READY 策略类型 + causal/priority/aging/serial 安装入口 |
-| 实现模块内部 | 只在该产出文件里使用的 DTO 与机器（如 TurnState/Turn、OutputGateway） |
+| 实现模块内部 | 只在该产出文件里使用的 DTO 与机器（如 Turn、OutputGateway） |
 
 role 层职责按所有者放置：跨子域共享数据进 `role/types.py`；能力协议与内部端口
 统一进 `role/protocols.py`；Role 的写侧实现进 `role/services.py`。单一能力专属的
@@ -340,7 +340,7 @@ ToolGateway 使用内部能力，不 import conversation 实现。
 - `RoleCard` 保留默认对话字段，同时提供开放 `data`；自定义角色变量与卡更新进入 `data`。
 - `ContextPolicy` 保留字符/token 预算、`allowed_sources`、层内排序 `source_order`
   与刷新/压缩参数；来源专属参数进入 `options`。
-- `ToolPolicy` 固定白名单、`max_rounds`、`max_calls_per_round`、单次超时与开放 `options`；
+- `ToolPolicy` 固定白名单、`max_rounds`、`max_calls_per_round` 与单次超时；
   `max_rounds=0` 同时关闭工具声明与执行；单批超额调用回填 `tool_batch_limit`，不执行工具。
   `after_parse` 可以改写调用，但必须保持唯一非空 call_id，文本工具信封按改写后的响应重建；
   `before_tool_call` 收到调用快照，不能改写待执行参数。
@@ -367,7 +367,7 @@ ToolGateway 使用内部能力，不 import conversation 实现。
   执行参数，不包含 messages，避免 hook 改写实际 Prompt 后与 ContextBuilt/路由上下文不一致。
 - `LLMResponse` 是完整响应；`LLMStreamChunk(text, response)` 是可选流式块，文本增量
   只用于提交前投影，最后一个块的完整 `LLMResponse` 才是解析、提交与记录依据。
-  `StreamingProviderProtocol.stream` 由 `OpenAICompatProvider` 实现；Routing/Retrying/
+  provider 可选实现 `stream` 方法（`OpenAICompatProvider` 已实现）；Routing/Retrying/
   Fallback 在内部不支持流时退化为单个完整块，流式路径不重试已开始的输出。
 - `ProviderCapabilities(model, modalities, context_window)` 是 provider 的可选能力
   声明；`FallbackProvider` 按显式模型优先、路由顺序回退，并在每次尝试前按目标
@@ -389,7 +389,14 @@ ToolGateway 使用内部能力，不 import conversation 实现。
   COMMITTING 由 `RoleManager.apply` 调用 `Role.apply_patch`，DELIVERING 只消费
   Runtime 已解析命令。
 - `RoleUpdate(field, value)`：字段级修改；field 直接对应 Role 的直属属性。
-  写入范围由 Role 校验，history 只追加；`RoleManager.apply(RolePatch)` 是唯一写入口。
+  写入范围由 Role 校验，history 只追加；`RoleManager.apply(RolePatch, writer=...)`
+  是唯一写入口。
+
+- `RoleWriter` / `RoleWritePolicy`：按写入来源限定字段路径。`model` 默认只允许
+  `card.data`（可在装配期增加 `card.goals` 等）；`plugin` 默认允许全部卡内容字段
+  与 `configs`，`internal` 只允许历史追加，`host=None` 不限制。模型
+  `role_updates` 在解析后、`after_parse` 前过滤；插件/宿主/内部写入在
+  `Role.apply_patch` 提交点校验，越界整体拒绝。
 - `RoleError`：角色域错误基类；`TurnAbortedError` / `ResponseParseError` /
   `RoleUpdateError` 等派生；压缩模块内的 `ContextCompactionError` 同样继承它，
   插件可自定义子类。
@@ -423,7 +430,7 @@ ToolGateway 使用内部能力，不 import conversation 实现。
 - `Effect` 外部输入：稳定控制字段与开放 data 分离；不存在单独的感知信封。
 - `AdmissionTicket`：准入账本交给调度器的取餐票；叫号后由 `Turn` 消费。
 - `PendingActivation`：忙时唯一意图批次（多触发合并、多回执共享）；由 RoleRuntime 持有，不归插件。
-- `TurnToken`：回合身份；`TurnState`：活跃 Turn 内部的执行态。
+- `TurnToken`：回合身份；`Turn` 自身持有 phase、中止标志与 step 流状态。
 - `TurnPhase`：单回合观测相位；`SlotState`（types.py）：角色账本只读投影
   （idle/pending/queued/running）。
 - 没有 `TurnRequest`、`ReplaceContext`、`TurnRunner` 这些旧名；没有
@@ -507,16 +514,18 @@ ToolGateway 使用内部能力，不 import conversation 实现。
 避免整体退出被单个模型请求拖慢。
 取消期间若排队票或活跃 Turn 已提交，按实际 Turn 发 `CompensationNeeded(close_postcommit)`。
 `SingleRuntime.close` 先取消并等待插件后台任务，再批量关闭角色与调度器；
-`GameSession.stop` 按 wait_idle → runtime close → preset close → adapter stop 的顺序清理。
+`GameSession.start` 只启动可选适配器且重复调用幂等；`GameSession.stop` 按
+wait_idle → runtime close → preset close → adapter stop 的顺序清理。
 
 SingleRuntime 私有持有 `Graph`、`ActivationBindings` 与 `Scheduler`；创建角色时把
-`RoleActivation` 与调度器注入 RoleRuntime，自身不解释全局/默认/角色策略的合并。
+`ActivationBindings` 与调度器注入 RoleRuntime，由账本按 role_id 裁决，自身不解释
+全局/默认/角色策略的合并。
 Runtime 在 `TurnCompleted` 调用 `Graph.transmit_turn`，在 `TurnAborted` /
 `TurnSettled` 调用 `Graph.finish_turn`；Graph 组织有向边，propagation 只使用
 runtime 提供的 delivery port 分发，不自行创建后台任务。
 Pipeline 只调用 runtime 的 `update_edge` / `install_graph` / `install_activation` /
-`install_causal` / `install_priority` / `install_aging` / `install_serial` 等门面，
-不直接 import 这三类实现。scheduler 的安装函数集中在 `scheduler/rules.py`。
+`install_causal` / `install_priority` 等门面，不直接 import 这三类实现。
+scheduler 的安装函数集中在 `scheduler/rules.py`。
 
 Pipeline 对外提供同名薄封装（`submit` / `submit_batch` / `perceive_role` /
 `open_role` / `close_role` / `update_edge` / `enable_channel_permissions` /
@@ -566,8 +575,8 @@ provider/解析失败转为部分 step 正常提交；显式中止把当前已�
 - `TurnToken`：身份与准入代号；
 - `AdmissionTicket`：叫号前的工作凭证；取消它不会产生 Turn；
 - `PendingActivation`：忙时唯一意图批次，由 RoleRuntime 持有；
-- `TurnState`：活跃 Turn 内部 phase/令牌/任务/中止标志；
-- `Turn`：执行状态唯一所有者，step 容器（每步 COMMIT/DELIVER 后继续或结束）；
+- `Turn`：执行状态唯一所有者，持有 phase/令牌/中止标志与 step 流状态，
+  step 容器（每步 COMMIT/DELIVER 后继续或结束）；
 - `AgentTurnOutcome`：RoleAgent 的回合级汇总（最后响应、指标、最后版本）；
 - `TurnResult`：对外可观测结果；聚合结果用 `steps` 保存每步，`response` 取最后一步；
 - `TurnPhase`：单回合粗粒度观测。
@@ -592,7 +601,9 @@ provider/解析失败转为部分 step 正常提交；显式中止把当前已�
 2. **generation**：换排队票/中止意图会递增 generation 使旧工作失效；活跃 Turn 不中途
    失效，等旧 Turn settle、新票 admit 时再递增；S11 后、ResponseParsed 异步观察后、
    Role.apply_patch 前重新校验，过期 LLM 结果绝不提交。
-3. **每节点接收入口串行**：并发 effect last-wins，账本不被破坏。
+3. **每节点接收入口串行**：effect handler 与观察写入在入口锁内保持 last-wins；
+   激活策略/闸门与事件广播移到锁外，裁决回来后在账本段复查取消纪元再出票。
+   内部 cancel 走控制旁路，不等待慢 handler/策略持有的入口锁。
 4. **原子提交点**：Runtime 命令解析与 ResponseParsed 保持在 READY；重新校验后才进入
    COMMITTING，由 RoleManager.apply 调用 Role.apply_patch。保存失败时撤销卡/配置/历史/seq
    且不发布提交事实，之后才发送 effects 与输出；HistoryCommitted 持独立快照，观察者
@@ -638,10 +649,9 @@ provider/解析失败转为部分 step 正常提交；显式中止把当前已�
   就绪变化时插件调 `views.scheduler.wake()` 重扫。ORDER 必须返回全部排队票且不能重复，
   非法结果或异常回退当前顺序/FIFO；READY 异常只持留当前票。
 - 因果、优先级 aging 与全局单飞分别在 `causal.py` / `priority.py` / `serial.py`；
-  `scheduler/rules.py` 集中提供 `install_causal` / `install_priority` /
-  `install_aging` / `install_serial`。MeetingRuntime 通过 runtime 的
-  `set_scheduler_base_components` 组合因果 READY 与 aging ORDER，并用
-  `attach_causal` 绑定策略，不再直接访问 `_scheduler`。
+  `scheduler/rules.py` 集中提供 `install_causal` / `install_priority`。
+  MeetingRuntime 通过 runtime 的 `set_scheduler_base_components` 组合因果 READY
+  与 aging ORDER，并用 `attach_causal` 绑定策略，不再直接访问 `_scheduler`。
 - CausalGuard 在 Effect 路由阶段拒绝因果环；依赖回合正常完成（TurnCompleted）后才满足，
   部分提交与多 step 中间提交不放行；依赖中止时既有
   工作保持持留，新的依赖工作以 `dependency_aborted` 拒绝；非法 `depends_on`
@@ -702,13 +712,17 @@ provider/解析失败转为部分 step 正常提交；显式中止把当前已�
 
 - **Terminal 事实**：每个叫号后的 Turn 在提交前最多产生一条 `turn_aborted`，
   正常完成产生 `turn_completed`；提交后失败只发 `CompensationNeeded`，不伪造终态。
-  外层取消也会收口到同一终态路径。
+  外层取消也会收口到同一终态路径。终态记录的 `TurnResult` 落盘投影剥离
+  `blocks`（含各 step），事件与返回值仍保留完整上下文块，避免把仅用于实时
+  观测的 Prompt 内容重复写进审计记录。
 - **主动关闭**：`SingleRuntime.abort_turn` / `Pipeline.abort_turn` /
   `GameSession.abort_turn` 只处理排队票与活跃 Turn，返回
   `TurnAbortOutcome`（aborted/compensated/no_turn/timeout）；pending 保留给下一回合。
-- **整回合预算**：`Pipeline` / `build_game_session` 的 `turn_timeout_seconds` 为
-  叫号后的 Turn 设总预算；超时按当时 phase 终止：提交前走中止（已流出 say 仍按
-  最小历史提交），提交后只发补偿。单次模型请求与工具调用仍保留各自超时。
+- **模型与处理预算分离**：`llm_timeout_seconds` 只约束单次模型请求，超时在
+  agent loop 内转为 `provider_timeout` 降级；`processing_timeout_seconds` 约束
+  Turn 内非模型阶段的累计系统处理时间（BUILD/PARSE/COMMIT/DELIVER/收尾），
+  监听器按 phase 暂停模型等待，超时以 `processing_timeout` 中止并保留已提交
+  step 的补偿。终态记录落地后不再转中止。工具调用保留各自超时。
 - **启动对账**：首次 `open_role` 前读取每角色最新 `turn_ledger_snapshot` 并用
   `project_turn_ledger` 只折叠检查点之后的记录；对账由一把锁保护，并发首次
   `open_role` 共享同一次对账，不重复上报恢复事实。不完整的提交前 Turn 默认修复
@@ -727,7 +741,9 @@ provider/解析失败转为部分 step 正常提交；显式中止把当前已�
   `Pipeline(recovery_policy=...)` 改变默认，报告见 `recovery_report` 与
   `TurnRecovered` 事件。
 - **实时上下文**：每个 step 请求前都从活视图重建基础上下文（历史、卡/配置、
-  GameView），并把当前 transcript（工具交换）追加在后；step 提交后若外部版本
+  GameView），并把当前 transcript（尚未落历史的工具交换）追加在后；step 提交
+  成功后已写入历史的 transcript 尾段会被丢弃，下一请求只从历史读取已提交的
+  工具结果，避免同一结果同时出现在历史与 transcript。step 提交后若外部版本
   变化且未超过 `ContextPolicy.max_refresh_rounds`，再生成一个新 step，不替换
   已提交 step。每步流式前缀独立，outbound 只交付本步未流出的部分。
 - **step 提交**：每步先过 precommit、原子应用 RolePatch、写
@@ -735,10 +751,12 @@ provider/解析失败转为部分 step 正常提交；显式中止把当前已�
   tool_calls。`role_patch_committed` 的 step 计数进入恢复账本；`turn_aborted`
   记录 `steps_committed`，有已提交 step 的未完成 Turn 默认只 repair/补偿。
   部分 step（stale/precommit 拒绝/中断）只保留已说台词，不执行写命令。
-- **工具与自身动作落历史**：工具结果回合内只活在 transcript；Turn 通过
+- **工具与自身动作落历史**：工具结果在提交前只活在 transcript；Turn 通过
   `record_tool_exchange` 缓冲，在下一步提交前与回合收尾/中断时把工具交换作为
   `tool_result` 历史条目落盘（按 step 交错在台词之间），跨回合不再失忆，中断时随
-  不完整回合保留。只读工具无世界副作用，进程崩溃丢失后由重开回合重新执行。
+  不完整回合保留。每次 step 提交成功后，agent loop 丢弃已随该 step 落历史的
+  transcript 尾段，避免下一请求从历史与 transcript 各读一份。只读工具无世界
+  副作用，进程崩溃丢失后由重开回合重新执行。
   本步实际执行的动作（非 Say）与受理的效果同样写 `relation=self` 的 `action`
   自身观察，角色下一回合记得自己做过什么；台词仍由路由写入。
 - **逐 step 指标与用量**：每个模型响应产生 `StepMetrics`（usage/model/请求与解析
@@ -753,20 +771,27 @@ provider/解析失败转为部分 step 正常提交；显式中止把当前已�
 - **工作需求**：`Effect.activation` 只回答 never/auto/force；`auto` 忙时是软待定，
   `force` 是必做，`force.preempt=True` 才在提交点前中止当前 Turn。`direct_event`
   默认 FORCE 且不抢占；`ambient` 的 urgent 只表示策略应接受，不代替发送方承诺必做。
-- **Store 利用**：JSONL 改为追加写与一次性缓存，按文件签名发现外部清空；尾部
-  无换行的半行在加载时截断。`.idx` 偏移索引记录每条记录的 offset/size/kind：
-  `read(after_seq>0)` 只从对应字节位置向后解析，`read(kind=...)` 只解析命中
-  行；索引可重建。运行时在 `recovery_cache_path` 上维护派生启动缓存（每角色
-  账本、幂等/用量账本、未落地动作/效果、水位与水位记录指纹）：启动只重放水位
-  之后的尾部；缓存缺失、损坏、水位超前或指纹不符（记录流被清空重写）时整体
-  回退全量重放，干净关闭时把缓存推进到末端。`RoleStore` 在查询检查点时从活
-  Role 状态构建派生侧车快照（card/config/history/水位/锚点），按新增历史间隔
-  写入、关闭时强制收口；重开角色从最新侧车 + 尾部记录重放。侧车缺失、损坏、
-  水位或锚点不符时整体回退全量重放；侧车不写权威记录流，也不出现在
-  `records()` 中。记录流仍是唯一权威，快照与检查点可缺失并可重建。
-  `async_checkpoints=True` 可把周期侧车写交给单 worker 线程池，快照内容仍在
-  调用线程构建；关闭时 `flush_checkpoints`/`close_checkpoints` 保证后写先落地，
-  强制检查点会先 flush 再同步写。默认仍同步，JSONL 追加 fsync 未改为异步。
+- **Store 利用**：默认持久化使用 `SqliteRecordStore`（WAL + `synchronous=NORMAL`，
+  单事务提交，Studio 存档为 `records.sqlite3`）；JSONL 保留测试/轻量后端，并通过
+  独立提交标记日志保证批量追加全有或全无：先 fsync 记录文件，再追加并 fsync
+  标记；崩溃后按最后完整标记回卷未确认尾部。JSONL 仍是一次性缓存与文件签名
+  检测，无换行半行在加载时截断；`.idx` 偏移索引记录每条记录的 offset/size/kind，
+  `read(after_seq>0)` 只从对应字节位置向后解析，`read(kind=...)` 只解析命中行；
+  索引可重建，追加索引只 flush 不 fsync。运行时在 `recovery_cache_path` 上维护
+  派生启动缓存（每角色账本、幂等/用量账本、未落地动作/效果、水位与水位记录
+  指纹）：启动只重放水位之后的尾部；缓存缺失、损坏、水位超前或指纹不符时整体
+  回退全量重放，干净关闭时把缓存推进到末端。`RoleStore` 使用增量检查点日志：
+  基帧保存完整 card/config/history，后续帧只追加新增历史，帧间链式摘要校验；
+  日志相对基帧翻倍或达到帧数上限时压缩为新基帧。重开角色从检查点日志 + 尾部
+  记录重放；日志缺失、损坏、水位或锚点不符时整体回退全量重放；检查点不写权威
+  记录流，也不出现在 `records()` 中。`async_checkpoints=True` 把检查点规划与
+  写入交给单 worker 线程池；关闭时 `flush_checkpoints`/`close_checkpoints`
+  保证后写先落地，强制检查点会先 flush 再同步写。权威记录追加仍是同步提交，
+  `StoreProtocol` 语义不变；SQLite WAL 已消除每次追加的显式 fsync 成本。
+  检查点与恢复缓存使用紧凑 JSON（无缩进），读取端只依赖 JSON 结构。SQLite
+  WAL 在 `synchronous=NORMAL` 下保证批次原子与进程崩溃恢复，掉电可能丢失最新
+  一个事务但不会留下前缀；需要强掉电耐久时构造 `SqliteRecordStore(...,
+  synchronous="FULL")`。
 - **幂等与投递**：`Effect.idempotency_key` 是合同字段；外部输入的重复键在写
   `input_received`、过入站闸门之前检查，投递期间同键请求被拒为
   `duplicate_inflight`；已进入 intent 但无 receipt 的重复键返回
@@ -841,16 +866,16 @@ Store 本体永远只认识 `seq/kind/data`，不解释内容；**约束落在�
 
 各域配对现状（写 → 读）：
 
-- **role**：`RoleStore` 编码 `role_opened/role_snapshot/msg_append`（+ 遗留
-  `msg_modify/msg_delete`）↔ `_Projection` 重放；`role_update` 是 AUDIT；
-  `role_checkpoint` 是 DERIVED 侧车（伪 kind：写文件不入记录流）。
-- **runtime**：`turn_ticket/turn_started/turn_built/role_patch_committed/
+- **role**：`RoleStore` 编码 `role_opened/role_snapshot/msg_append` ↔
+  `_Projection` 重放；`role_update` 是 AUDIT；
+  `role_checkpoint` 是 DERIVED 检查点日志（伪 kind：写文件不入记录流）。
+- **runtime**：`turn_ticket/turn_started/role_patch_committed/
   turn_completed/turn_aborted/turn_recovered/activation_pending/
   activation_pending_cleared/ticket_canceled` ↔ `project_turn_ledger`；
   `effect_intent/effect_receipt` ↔ `fold_effect_outbox` + `_load_delivery_ledger`；
   `input_received` ↔ `_load_delivery_ledger`（幂等）；`turn_usage` ↔
   `_load_usage_ledger`；`turn_ledger_snapshot` 是 DERIVED。
-  `turn_admitted/turn_prepared/turn_partial/effect_sent/effect_result/
+  `turn_admitted/turn_built/turn_prepared/turn_partial/effect_sent/effect_result/
   effect_dropped/input_dropped/output_*/runtime_error` 都是 AUDIT。
 - **outbound**：`action_intent/action_result` ↔ `fold_action_outbox`。
 - **agent**：`model_request/model_response/model_error/model_partial/
@@ -903,10 +928,13 @@ StreamingCompletion（可选）   agent/streaming.py：provider 增量 → say �
 
 - `StoreProtocol` 是无语义的**共享记录流**：`append/append_many/read` 只保证
   `seq/kind/data` 顺序保存与读取，不解释种类、内容、角色或会话语义。默认实现为
-  `MemoryRecordStore` 与原子 JSONL `JsonRecordStore`；所有记录立即提交，关闭角色
-  不 flush。它是横切持久化设施而非 role 专属功能：因 role 是最内层消费者而 hosted
-  在 role 合同，conversation/pipeline 等上层可直接 import（上层→下层）。组合根
-  （pipeline）创建唯一实例并注入 role/runtime/meeting，全局 seq 使一条流即可全量回放。
+  `MemoryRecordStore`、提交标记 JSONL `JsonRecordStore` 与 SQLite WAL
+  `SqliteRecordStore`；所有记录立即提交，关闭角色不 flush。SQLite 的
+  `append_many` 在同一事务中提交，JSONL 用标记日志确认批次边界，两者都不会
+  留下可读的批次前缀。它是横切持久化设施而非 role 专属功能：因 role 是最内层
+  消费者而 hosted 在 role 合同，conversation/pipeline 等上层可直接 import
+  （上层→下层）。组合根（pipeline）创建唯一实例并注入 role/runtime/meeting，
+  全局 seq 使一条流即可全量回放。
 - **存储模型：写窄口追加，读分层投影**。各域拥有自己的编码门面，只写自己的 kinds：
   `RoleStore`（role_*）、runtime（turn_*/effect_*/input_*/output_*）、`MeetingRecorder`
   （meeting_*）。写是追加、立即提交、不跨域写；读不对称——组合根/审计读全量做存档回放，
@@ -916,8 +944,8 @@ StreamingCompletion（可选）   agent/streaming.py：provider 增量 → say �
 - 角色记录固定形状：`role_opened/role_snapshot` 保存 card 与开放 configs，
   `msg_append` 保存历史追加，`role_update` 仅用于审计；重放不执行更新 handler。
   history 的 `seq` 直接取对应 `msg_append` 的全局记录序号，允许空洞。
-  `msg_modify/msg_delete` 只用于旧记录重放；运行期临时历史编辑不写 Store。
-  重建按记录流重放，未记录的临时修改自然丢失。
+  历史只追加，运行期临时历史编辑不写 Store；重建按记录流重放，未记录的
+  临时修改自然丢失。
 - `Turn` 在 BUILD 通过 `RoleManager.view(role_id).last_seq` 记录 `knowledge_upto`；它等于已见
   历史条目的最大 store seq，且包含已删除条目，不会因投影裁剪回退。dialogue 的 seq
   在这之后，因此“本回合实际看到哪一步”可审计。`turn_count` 只数 dialogue。
@@ -946,7 +974,8 @@ StreamingCompletion（可选）   agent/streaming.py：provider 增量 → say �
   `fallback.py`（显式模型优先的 provider 回退链）。测试用 MockProvider 位于
   `tests/support/mock_provider.py`，不属于框架。完整 provider 必须返回 LLMResponse，
   非法返回按模型调用失败降级；请求/响应同时写入记录，流式增量只投影不落记录。
-- `Role.apply_patch(patch)` 是单角色唯一提交实现：校验字段级 RoleUpdate 与
+- `Role.apply_patch(patch, writer=...)` 是单角色唯一提交实现：先按
+  `RoleWritePolicy` 校验写入来源与字段路径，再校验字段级 RoleUpdate 与
   已知配置键，暂存 card/configs/history，由 RoleStore 统一生成 role_update、
   msg_append，并在 card/configs 变化时追加 role_snapshot；失败回滚全部状态。
   configs 按键合并，未知键原样保存，
@@ -1107,7 +1136,7 @@ edge_permissions 由 Runtime 的 `install_graph` 统一安装，仍可逐项开�
 | `RoleRuntime._create_turn` | Turn | 换叫号后的回合执行器 |
 | `Turn.execute` / `_run` | 提交/交付主体 | 覆盖单回合执行顺序（稳定入口是 `execute`） |
 | `_route_effect` | 路由中间件 | 权限/改写/丢弃 |
-| `_decide_activation` | RoleActivation → ActivationBindings | 替换激活入口与忙时软/硬模型 |
+| `_decide_activation` | ActivationBindings（按 role_id 裁决） | 替换激活入口与忙时软/硬模型 |
 | `_trigger_for` | RoleRuntime 内联默认 | 自定义触发载荷 |
 | `_apply_effect` | 注册表分发 | 自定义 effect 语义 |
 | `_after_commit` | 空 | 提交后编排（扩展钩子异常会被隔离） |
@@ -1151,8 +1180,10 @@ propagation 只从实际执行的 `Say` 生成并分发 speech，提交后输出
 
 `wait_idle` 等待会议 owner task；调用方取消、`cancel_meeting`、`close_role` 与
 `MeetingRuntime.close` 都会先取消并等待当前 Turn settle，再释放角色预约。
-`wait_meeting` / `wait_idle` 只观察 owner，等待者被取消不会取消会议；终态快照与
-router 清理由事件发布前原子完成。session 路由在插件 middleware 前后各校验一次，
+`wait_idle` 只观察 owner，等待者被取消不会取消会议；每个 scope
+只有一个终态 task，并发 finish 共享清理与唯一 `meeting_finished`，等待者取消只
+取消自己的等待。终态快照与 router 清理由事件发布前原子完成。session 路由在插件
+middleware 前后各校验一次，
 不可见 Act 使用空 source（管理者来源约定，避免与角色 id 碰撞），避免 payload 与
 历史元数据泄漏 speaker；剪边对匿名投影同样生效，被剪方向连匿名事实也不送达。
 回合中途中止/超时时，已提交 step 的 Act 仍按 audience/visibility/edge 投影给成员，
@@ -1195,7 +1226,7 @@ conversation/            对话核心
   runtime/               执行机制包（实现，适配器/插件不可 import）
     runtime.py           SingleRuntime 单角色门面（event = 方法）
     role_runtime.py      准入账本（pending / AdmissionTicket；SlotState 在 types.py）
-    turn.py              叫号后的回合执行（TurnState + Turn）
+    turn.py              叫号后的回合执行（Turn：phase/中止/step 流）
     output.py            OutputGateway（TurnOutput/OutputSink/RuntimeResolution 在 types.py）
     views.py             只读端口 + 角色/运行时投影 + PluginViews
     recovery.py          启动对账投影（turn 账本 / outbox / 幂等 / 启动缓存）
@@ -1224,8 +1255,8 @@ conversation/            对话核心
                          compaction/（compact / strategy / validation / summarize）
     provider/            openai.py / retry.py / model_routing.py /
                          capabilities.py / fallback.py
-    store/               record_store.py（MemoryRecordStore / JsonRecordStore）
-                         role_store.py（角色记录编码 / 重放 / 历史重建）
+    store/               record_store.py（MemoryRecordStore / JSONL 提交标记 / SQLite WAL）
+                         role_store.py（角色记录编码 / 重放 / 增量检查点日志）
                          record_contract.py（记录配对规范：kind 分类 / 写读登记）
                          json_file.py（JSON 文件读写）
     hooks/               api.py / role_hooks.py / hook_bus.py
@@ -1267,7 +1298,7 @@ studio/                  独立项目工作台
   web/                   index.html / app.js / styles.css
   tests/                 项目、记录、运行时与 HTTP 服务回归
 
-tests/                   401 tests + 12 scenarios
+tests/                   426 tests + 12 scenarios
   functional/            11 个归属文件：architecture / contracts / runtime / role /
                          agent / plugins / pipeline / meeting / crash_recovery /
                          skills / proposals
@@ -1277,7 +1308,7 @@ tests/                   401 tests + 12 scenarios
                          greyhaven_chain / greyhaven_save / capabilities）
   examples/              demo.py / plugins/ / saves/（运行产物）
   support/               夹具与游戏侧替身：assets / game_adapters / text_game / harness /
-                         roles / memory / mock_provider（测试专用示例，不属于框架）
+                         fakes / roles / memory / mock_provider（测试专用示例，不属于框架）
   content/               世界与角色卡 JSON：village / greyhaven
 ```
 
@@ -1294,8 +1325,9 @@ Studio 是框架外的独立项目工作台，不修改对话核心。`StudioPro
 维护：初始持有来自项目，运行期揭示写 `studio_reveal` 记录并在重启时重放，实时与
 重建结果必然一致。输出动作只从 `action_result` 记录重建，适配器内存列表仅是实时缓存。
 所有写操作共用一把 mutation 锁，策略切换等待在途提交；角色编辑即时写入活角色而不
-重建会话。项目编辑保持显式保存，`project_dirty` 暴露未保存状态。UI 快照与事件窗口经
-`Redactor` 脱敏；`export_state` 仍导出完整记录，供宿主持久化与恢复。
+重建会话。项目编辑保持显式保存，`project_dirty` 暴露未保存状态。事件/步骤/脱敏
+投影按记录 `latest_seq` 与项目对象缓存，追加记录或替换项目时失效。UI 快照与事件
+窗口经 `Redactor` 脱敏；`export_state` 仍导出完整记录，供宿主持久化与恢复。
 
 本地 HTTP 服务默认绑定 `127.0.0.1`，线程只做 IO，协程统一回到一个事件循环；
 请求体限制 1 MiB，静态资源使用白名单路径，`message_role` / `source_id` 在服务边界
@@ -1324,11 +1356,11 @@ Studio 是框架外的独立项目工作台，不修改对话核心。`StudioPro
 | 更新角色卡 | 投递 `update_card` effect（默认组件 `conversation/effects.py`） |
 | 临时上下文块 | `ContextProtocol.add_block(build, block)`；只作用于本次构建 |
 | 长期上下文来源 | 开发者在 `Context` 内部实现 `ContextContributor`，通过 `Pipeline` / `GameSession.register_context_source` 装配 |
-| 新模型/存储 | 实现 `ProviderProtocol` / `StoreProtocol`，由 Pipeline 注入；需要逐字台词时再实现可选 `StreamingProviderProtocol.stream`；需要能力裁剪/回退时装配 `FallbackProvider` 或声明 `capabilities` |
+| 新模型/存储 | 实现 `ProviderProtocol` / `StoreProtocol`，由 Pipeline 注入；需要逐字台词时再实现可选 `stream` 方法；需要能力裁剪/回退时装配 `FallbackProvider` 或声明 `capabilities` |
 | 自定义模型输出格式 | 实现 `ResponseParser`，通过 `Pipeline` / `build_game_session(response_parser=...)` 装配 |
 | 自定义模型结果处置 | 实现 `ResultRouter`，通过 `Pipeline` / `build_game_session(result_router=...)` 装配，返回 `TurnProduct` |
 | 自定义工具执行 | 实现 `ToolGateway`（执行 + schema 同源），通过 `Pipeline` / `build_game_session(tool_gateway=...)` 装配 |
-| 新角色状态更新 | 提交字段级 `RoleUpdate(field, value)`；字段白名单由 Role 校验 |
+| 新角色状态更新 | 提交字段级 `RoleUpdate(field, value)`；`RoleWritePolicy` 按写入来源校验字段路径，模型字段可在装配期配置 |
 | 新节点效果 kind | `register_effect(kind, handler, declarable=..., codec=...)`；语义与字段形状由插件解释 |
 | 新调度策略 | 分别注册 scheduler ORDER 或 READY；两者可组合 |
 | 提交前校验/改写 | `register_precommit_policy` 处理 `PreparedTurn` |
@@ -1345,11 +1377,11 @@ functional 测试按 `architecture / contracts / runtime / role / agent / plugin
 关闭围栏等唯一回归保留独立方法。scenarios 继续承载完整业务路径，不拆成机制断言。
 
 ```bash
-python -m tests                                        # 全部 401（functional + scenarios）
+python -m tests                                        # 全部 426（functional + scenarios）
 python -m unittest discover -s tests -t .              # 同上
 python -m unittest discover -s tests/functional -t .   # 仅机制/功能测试
 python -m unittest discover -s tests/scenarios -t .    # 仅场景验收
-python -m unittest discover -s studio/tests -t .       # Studio 46 项
+python -m unittest discover -s studio/tests -t .       # Studio 48 项
 python -m tests.scenarios.run_all                      # 12/12
 python -m tests.benchmarks.bench_records               # 10k 角色记录/检查点基准
 python -m tests.examples.demo
@@ -1417,8 +1449,8 @@ demo 冒烟请使用新的 `--saves` 目录，避免旧运行产物干扰。
   长驻进程应由使用方增加保留策略。
 - 卡更新作用于活角色且 id 不可变；card 与 history 都是 StoreProtocol 记录的投影。
   Turn 活跃期间外部 card/config 更新立即生效并参与下一次请求的上下文版本；
-  observation 同样立即记录；history 当前只追加，旧 `msg_modify/msg_delete` 仅用于记录重放，重开或
-  `rebuild_history` 后回到记录流事实。
+  observation 同样立即记录；history 只追加，重开或 `rebuild_history` 后回到
+  记录流事实。
 - 压缩只作用于本轮 prompt 的 APPEND_ONLY 历史视图；不修改 Role.history 或 Store，
   也不能删除 system、persona、SLOW/VOLATILE 上下文与 trigger。
 - 节点间传播默认关闭；标准预设通过 `Graph` 的 propagation 能力沿边交流，且 effect 不能指向自己。
@@ -1444,13 +1476,15 @@ studio 已完成结构重构与正确性收口（v0.85.0）。编辑能力补全
 脚本编辑、状态导入）与实时事件推送是后续独立任务。
 
 当前实现要点（细节见对应章节）：外部输入统一为 Effect，节点只通过
-`receive_effect` 受理；Role 把运行依赖交给内部 RoleAgent，写事务/快照/历史投影
-实现在 `services.py`，角色记录编码/重放/原子提交在 `store/role_store.py`；
-感知事件通过 `HistoryObservation(event_kind/modality/relation)` 在写入时渲染成
-角色视角 `HistoryEntry(lane/text/trust)`，context 只组装，不再按 kind/source
-猜测 user/system；actions/effects/gameview 的默认解析与格式化在 conversation，
-Role 只接收 trigger 文本；流式 say 按“外部增量呈现 + 内部原子提交”落地，动作/效果
-仍不流式；框架不内置 memory，灰港场景使用 `examples/lorebook/` 的外部示例插件。
+`receive_effect` 受理；激活只回答 never/auto/force，忙时 AUTO 软待定、FORCE
+硬待定，`preempt` 负责提交点前抢占；Role 把运行依赖交给内部 RoleAgent，写事务/
+快照/历史投影实现在 `services.py`，角色记录编码/重放/原子提交在
+`store/role_store.py`；感知事件通过 `HistoryObservation(event_kind/modality/relation)`
+在写入时渲染成角色视角 `HistoryEntry(lane/text/trust)`，context 只组装，不再按
+kind/source 猜测 user/system；actions/effects/gameview 的默认解析与格式化在
+conversation，Role 只接收 trigger 文本；流式 say 按“外部增量呈现 + 内部原子提交”
+落地，动作/效果仍不流式；框架不内置 memory，灰港场景使用 `examples/lorebook/`
+的外部示例插件。
 
 完整版本演进（v0.43 至今）见 `PLAN.md` 附录 A；设计依据、触发条件与候选
 extension 场景见 `PLAN.md`。
@@ -1494,7 +1528,7 @@ extension 场景见 `PLAN.md`。
   单角色修改实现仍由 `Role` 完成，管理器负责目录、生命周期与唯一门面。
 - Role 是单角色主对象，只保存 card/history/configs；所有修改都是字段级
   RoleUpdate，由 apply_patch 统一暂存、记录和提交。history 是 records 的投影，
-  不是第二份权威存储；当前路径只追加，旧 msg_modify/msg_delete 仅用于记录重放。
+  不是第二份权威存储；历史只追加，重放不执行更新 handler。
   写事务与历史投影实现放在 `services.py`，Role 保留公共薄入口，不把
   RoleCommit/RoleHistoryService 加成第二层门面。RoleStore.load 返回 RoleState，
   RoleStore.save 接收 card/configs 与待提交历史并返回实际序号，不直接修改活 Role；
@@ -1502,18 +1536,25 @@ extension 场景见 `PLAN.md`。
   覆盖类能力（context+compaction、provider、records、hooks、events、schema、
   tools、parser/router）由装配方直接注入 Role；Role 只依赖合同与内部 RoleAgent，
   不 import context/provider/store 的具体实现。
+- 模型、插件、宿主与内部写入都必须经过 `RoleWritePolicy`：模型输出在进入
+  ResultRouter 前过滤，其余来源在 `Role.apply_patch` 提交点校验。新增可写字段
+  时扩展策略路径，不把结构化信息塞进 `card.data` 绕过边界。
 - 可替换实现只通过窄接口接入：`role/protocols.py` 的 `StoreProtocol`
   （append/append_many/read）、`ContextProtocol`、`ProviderProtocol`、
   `ResponseParser`/`ResultRouter`、`ToolGateway`（执行与 schema 同源）；
   parser/router 由装配期注入，不进入 RoleHookAPI。`RoleAgent`/`AgentLoop` 是固定框架，
   hooks 只做相位插入，不开放整块替换。
-- `Role.card` 返回深拷贝，`ContextRolePort` 不暴露 tool_policy；contributor 的
-  trigger/game_view 输入为独立副本。`RoleUpdate` 是字段级修改；`Role.apply_patch` 必须拒绝重入，并在 records append
+- `Role.card` 返回深拷贝，`ContextRolePort` 不暴露 tool_policy；同一轮所有
+  contributor 共享一份只读 trigger 快照，event 观察者仍按人复制，保持外部
+  观察隔离。`RoleUpdate` 是字段级修改；`Role.apply_patch` 必须拒绝重入，并在 records append
   失败时回滚 card/config/history/高水位。history 临时编辑必须允许从 Store 重建，
   不得写回记录流。
 - StoreProtocol 只认识 seq/kind/data；不要在 Store 内引入角色、受众、分支或记录分类。
   history、Studio 与插件都是 records 的投影，按 watermark 惰性重建；测试用
   MemoryStore 也只是测试示例自己的存档，不属于框架核心。
+  长驻持久化默认 `SqliteRecordStore`（WAL、单事务批次、Studio `records.sqlite3`）；
+  JSONL 保留测试/轻量后端。任何后端的 `append_many` 都必须保持整批原子，不能把
+  可读前缀当作已提交记录；SQLite/JSONL 都由单进程持有，跨进程共享不在保证范围。
 - 上下文层是稳定性契约：STATIC/SLOW 用 system，APPEND_ONLY 用 user/assistant，
   VOLATILE 默认 system，TRIGGER 的尾部呈现仍由投递方 `message_role` 决定（user/system），
   但 HistoryEntry 的 lane 在写入时由 HistoryObservation 渲染决定。

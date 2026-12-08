@@ -52,10 +52,11 @@ def _entry(
     lane: str,
     text: str,
     renderer: str,
+    include_content: bool = True,
 ) -> HistoryEntry:
     """构造一条已渲染历史条目；payload 是唯一保存的内容副本。"""
     payload: dict[str, Any] = {"text": text}
-    if isinstance(observation.content, dict):
+    if include_content and isinstance(observation.content, dict):
         for key, value in observation.content.items():
             if key not in {
                 "text",
@@ -131,57 +132,56 @@ def _action_text(observation: HistoryObservation) -> str:
     return _text_of(observation.content, prefer_say=False)
 
 
-def _render_action_visual(observation: HistoryObservation) -> HistoryEntry:
-    """渲染视觉动作；旁观者看到的是世界事实，直接目标看到的是对话事件。"""
-    text = _action_text(observation)
-    source = _source(observation)
-    if observation.relation == "self":
-        return _entry(
-            observation, lane="assistant", text=f"你做了：{text}", renderer="action"
-        )
-    if observation.relation == "direct":
-        prefix = f"{source}对你做了" if observation.identified else "有人对你做了"
-        return _entry(
-            observation, lane="user", text=f"{prefix}：{text}", renderer="action"
-        )
-    prefix = f"你看到{source}做了" if observation.identified else "你看到有人做了"
-    return _entry(
-        observation, lane="system", text=f"{prefix}：{text}", renderer="action"
-    )
-
-
-def _render_action_tactile(observation: HistoryObservation) -> HistoryEntry:
-    """渲染触觉动作；不使用视觉中心措辞。"""
-    text = _action_text(observation)
-    source = _source(observation)
-    if observation.relation == "self":
-        return _entry(
-            observation, lane="assistant", text=f"你做了：{text}", renderer="action"
-        )
-    if observation.relation == "direct":
-        prefix = f"{source}碰了你" if observation.identified else "有人碰了你"
-        return _entry(
-            observation, lane="user", text=f"{prefix}：{text}", renderer="action"
-        )
-    prefix = f"你感到{source}碰了你" if observation.identified else "你感到有人碰了你"
-    return _entry(
-        observation, lane="system", text=f"{prefix}：{text}", renderer="action"
-    )
+_ACTION_WORDING = {
+    "default": ("对你做了", "你察觉到", "做了"),
+    "visual": ("对你做了", "你看到", "做了"),
+    "tactile": ("碰了你", "你感到", "碰了你"),
+}
 
 
 def _render_action(observation: HistoryObservation) -> HistoryEntry:
     """渲染未声明具体感官的动作，使用中性措辞。"""
+    return _render_action_with(observation, "default")
+
+
+def _render_action_visual(observation: HistoryObservation) -> HistoryEntry:
+    """渲染视觉动作；旁观者看到的是世界事实。"""
+    return _render_action_with(observation, "visual")
+
+
+def _render_action_tactile(observation: HistoryObservation) -> HistoryEntry:
+    """渲染触觉动作；不使用视觉中心措辞。"""
+    return _render_action_with(observation, "tactile")
+
+
+def _render_action_with(
+    observation: HistoryObservation, wording: str
+) -> HistoryEntry:
+    """按关系套用动作措辞；直接目标与旁观者使用不同前缀。"""
     text = _action_text(observation)
     source = _source(observation)
+    direct_verb, observer_lead, observer_verb = _ACTION_WORDING[wording]
     if observation.relation == "self":
         return _entry(
             observation, lane="assistant", text=f"你做了：{text}", renderer="action"
         )
     if observation.relation == "direct":
-        prefix = f"{source}对你做了" if observation.identified else "有人对你做了"
-        return _entry(observation, lane="user", text=f"{prefix}：{text}", renderer="action")
-    prefix = f"你察觉到{source}做了" if observation.identified else "你察觉到有人做了"
-    return _entry(observation, lane="system", text=f"{prefix}：{text}", renderer="action")
+        prefix = (
+            f"{source}{direct_verb}"
+            if observation.identified
+            else f"有人{direct_verb}"
+        )
+        return _entry(
+            observation, lane="user", text=f"{prefix}：{text}", renderer="action"
+        )
+    prefix = (
+        f"{observer_lead}{source}{observer_verb}"
+        if observation.identified
+        else f"{observer_lead}有人{observer_verb}"
+    )
+    return _entry(
+        observation, lane="system", text=f"{prefix}：{text}", renderer="action"
+    )
 
 
 def _render_world_event(observation: HistoryObservation) -> HistoryEntry:
@@ -307,28 +307,12 @@ class HistoryRenderers:
             entry = None
         if isinstance(entry, HistoryEntry):
             return entry
-        return HistoryEntry(
-            kind=observation.event_kind,
-            payload={"text": "[历史渲染失败]"},
+        return _entry(
+            observation,
             lane="system",
-            source_id=(
-                observation.source_id if observation.identified else None
-            ),
-            source_kind=observation.source_kind,
-            trust=observation.trust,
-            relation=observation.relation,
-            identified=observation.identified,
-            modality=observation.modality,
-            turn_id=observation.turn_id,
-            step=observation.step,
-            event_id=observation.event_id,
+            text="[历史渲染失败]",
             renderer="fallback",
-            render_version=RENDER_VERSION,
-            meta={
-                key: value
-                for key, value in observation.meta.items()
-                if not str(key).startswith("_")
-            },
+            include_content=False,
         )
 
     def _install_defaults(self) -> None:

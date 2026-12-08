@@ -29,13 +29,17 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser.add_argument("path", help="项目文件或目录")
     run_parser = subparsers.add_parser("run", help="启动并回放项目脚本")
     run_parser.add_argument("path", help="项目文件或目录")
-    run_parser.add_argument("--save-dir", help="角色历史存档目录")
+    run_parser.add_argument(
+        "--save-dir", help="角色历史与检查点目录（SQLite WAL）"
+    )
     run_parser.add_argument("--export", help="导出空闲点状态 JSON")
     serve_parser = subparsers.add_parser("serve", help="启动本地网页工作台")
     serve_parser.add_argument("path", help="项目文件或目录")
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8765)
-    serve_parser.add_argument("--save-dir", help="角色历史存档目录")
+    serve_parser.add_argument(
+        "--save-dir", help="角色历史与检查点目录（SQLite WAL）"
+    )
     return parser
 
 

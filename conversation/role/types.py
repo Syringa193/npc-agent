@@ -163,6 +163,11 @@ class HistoryEntry:
         return trigger_text(self.payload)
 
 
+def is_assistant_speech(entry: HistoryEntry) -> bool:
+    """判断历史条目是否是角色自己的已提交发言。"""
+    return entry.lane == "assistant" and entry.kind in {"speech", "dialogue"}
+
+
 def _coerce_trust(value: TrustLevel | str) -> TrustLevel:
     """把外部字符串信任级别收敛为枚举；非法值按 UNTRUSTED 处理。"""
     if isinstance(value, TrustLevel):
@@ -242,6 +247,7 @@ class RoleCard:
         "fallback_lines",
         "data",
     )
+    UPDATE_FIELDS: ClassVar[tuple[str, ...]] = CONTENT_FIELDS + ("configs",)
     TUPLE_FIELDS: ClassVar[tuple[str, ...]] = (
         "goals",
         "secrets",
@@ -287,15 +293,11 @@ class RoleState:
 
 @dataclass(frozen=True)
 class RoleViewOptions:
-    """`view()` 的可选读取范围；不传时只返回核心字段。"""
+    """`view()` 的可选历史读取范围；不传时只返回核心字段。"""
 
     include_history: bool = False
     history_limit: int | None = None
     history_after_seq: int = 0
-    include_records: bool = False
-    record_limit: int | None = None
-    record_after_seq: int = 0
-    record_kinds: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -310,6 +312,106 @@ class RoleUpdate:
         if not isinstance(self.field, str) or not self.field:
             raise RoleUpdateError("RoleUpdate.field 必须是非空字符串")
         set_frozen_fields(self, value=copy.deepcopy(self.value))
+
+
+class RoleWriter(str, Enum):
+    """角色字段写入来源；边界按来源决定可写的字段路径。"""
+
+    MODEL = "model"
+    PLUGIN = "plugin"
+    HOST = "host"
+    INTERNAL = "internal"
+
+
+@dataclass(frozen=True)
+class RoleWritePolicy:
+    """按写入来源限定角色字段路径。
+
+    路径是 `field` 或 `field.key`：`card.data` 只允许卡的 data 字段，
+    `card.*` 允许全部卡内容字段，`configs` 允许整个开放配置袋，
+    `configs.tool` 只允许该配置键；`history` 表示历史追加。`host=None`
+    表示宿主不受限制。模型更新按此策略过滤；插件/宿主/内部写入越界时
+    直接拒绝，不静默丢弃。
+    """
+
+    model: frozenset[str] = frozenset({"card.data"})
+    plugin: frozenset[str] = frozenset({"card.*", "configs", "history"})
+    host: frozenset[str] | None = None
+    internal: frozenset[str] = frozenset({"history"})
+
+    def filter_update(
+        self, writer: RoleWriter, update: RoleUpdate
+    ) -> RoleUpdate | None:
+        """按来源过滤一条更新；返回 None 表示该更新完全越界。"""
+        allowed = self._allowed_for(writer)
+        if allowed is None:
+            return update
+        field = update.field
+        value = update.value
+        if field == "card":
+            if isinstance(value, RoleCard):
+                if self._path_allowed(allowed, "card") or all(
+                    self._path_allowed(allowed, f"card.{name}")
+                    for name in RoleCard.CONTENT_FIELDS
+                ):
+                    return update
+                return None
+            if not isinstance(value, dict):
+                return update if self._path_allowed(allowed, field) else None
+            if self._path_allowed(allowed, field):
+                return update
+            kept = {
+                key: item
+                for key, item in value.items()
+                if self._path_allowed(allowed, f"card.{key}")
+            }
+            return RoleUpdate("card", kept) if kept else None
+        if field == "configs" and isinstance(value, dict):
+            if self._path_allowed(allowed, field):
+                return update
+            kept = {
+                key: item
+                for key, item in value.items()
+                if self._path_allowed(allowed, f"configs.{key}")
+            }
+            return RoleUpdate("configs", kept) if kept else None
+        return update if self._path_allowed(allowed, field) else None
+
+    def filter_model_updates(
+        self, updates: tuple[RoleUpdate, ...] | list[RoleUpdate]
+    ) -> tuple[list[RoleUpdate], tuple[str, ...]]:
+        """过滤模型更新并返回保留项与被拒绝的字段路径。"""
+        accepted: list[RoleUpdate] = []
+        rejected: list[str] = []
+        for update in updates:
+            filtered = self.filter_update(RoleWriter.MODEL, update)
+            if filtered is None:
+                rejected.append(update.field)
+            else:
+                accepted.append(filtered)
+                if filtered != update:
+                    rejected.append(update.field)
+        return accepted, tuple(rejected)
+
+    def _allowed_for(self, writer: RoleWriter) -> frozenset[str] | None:
+        """返回来源对应的允许路径集合；None 表示不限制。"""
+        if writer is RoleWriter.MODEL:
+            return self.model
+        if writer is RoleWriter.PLUGIN:
+            return self.plugin
+        if writer is RoleWriter.INTERNAL:
+            return self.internal
+        return self.host
+
+    @staticmethod
+    def _path_allowed(allowed: frozenset[str], path: str) -> bool:
+        """判断路径是否命中精确项、`*` 或 `prefix.*` 通配。"""
+        if path in allowed or "*" in allowed:
+            return True
+        return any(
+            item.endswith(".*") and path.startswith(item[:-1])
+            for item in allowed
+        )
 
 
 @dataclass(frozen=True)
@@ -347,6 +449,21 @@ class RolePatch:
         """构造只追加一条历史的补丁。"""
         return cls(updates=(RoleUpdate("history", entry),))
 
+    def history_entries(self) -> tuple[HistoryEntry, ...]:
+        """返回补丁中按顺序出现的全部历史条目。"""
+        entries: list[HistoryEntry] = []
+        for update in self.updates:
+            if update.field != "history":
+                continue
+            value = update.value
+            if isinstance(value, HistoryEntry):
+                entries.append(value)
+            elif isinstance(value, (list, tuple)):
+                entries.extend(
+                    entry for entry in value if isinstance(entry, HistoryEntry)
+                )
+        return tuple(entries)
+
 
 @dataclass(frozen=True)
 class RoleView:
@@ -357,7 +474,6 @@ class RoleView:
     turn_count: int
     last_seq: int = 0
     history: tuple[HistoryEntry, ...] = ()
-    records: tuple[Record, ...] = ()
 
     @property
     def role_id(self) -> str:
@@ -403,12 +519,10 @@ class ToolPolicy:
     max_rounds: int = 3
     max_calls_per_round: int = 8
     timeout_seconds: float = 10.0
-    # 自定义工具策略选项；核心不解释
-    options: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "ToolPolicy":
-        """从 JSON 配置解析白名单、轮数、单批调用上限、超时与开放选项。"""
+        """从 JSON 配置解析白名单、轮数、单批调用上限与超时。"""
         data = data or {}
         raw = data.get("allowed")
         allowed: frozenset[str] | None
@@ -420,7 +534,6 @@ class ToolPolicy:
             allowed = frozenset({raw})
         else:
             allowed = frozenset(str(name) for name in raw)
-        known = {"allowed", "max_rounds", "max_calls_per_round", "timeout_seconds"}
         return cls(
             allowed=allowed,
             max_rounds=max(0, int(data.get("max_rounds", 3))),
@@ -428,9 +541,6 @@ class ToolPolicy:
                 1, int(data.get("max_calls_per_round", 8))
             ),
             timeout_seconds=max(0.1, float(data.get("timeout_seconds", 10.0))),
-            options={
-                key: value for key, value in data.items() if key not in known
-            },
         )
 
     def allows(self, name: str) -> bool:
@@ -730,7 +840,8 @@ class LLMRequest:
     model: str = ""
     temperature: float = 0.7
     max_tokens: int | None = None
-    # 本次模型请求的超时预算（秒）；整回合预算由 runtime 的 turn_timeout_seconds 控制
+    # 本次模型请求的超时预算（秒）；系统处理预算由 runtime 的
+    # processing_timeout_seconds 单独控制
     timeout_seconds: float | None = None
     # 原生 function calling 的工具 schema（可选）；为空则走 JSON-in-text
     tools: list[dict] | None = None

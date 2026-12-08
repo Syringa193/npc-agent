@@ -39,6 +39,7 @@ from conversation.role.types import (
     Record,
     RoleCard,
     RoleView,
+    RoleWritePolicy,
 )
 from conversation.runtime import SingleRuntime
 from conversation.types import (
@@ -82,9 +83,10 @@ class Pipeline:
         runtime_cls: type[SingleRuntime] = SingleRuntime,
         response_parser: ResponseParser | None = None,
         result_router: ResultRouter | None = None,
+        role_write_policy: RoleWritePolicy | None = None,
         recovery_policy: RecoveryPolicy | None = None,
         recovery_cache_path: str | Path | None = None,
-        turn_timeout_seconds: float | None = None,
+        processing_timeout_seconds: float | None = None,
         usage_pricer=None,
         max_queued_turns: int | None = None,
         queue_policy: str = "discard",
@@ -144,6 +146,7 @@ class Pipeline:
                 tool_gateway=gateway,
                 history_renderer=self._history_renderers,
                 llm_timeout_seconds=llm_timeout_seconds,
+                write_policy=role_write_policy,
                 response_parser=turn_parser,
                 result_router=turn_router,
             ),
@@ -164,7 +167,7 @@ class Pipeline:
             inbound_middleware=self._boundary.inbound,
             recovery_policy=recovery_policy,
             recovery_cache_path=recovery_cache_path,
-            turn_timeout_seconds=turn_timeout_seconds,
+            processing_timeout_seconds=processing_timeout_seconds,
             usage_pricer=usage_pricer,
             max_queued_turns=max_queued_turns,
             queue_policy=queue_policy,

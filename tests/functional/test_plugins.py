@@ -240,6 +240,13 @@ class PropagationTest(unittest.IsolatedAsyncioTestCase):
                     and entry.relation == "observer"
                 )
             )
+            self.assertTrue(
+                all(
+                    "_graph_routed" not in entry.meta
+                    for entry in history
+                    if entry.kind == "speech"
+                )
+            )
             self.assertGreaterEqual(provider.calls, 2)
 
 
@@ -484,7 +491,6 @@ class CausalAndSerialRulesTest(unittest.IsolatedAsyncioTestCase):
         )
         guard.route(first)
         guard.abort("t2")
-        self.assertEqual(guard._dependencies["t1"], {"t2"})
         later = Effect(
             "b",
             "a",
@@ -544,9 +550,10 @@ class CausalAndSerialRulesTest(unittest.IsolatedAsyncioTestCase):
                 """创建空的 inflight 列表。"""
                 self.inflight = []
 
-            def snapshot(self):
-                """返回 inflight 快照。"""
-                return {"inflight": list(self.inflight)}
+            @property
+            def inflight_count(self):
+                """返回在途数量。"""
+                return len(self.inflight)
 
         view = View()
         rule = SerialRule(view)

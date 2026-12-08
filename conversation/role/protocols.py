@@ -9,7 +9,7 @@ else；每节内先基础接口后组合接口，先类型后函数。
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any, Protocol
 
 from conversation.role.types import (
@@ -21,7 +21,6 @@ from conversation.role.types import (
     LLMRequest,
     LLMRequestOptions,
     LLMResponse,
-    LLMStreamChunk,
     Message,
     ModelResponse,
     Record,
@@ -289,14 +288,6 @@ class ProviderProtocol(Protocol):
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """发起一次非流式请求并返回完整响应。"""
-        ...
-
-
-class StreamingProviderProtocol(ProviderProtocol, Protocol):
-    """可选 provider 能力：按增量产出台词，结束时携带完整响应。"""
-
-    def stream(self, request: LLMRequest) -> AsyncIterator[LLMStreamChunk]:
-        """产出一个请求的流式块；完整响应是提交与记录的唯一依据。"""
         ...
 
 

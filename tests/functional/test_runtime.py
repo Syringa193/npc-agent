@@ -19,6 +19,7 @@ from conversation.runtime.recovery import (
     fold_action_outbox,
     fold_restart_intents,
     incomplete_turns,
+    load_recovery_cache,
     outbox_actions,
 )
 from conversation.role.types import (
@@ -29,6 +30,7 @@ from conversation.role.types import (
     RolePatch,
     RoleUpdate,
     RuntimeCommands,
+    ToolCall,
     ToolResult,
     TurnPhase,
     TurnStarted,
@@ -74,11 +76,12 @@ from conversation.types import (
     GameView,
     PendingActivation,
     SlotState,
+    internal_cancel,
 )
 from outbound.output_port import ActionResult
 from pipeline import ActionRecoveryCoordinator, Pipeline, install_preset
+from tests.support.fakes import perceive_trigger, suspended_turn
 from tests.support.harness import build as build_scenario
-from tests.support.roles import make_card
 from tests.support.roles import make_card
 
 
@@ -176,26 +179,6 @@ class CachedUsageSpeak(CountingSpeak):
                 "cache_read_tokens": 4,
                 "cache_write_tokens": 2,
             },
-        )
-
-
-class GatedSpeak:
-    """前两次请求都等待同一闸门，并返回递增台词。"""
-
-    def __init__(self):
-        """创建放行事件与调用计数。"""
-        self.gate = asyncio.Event()
-        self.calls = 0
-
-    async def complete(self, request: LLMRequest) -> LLMResponse:
-        """等待放行后返回递增台词。"""
-        self.calls += 1
-        number = self.calls
-        await self.gate.wait()
-        return LLMResponse(
-            text=json.dumps(
-                {"say": f"say{number}", "actions": []}, ensure_ascii=False
-            )
         )
 
 
@@ -323,6 +306,80 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertEqual(len(calls), 1)
 
+    async def test_cancel_bypasses_slow_activation_gate(self):
+        """激活策略等待期间，内部取消不被入口锁阻塞。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def strategy(context):
+                """模拟慢策略，等待测试释放。"""
+                entered.set()
+                await release.wait()
+                return ActivationDecision(True, reason="slow")
+
+            h.pipeline.set_role_activation_strategy("blacksmith", strategy)
+            task = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "慢策略"},
+                    source_id="game",
+                    activation=Activation.AUTO,
+                )
+            )
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.wait_for(h.pipeline.cancel_role("blacksmith"), 1)
+            release.set()
+            self.assertIsNone(await asyncio.wait_for(task, 1))
+            self.assertFalse(
+                [
+                    entry
+                    for entry in h.pipeline.get_role_history("blacksmith")
+                    if entry.kind == "speech"
+                ]
+            )
+            await asyncio.wait_for(h.pipeline.wait_idle(), 1)
+            await h.pipeline.close()
+
+    async def test_observer_can_reenter_same_role_without_deadlock(self):
+        """EffectApplied 观察者向同一角色投递观察不会与入口锁互锁。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
+            fired = False
+
+            async def reenter(event):
+                """第一次观察时向同一角色再投递一条只记录效果。"""
+                nonlocal fired
+                if fired or event.effect.target_id != "blacksmith":
+                    return
+                fired = True
+                await h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "嵌套观察"},
+                    source_id="observer",
+                    activation=Activation.NEVER,
+                )
+
+            h.events.on_event(EffectApplied, reenter)
+            await asyncio.wait_for(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "外层观察"},
+                    source_id="game",
+                    activation=Activation.NEVER,
+                ),
+                1,
+            )
+            texts = [
+                entry.payload.get("text")
+                for entry in h.pipeline.get_role_history("blacksmith")
+                if entry.kind == "message"
+            ]
+            self.assertIn("外层观察", texts)
+            self.assertIn("嵌套观察", texts)
+            await h.pipeline.close()
+
     async def test_settle_recheck_remerges_when_input_races(self):
         """settle 二次裁决让出期间新输入出票后，旧意图重新合并而非双票。"""
         with tempfile.TemporaryDirectory() as directory:
@@ -399,7 +456,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                 0,
                 [old_future],
             )
-            new_future, reason = await node._request_activation(
+            new_future, reason, _ = await node._request_activation(
                 Effect(
                     "game",
                     "blacksmith",
@@ -408,6 +465,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                     activation=Activation.FORCE,
                 ),
                 0,
+                node._cancel_epoch,
             )
             self.assertEqual(reason, "queued")
             await asyncio.wait_for(node.wait_idle(), 2)
@@ -598,196 +656,212 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
             self.assertIs(second_result, first_result)
             api.close()
 
-    async def test_wait_idle_waits_for_settle_recheck(self):
-        """settle 二次裁决在途时 wait_idle 必须等待，不能提前返回。"""
-        with tempfile.TemporaryDirectory() as directory:
-            provider = FirstEffectThenSecond()
-            h = await build_scenario(provider, save_dir=directory)
-            api = h.pipeline.make_api()
-            entered = asyncio.Event()
-            release = asyncio.Event()
-            recheck_entered = asyncio.Event()
-            release_recheck = asyncio.Event()
+    async def test_settle_recheck_window_actions(self):
+        """settle 二次裁决窗口：wait_idle 等待，cancel 丢弃，abort 保留。"""
+        for mode in (
+            "wait",
+            "cancel_all",
+            "cancel_turn",
+            "abort",
+            "close",
+            "reject",
+        ):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as directory:
+                    provider = FirstEffectThenSecond()
+                    h = await build_scenario(provider, save_dir=directory)
+                    api = h.pipeline.make_api()
+                    entered = asyncio.Event()
+                    release = asyncio.Event()
+                    recheck_entered = asyncio.Event()
+                    release_recheck = asyncio.Event()
+                    dropped = []
+                    h.events.on_event(ActivationDropped, dropped.append)
 
-            async def block(node, effect):
-                """在目标角色里阻塞效果投递。"""
-                entered.set()
-                await release.wait()
-                return EffectResult(False, "released")
+                    async def block(node, effect):
+                        """在目标角色里阻塞效果投递。"""
+                        entered.set()
+                        await release.wait()
+                        return EffectResult(False, "released")
 
-            async def strategy(context):
-                """recheck 时阻塞，用于放大 settle 结算窗口。"""
-                if context.recheck:
-                    recheck_entered.set()
-                    await release_recheck.wait()
-                return ActivationDecision(True, reason="test")
+                    async def strategy(context):
+                        """recheck 时阻塞；reject 模式返回否决。"""
+                        if context.recheck:
+                            recheck_entered.set()
+                            await release_recheck.wait()
+                            if mode == "reject":
+                                return ActivationDecision(
+                                    False, reason="recheck_denied"
+                                )
+                        return ActivationDecision(True, reason="test")
 
-            api.register_effect("block", block, declarable=True)
-            h.pipeline.set_default_activation_strategy(strategy)
+                    api.register_effect("block", block, declarable=True)
+                    h.pipeline.set_default_activation_strategy(strategy)
+                    try:
+                        first = asyncio.create_task(
+                            h.pipeline.perceive_role(
+                                "blacksmith",
+                                {"text": "go"},
+                                source_id="player",
+                                message_role="user",
+                            )
+                        )
+                        await asyncio.wait_for(entered.wait(), timeout=1.0)
+                        second = asyncio.create_task(
+                            h.pipeline.perceive_role(
+                                "blacksmith",
+                                {"text": "soft"},
+                                source_id="world",
+                                message_role="system",
+                            )
+                        )
+                        await asyncio.sleep(0.05)
+                        release.set()
+                        await asyncio.wait_for(
+                            recheck_entered.wait(), timeout=1.0
+                        )
 
-            first = asyncio.create_task(
-                h.pipeline.perceive_role(
-                    "blacksmith",
-                    {"text": "go"},
-                    source_id="player",
-                    message_role="user",
-                )
-            )
-            await asyncio.wait_for(entered.wait(), timeout=1.0)
-            second = asyncio.create_task(
-                h.pipeline.perceive_role(
-                    "blacksmith",
-                    {"text": "soft"},
-                    source_id="world",
-                    message_role="system",
-                )
-            )
-            await asyncio.sleep(0.05)
-            release.set()
-            await asyncio.wait_for(recheck_entered.wait(), timeout=1.0)
-
-            waiter = asyncio.create_task(h.pipeline.wait_idle())
-            await asyncio.sleep(0.1)
-            self.assertFalse(waiter.done())
-
-            release_recheck.set()
-            await asyncio.wait_for(waiter, timeout=2.0)
-            first_result = await asyncio.wait_for(first, timeout=1.0)
-            second_result = await asyncio.wait_for(second, timeout=2.0)
-            self.assertEqual(first_result.response.say, "first")
-            self.assertEqual(second_result.response.say, "second")
-            self.assertEqual(provider.calls, 2)
-            api.close()
-
-    async def test_cancel_all_during_settle_recheck_drops_pending(self):
-        """cancel(all) 在二次裁决期间到达时丢弃批次，不产生新回合。"""
-        with tempfile.TemporaryDirectory() as directory:
-            provider = FirstEffectThenSecond()
-            h = await build_scenario(provider, save_dir=directory)
-            api = h.pipeline.make_api()
-            entered = asyncio.Event()
-            release = asyncio.Event()
-            recheck_entered = asyncio.Event()
-            release_recheck = asyncio.Event()
-            dropped = []
-            h.events.on_event(ActivationDropped, dropped.append)
-
-            async def block(node, effect):
-                """在目标角色里阻塞效果投递。"""
-                entered.set()
-                await release.wait()
-                return EffectResult(False, "released")
-
-            async def strategy(context):
-                """recheck 时阻塞，用于放大取消竞态窗口。"""
-                if context.recheck:
-                    recheck_entered.set()
-                    await release_recheck.wait()
-                return ActivationDecision(True, reason="test")
-
-            api.register_effect("block", block, declarable=True)
-            h.pipeline.set_default_activation_strategy(strategy)
-
-            first = asyncio.create_task(
-                h.pipeline.perceive_role(
-                    "blacksmith",
-                    {"text": "go"},
-                    source_id="player",
-                    message_role="user",
-                )
-            )
-            await asyncio.wait_for(entered.wait(), timeout=1.0)
-            second = asyncio.create_task(
-                h.pipeline.perceive_role(
-                    "blacksmith",
-                    {"text": "soft"},
-                    source_id="world",
-                    message_role="system",
-                )
-            )
-            await asyncio.sleep(0.05)
-            release.set()
-            await asyncio.wait_for(recheck_entered.wait(), timeout=1.0)
-
-            await h.pipeline.cancel_role("blacksmith", "user_cancel")
-            release_recheck.set()
-
-            first_result = await asyncio.wait_for(first, timeout=1.0)
-            self.assertEqual(first_result.response.say, "first")
-            self.assertIsNone(
-                await asyncio.wait_for(second, timeout=1.0)
-            )
-            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=1.0)
-            self.assertEqual(provider.calls, 1)
-            self.assertEqual([event.reason for event in dropped], ["all"])
-            api.close()
-
-    async def test_abort_during_settle_recheck_preserves_pending(self):
-        """abort 在二次裁决期间到达时保留批次，但不会立即出票。"""
-        with tempfile.TemporaryDirectory() as directory:
-            provider = FirstEffectThenSecond()
-            h = await build_scenario(provider, save_dir=directory)
-            api = h.pipeline.make_api()
-            entered = asyncio.Event()
-            release = asyncio.Event()
-            recheck_entered = asyncio.Event()
-            release_recheck = asyncio.Event()
-
-            async def block(node, effect):
-                """在目标角色里阻塞效果投递。"""
-                entered.set()
-                await release.wait()
-                return EffectResult(False, "released")
-
-            async def strategy(context):
-                """recheck 时阻塞，用于放大取消竞态窗口。"""
-                if context.recheck:
-                    recheck_entered.set()
-                    await release_recheck.wait()
-                return ActivationDecision(True, reason="test")
-
-            api.register_effect("block", block, declarable=True)
-            h.pipeline.set_default_activation_strategy(strategy)
-
-            first = asyncio.create_task(
-                h.pipeline.perceive_role(
-                    "blacksmith",
-                    {"text": "go"},
-                    source_id="player",
-                    message_role="user",
-                )
-            )
-            await asyncio.wait_for(entered.wait(), timeout=1.0)
-            second = asyncio.create_task(
-                h.pipeline.perceive_role(
-                    "blacksmith",
-                    {"text": "soft"},
-                    source_id="world",
-                    message_role="system",
-                )
-            )
-            await asyncio.sleep(0.05)
-            release.set()
-            await asyncio.wait_for(recheck_entered.wait(), timeout=1.0)
-
-            self.assertEqual(
-                await h.pipeline.abort_turn("blacksmith"), TurnAbortOutcome.NO_TURN
-            )
-            release_recheck.set()
-
-            first_result = await asyncio.wait_for(first, timeout=1.0)
-            self.assertEqual(first_result.response.say, "first")
-            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=1.0)
-            node = h.pipeline.runtime.get_role_runtime("blacksmith")
-            self.assertIsNotNone(node.pending)
-            self.assertFalse(second.done())
-            self.assertEqual(provider.calls, 1)
-
-            await h.pipeline.cancel_role("blacksmith", "cleanup")
-            self.assertIsNone(
-                await asyncio.wait_for(second, timeout=1.0)
-            )
-            api.close()
+                        if mode == "wait":
+                            waiter = asyncio.create_task(
+                                h.pipeline.wait_idle()
+                            )
+                            await asyncio.sleep(0.1)
+                            self.assertFalse(waiter.done())
+                            release_recheck.set()
+                            await asyncio.wait_for(waiter, timeout=2.0)
+                            first_result = await asyncio.wait_for(
+                                first, timeout=1.0
+                            )
+                            second_result = await asyncio.wait_for(
+                                second, timeout=2.0
+                            )
+                            self.assertEqual(
+                                first_result.response.say, "first"
+                            )
+                            self.assertEqual(
+                                second_result.response.say, "second"
+                            )
+                            self.assertEqual(provider.calls, 2)
+                        elif mode == "cancel_all":
+                            await h.pipeline.cancel_role(
+                                "blacksmith", "user_cancel"
+                            )
+                            release_recheck.set()
+                            first_result = await asyncio.wait_for(
+                                first, timeout=1.0
+                            )
+                            self.assertEqual(
+                                first_result.response.say, "first"
+                            )
+                            self.assertIsNone(
+                                await asyncio.wait_for(second, timeout=1.0)
+                            )
+                            await asyncio.wait_for(
+                                h.pipeline.wait_idle(), timeout=1.0
+                            )
+                            self.assertEqual(provider.calls, 1)
+                            self.assertEqual(
+                                [event.reason for event in dropped], ["all"]
+                            )
+                        elif mode == "cancel_turn":
+                            await h.pipeline.deliver_effect(
+                                internal_cancel(
+                                    "blacksmith",
+                                    "turn_cancel",
+                                    scope="turn",
+                                )
+                            )
+                            release_recheck.set()
+                            first_result = await asyncio.wait_for(
+                                first, timeout=1.0
+                            )
+                            self.assertEqual(
+                                first_result.response.say, "first"
+                            )
+                            await asyncio.wait_for(
+                                h.pipeline.wait_idle(), timeout=1.0
+                            )
+                            node = h.pipeline.runtime.get_role_runtime(
+                                "blacksmith"
+                            )
+                            self.assertIsNotNone(node.pending)
+                            self.assertFalse(second.done())
+                            self.assertEqual(provider.calls, 1)
+                            await h.pipeline.cancel_role(
+                                "blacksmith", "cleanup"
+                            )
+                            self.assertIsNone(
+                                await asyncio.wait_for(second, timeout=1.0)
+                            )
+                        elif mode == "close":
+                            closing = asyncio.create_task(
+                                h.pipeline.close_role(
+                                    "blacksmith", "closing"
+                                )
+                            )
+                            release_recheck.set()
+                            first_result = await asyncio.wait_for(
+                                first, timeout=1.0
+                            )
+                            self.assertEqual(
+                                first_result.response.say, "first"
+                            )
+                            await asyncio.wait_for(closing, timeout=1.0)
+                            self.assertIsNone(
+                                await asyncio.wait_for(second, timeout=1.0)
+                            )
+                            self.assertIsNone(
+                                h.pipeline.get_role_view("blacksmith")
+                            )
+                            self.assertEqual(provider.calls, 1)
+                        elif mode == "reject":
+                            release_recheck.set()
+                            first_result = await asyncio.wait_for(
+                                first, timeout=1.0
+                            )
+                            self.assertEqual(
+                                first_result.response.say, "first"
+                            )
+                            self.assertIsNone(
+                                await asyncio.wait_for(second, timeout=1.0)
+                            )
+                            await asyncio.wait_for(
+                                h.pipeline.wait_idle(), timeout=1.0
+                            )
+                            self.assertEqual(provider.calls, 1)
+                            self.assertEqual(
+                                [event.reason for event in dropped],
+                                ["recheck_denied"],
+                            )
+                        else:
+                            self.assertEqual(
+                                await h.pipeline.abort_turn("blacksmith"),
+                                TurnAbortOutcome.NO_TURN,
+                            )
+                            release_recheck.set()
+                            first_result = await asyncio.wait_for(
+                                first, timeout=1.0
+                            )
+                            self.assertEqual(
+                                first_result.response.say, "first"
+                            )
+                            await asyncio.wait_for(
+                                h.pipeline.wait_idle(), timeout=1.0
+                            )
+                            node = h.pipeline.runtime.get_role_runtime(
+                                "blacksmith"
+                            )
+                            self.assertIsNotNone(node.pending)
+                            self.assertFalse(second.done())
+                            self.assertEqual(provider.calls, 1)
+                            await h.pipeline.cancel_role(
+                                "blacksmith", "cleanup"
+                            )
+                            self.assertIsNone(
+                                await asyncio.wait_for(second, timeout=1.0)
+                            )
+                    finally:
+                        api.close()
 
     async def test_abort_preserves_hard_pending_until_next_input(self):
         """abort 保留硬 pending；空闲时新输入与它合并成一个必跑回合。"""
@@ -844,6 +918,59 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(required, timeout=1.0), merged
             )
             self.assertEqual(provider.calls, 2)
+
+    async def test_force_merges_idle_soft_pending_into_hard_ticket(self):
+        """空闲软 pending 遇到 FORCE 时合并成必跑回合，两个调用方共享结果。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = RuntimeIntegrityGatedSpeak()
+            h = await build_scenario(provider, save_dir=directory)
+
+            first = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "first"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            for _ in range(200):
+                if provider.calls >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            soft = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "soft"},
+                    source_id="world",
+                    message_role="system",
+                )
+            )
+            await asyncio.sleep(0.05)
+            self.assertEqual(
+                await h.pipeline.abort_turn("blacksmith"),
+                TurnAbortOutcome.ABORTED,
+            )
+            self.assertIsNone(await asyncio.wait_for(first, timeout=1.0))
+            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=1.0)
+            node = h.pipeline.runtime.get_role_runtime("blacksmith")
+            self.assertIsNotNone(node.pending)
+            self.assertFalse(node.pending.required)
+
+            provider.gate.set()
+            hard_result = await h.pipeline.perceive_role(
+                "blacksmith",
+                {"text": "hard"},
+                source_id="player",
+                message_role="user",
+                activation=Activation.FORCE,
+            )
+            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=1.0)
+            soft_result = await asyncio.wait_for(soft, timeout=1.0)
+            self.assertIsNotNone(hard_result)
+            self.assertIs(soft_result, hard_result)
+            self.assertEqual(provider.calls, 2)
+            ticket = h.store.read(kind="turn_ticket")[-1]
+            self.assertTrue(ticket.data["required"])
 
     async def test_custom_observation_handler_participates_in_watermark_merge(self):
         """自定义 effect 写入观察后也带知识水位，当前回合看到时 pending 合并。"""
@@ -903,7 +1030,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
     async def test_canceled_caller_does_not_cancel_required_pending(self):
         """调用方取消等待只取消回执，不撤销 FORCE/replace 的必跑 pending。"""
         with tempfile.TemporaryDirectory() as directory:
-            provider = GatedSpeak()
+            provider = RuntimeIntegrityGatedSpeak()
             h = await build_scenario(provider, save_dir=directory)
             h.pipeline.update_role_card(
                 "blacksmith", {"configs": {"context": {"max_refresh_rounds": 0}}}
@@ -1237,6 +1364,7 @@ class AdmissionTest(unittest.IsolatedAsyncioTestCase):
                     source_id="player",
                     message_role="user",
                     activation=Activation.FORCE,
+                    preempt=True,
                 )
             )
             await asyncio.sleep(0.05)
@@ -1308,7 +1436,7 @@ class RuntimeBackpressureTest(unittest.IsolatedAsyncioTestCase):
     async def test_queue_full_records_dropped_input_and_ticket(self):
         """排队满时新输入不进入 Turn，并留下可恢复的撤票与丢弃事实。"""
         with tempfile.TemporaryDirectory() as directory:
-            provider = GatedSpeak()
+            provider = RuntimeIntegrityGatedSpeak()
             h = await build_scenario(
                 provider,
                 save_dir=directory,
@@ -1372,23 +1500,6 @@ class RuntimeBackpressureTest(unittest.IsolatedAsyncioTestCase):
             await h.pipeline.close()
 
 
-class RuntimeAlwaysSpeak:
-    """每次返回递增台词。"""
-
-    def __init__(self) -> None:
-        """初始化调用计数。"""
-        self.calls = 0
-
-    async def complete(self, request: LLMRequest) -> LLMResponse:
-        """返回一句话。"""
-        self.calls += 1
-        return LLMResponse(
-            text=json.dumps(
-                {"say": f"say{self.calls}", "actions": []}, ensure_ascii=False
-            )
-        )
-
-
 class RuntimeIntegrityGatedSpeak:
     """在闸门处阻塞的 provider。"""
 
@@ -1441,7 +1552,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
     async def test_commit_precedes_output_and_completion_events(self):
         """公共路径严格按提交、输出排队、交付、完成顺序发布事实。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
             order = []
             h.events.on_event(HistoryCommitted, lambda event: order.append("committed"))
             h.events.on_event(OutputQueued, lambda event: order.append("queued"))
@@ -1628,7 +1739,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
     async def test_effect_waiting_during_close_is_rejected_after_lock(self):
         """关闭先禁用节点后，已通过入口预检的 effect 不得在获得锁后继续写入。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
             node = h.pipeline.runtime.get_role_runtime("blacksmith")
             await node._lock.acquire()
             delivery = asyncio.create_task(
@@ -1649,7 +1760,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
     async def test_response_parsed_observer_cannot_widen_commit_fence(self):
         """ResponseParsed 异步观察期间仍可取消，旧回合不得继续提交。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
             entered = asyncio.Event()
             release = asyncio.Event()
             aborted = []
@@ -1685,7 +1796,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
     async def test_response_parsed_payload_is_isolated_from_output(self):
         """观察者修改ResponseParsed载荷不能改写最终输出或历史。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
             completed = []
 
             def mutate(event):
@@ -1713,7 +1824,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
     async def test_close_race_still_emits_postcommit_compensation(self):
         """活跃回合在关闭 drain 期间完成提交，必须发 close_postcommit 补偿。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
             entered = asyncio.Event()
             release = asyncio.Event()
             compensations = []
@@ -1750,7 +1861,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
     async def test_close_role_does_not_append_role_snapshot(self):
         """关闭只释放角色投影，不再追加独立历史快照。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
             with patch.object(
                 h.store,
                 "append_many",
@@ -1767,7 +1878,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
     async def test_history_committed_patch_is_independent_snapshot(self):
         """提交事件中的 patch 是独立快照，观察者不能反向修改活角色历史。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
 
             def mutate(event):
                 """尝试修改事件 patch 的嵌套 payload。"""
@@ -1793,7 +1904,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
     async def test_open_role_is_idempotent(self):
         """重复打开同一角色不替换节点运行时，避免旧工作被遗弃。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
             runtime = h.pipeline.runtime.get_role_runtime("blacksmith")
             self.assertIsNotNone(runtime)
             await h.pipeline.open_role(
@@ -1823,7 +1934,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
                 return self.release
 
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
             api = h.pipeline.make_api()
             rule = HoldRule()
             api.register_scheduler_readiness(rule.is_ready)
@@ -1856,7 +1967,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_effect_target_or_kind_is_rejected(self):
         """未知目标与未知 kind 都带明确原因拒绝，不执行效果。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(RuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
             dropped = []
             rejected = []
             h.events.on_event(EffectDropped, dropped.append)
@@ -1951,7 +2062,7 @@ class RuntimeIntegrityTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(receipt.reason, "runtime_closed")
 
 
-class EffectsRuntimeAlwaysSpeak:
+class EffectsCountingSpeak:
     """固定说一句话。"""
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
@@ -2007,7 +2118,7 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
     async def test_precommit_policy_transforms_response(self):
         """提交前策略可改写尚未写入历史的响应。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(EffectsRuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(EffectsCountingSpeak(), save_dir=directory)
 
             def rewrite(turn):
                 """替换模型台词，并同步改写 RolePatch 与 RuntimeCommands。"""
@@ -2044,7 +2155,7 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
     async def test_precommit_rejection_aborts_without_commit(self):
         """提交前拒绝不写台词，并发出回合中止事实。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(EffectsRuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(EffectsCountingSpeak(), save_dir=directory)
             aborted = []
             h.events.on_event(TurnAborted, aborted.append)
             h.stack.api.register_precommit_policy(lambda turn: None)
@@ -2068,7 +2179,7 @@ class EffectRuntimeTest(unittest.IsolatedAsyncioTestCase):
     async def test_card_update_effect_applies_whitelist(self):
         """update_card 由默认插件处理；生效字段经 EffectApplied.detail 观测。"""
         with tempfile.TemporaryDirectory() as directory:
-            h = await build_scenario(EffectsRuntimeAlwaysSpeak(), save_dir=directory)
+            h = await build_scenario(EffectsCountingSpeak(), save_dir=directory)
             applied = []
             h.events.on_event(EffectApplied, applied.append)
             await h.pipeline.deliver_effect(
@@ -2692,6 +2803,39 @@ class _ToolRoundStreamProvider:
         yield LLMStreamChunk(response=LLMResponse(text=payload))
 
 
+class _TwoToolRoundStreamProvider:
+    """连续执行两轮工具调用，再返回最终台词。"""
+
+    def __init__(self) -> None:
+        """初始化调用计数与请求快照。"""
+        self.calls = 0
+        self.requests: list[LLMRequest] = []
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """流式测试不应退回完整请求。"""
+        raise AssertionError("complete should not be used")
+
+    async def stream(self, request: LLMRequest):
+        """按轮返回原生工具调用或最终响应。"""
+        self.calls += 1
+        self.requests.append(request)
+        if self.calls == 1:
+            response = LLMResponse(
+                text="",
+                tool_calls=[ToolCall("call:1", "ping", {})],
+            )
+        elif self.calls == 2:
+            response = LLMResponse(
+                text="",
+                tool_calls=[ToolCall("call:2", "ping", {})],
+            )
+        else:
+            response = LLMResponse(
+                text='{"say": "done", "actions": []}'
+            )
+        yield LLMStreamChunk(response=response)
+
+
 class _StaleStreamProvider:
     """流出一段 say + action，等待测试推进世界版本。"""
 
@@ -2881,7 +3025,7 @@ class StreamingOutputTest(unittest.IsolatedAsyncioTestCase):
         game: _StreamingGame,
         *,
         tools=None,
-        turn_timeout_seconds: float | None = None,
+        processing_timeout_seconds: float | None = None,
     ) -> Pipeline:
         """装配最小流式管线。"""
         builder = ContextBuilder()
@@ -2895,7 +3039,7 @@ class StreamingOutputTest(unittest.IsolatedAsyncioTestCase):
             game_output=game,
             stream_say=True,
             tool_gateway=tools,
-            turn_timeout_seconds=turn_timeout_seconds,
+            processing_timeout_seconds=processing_timeout_seconds,
         )
         install_preset(pipeline, preset="minimal", actions=True)
         return pipeline
@@ -2938,7 +3082,7 @@ class StreamingOutputTest(unittest.IsolatedAsyncioTestCase):
                 ],
             ),
             game,
-            turn_timeout_seconds=0.3,
+            processing_timeout_seconds=0.3,
         )
         compensations = []
         pipeline.events.on_event(CompensationNeeded, compensations.append)
@@ -2980,7 +3124,7 @@ class StreamingOutputTest(unittest.IsolatedAsyncioTestCase):
             record_store=MemoryRecordStore(),
             game_input=game,
             game_output=game,
-            turn_timeout_seconds=0.2,
+            processing_timeout_seconds=0.2,
         )
         install_preset(pipeline, preset="minimal", actions=True)
         entered = asyncio.Event()
@@ -3051,6 +3195,63 @@ class StreamingOutputTest(unittest.IsolatedAsyncioTestCase):
             [{"text": "intermediate"}, {"text": "final answer"}],
         )
         self.assertEqual(history[-2].payload["tool"], "ping")
+        await pipeline.close()
+
+    async def test_committed_tool_results_do_not_repeat_in_transcript(self):
+        """已写入历史的工具结果不再由 transcript 重复带入下一请求。"""
+        game = _StreamingGame()
+        tools = ToolRegistry()
+        tools.register(
+            "ping",
+            lambda call, role_id: ToolResult(
+                call.call_id, True, {"pong": call.call_id}
+            ),
+            schema={"type": "object", "properties": {}},
+        )
+        provider = _TwoToolRoundStreamProvider()
+        pipeline = self._build(provider, game, tools=tools)
+        await pipeline.open_role(
+            make_card("npc"),
+            configs={"tool": {"allowed": ["ping"], "max_rounds": 3}},
+        )
+        result = await pipeline.perceive_role(
+            "npc", {"text": "hi"}, source_id="player", message_role="user"
+        )
+        self.assertEqual(result.response.say, "done")
+        self.assertEqual(provider.calls, 3)
+        tool_messages = [
+            message
+            for message in provider.requests[2].messages
+            if message.role == "tool"
+        ]
+        self.assertEqual(
+            [message.tool_call_id for message in tool_messages],
+            ["call:2"],
+        )
+        await pipeline.close()
+
+    async def test_terminal_record_omits_context_blocks(self):
+        """终态记录剥离上下文块，但事件与返回结果仍保留。"""
+        game = _StreamingGame()
+        payload = '{"say": "hello", "actions": []}'
+        pipeline = self._build(_StreamingProvider(payload, [payload]), game)
+        completed = []
+        pipeline.events.on_event(TurnCompleted, completed.append)
+        await pipeline.open_role(make_card("npc"))
+        result = await pipeline.perceive_role(
+            "npc", {"text": "hi"}, source_id="player", message_role="user"
+        )
+        self.assertTrue(result.blocks)
+        self.assertTrue(completed[-1].result.blocks)
+        record = next(
+            record
+            for record in pipeline.records.read()
+            if record.kind == "turn_completed"
+        )
+        persisted = record.data["result"]
+        self.assertNotIn("blocks", persisted)
+        for step in persisted.get("steps", ()):
+            self.assertNotIn("blocks", step)
         await pipeline.close()
 
     async def test_executed_action_leaves_self_observation(self):
@@ -3406,6 +3607,95 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
             api_outcome = await h.pipeline.abort_turn("blacksmith")
             self.assertIs(api_outcome, TurnAbortOutcome.NO_TURN)
 
+    async def test_abort_turn_postcommit_returns_compensated(self):
+        """提交后主动关闭只能等交付完成，并返回 compensated。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = FirstEffectThenSecond()
+            h = await build_scenario(provider, save_dir=directory)
+            entered = asyncio.Event()
+            gate = asyncio.Event()
+            api = h.pipeline.make_api()
+
+            async def block(node, effect):
+                """在目标角色里阻塞效果投递。"""
+                entered.set()
+                await gate.wait()
+                return EffectResult(False, "released")
+
+            api.register_effect("block", block, declarable=True)
+            running = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "go"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
+            aborting = asyncio.create_task(
+                h.pipeline.abort_turn("blacksmith")
+            )
+            await asyncio.sleep(0.05)
+            gate.set()
+
+            outcome = await asyncio.wait_for(aborting, timeout=1.0)
+            self.assertIs(outcome, TurnAbortOutcome.COMPENSATED)
+            self.assertIsNone(await asyncio.wait_for(running, timeout=1.0))
+            self.assertEqual(
+                [
+                    entry.payload.get("text")
+                    for entry in h.pipeline.get_role_history("blacksmith")
+                    if entry.kind == "speech"
+                ],
+                ["first"],
+            )
+            self.assertEqual(provider.calls, 1)
+            api.close()
+
+    async def test_abort_turn_timeout_returns_timeout(self):
+        """回合抑制取消时 abort_turn 只报告 timeout，不假装已停止。"""
+        class UnstoppableProvider:
+            """取消后继续等待的 provider，用于制造 timeout 窗口。"""
+
+            def __init__(self) -> None:
+                """创建释放事件与调用计数。"""
+                self.calls = 0
+                self.release = asyncio.Event()
+
+            async def complete(self, request):
+                """吞掉取消并等待显式释放。"""
+                self.calls += 1
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    await self.release.wait()
+                return LLMResponse(
+                    text=json.dumps({"say": "late", "actions": []})
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            provider = UnstoppableProvider()
+            h = await build_scenario(provider, save_dir=directory)
+            running = asyncio.create_task(
+                h.pipeline.perceive_role(
+                    "blacksmith",
+                    {"text": "first"},
+                    source_id="player",
+                    message_role="user",
+                )
+            )
+            for _ in range(200):
+                if provider.calls >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            outcome = await h.pipeline.abort_turn(
+                "blacksmith", timeout=0.05
+            )
+            self.assertIs(outcome, TurnAbortOutcome.TIMEOUT)
+            provider.release.set()
+            self.assertIsNone(await asyncio.wait_for(running, timeout=2.0))
+            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=2.0)
+
     async def test_duplicate_idempotency_key_skips_observation(self):
         """带幂等键的重复投递只写一条观察，不产生第二个回合。"""
         with tempfile.TemporaryDirectory() as directory:
@@ -3610,25 +3900,7 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
             await h.pipeline.close()
             h.store.append(
                 "turn_started",
-                {
-                    "role_id": "blacksmith",
-                    "turn_id": "blacksmith:fake",
-                    "turn_seq": 999,
-                    "trigger": {
-                        "source_id": "game",
-                        "target_id": "blacksmith",
-                        "kind": "perceive",
-                        "data": {"text": "recover"},
-                        "message_role": "system",
-                        "activation": "auto",
-                        "preempt": False,
-                        "reason": "",
-                        "meta": {},
-                        "idempotency_key": "",
-                    },
-                    "observation_seq": 0,
-                    "required": False,
-                },
+                suspended_turn("blacksmith", "blacksmith:fake", "recover"),
             )
             provider = CountingSpeak()
             h2 = await build_scenario(provider, save_dir=directory)
@@ -3685,7 +3957,9 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
             cache = json.loads(cache_path.read_text(encoding="utf-8"))
             self.assertGreater(cache["record_seq"], 0)
             sidecars = list(
-                (Path(directory) / "role-checkpoints").glob("*.ckpt.json")
+                (Path(directory) / "role-checkpoints").glob(
+                    "*.ckpt.jsonl"
+                )
             )
             self.assertEqual(len(sidecars), 1)
 
@@ -3767,6 +4041,15 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(second.recovery_report.turns, ())
             await second.close()
 
+    def test_recovery_cache_version_mismatch_is_ignored(self):
+        """旧版本启动缓存直接失效，由调用方回退全量重放。"""
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "recovery-cache.json"
+            cache_path.write_text(
+                json.dumps({"version": 5}), encoding="utf-8"
+            )
+            self.assertIsNone(load_recovery_cache(cache_path))
+
     async def test_recovery_failure_can_retry_on_same_runtime(self):
         """首次对账失败后，同一 runtime 的下一次 open 会重新对账。"""
         game = _StreamingGame()
@@ -3785,20 +4068,19 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pipeline.recovery_report.turns, ())
         await pipeline.close()
 
-    async def test_turn_timeout_aborts_before_commit(self):
-        """整回合超时在提交前中止，释放角色且不提交对话。"""
+    async def test_model_timeout_uses_provider_budget_not_processing(self):
+        """模型等待超时走 provider 降级，不产生 processing_timeout。"""
         with tempfile.TemporaryDirectory() as directory:
-            provider = _HangingProvider()
             game = _StreamingGame()
             pipeline = Pipeline(
-                llm_provider=provider,
+                llm_provider=_HangingProvider(),
                 context_builder=ContextBuilder(),
                 record_store=JsonRecordStore(
                     Path(directory) / "records.jsonl"
                 ),
                 game_input=game,
                 game_output=game,
-                turn_timeout_seconds=0.05,
+                llm_timeout_seconds=0.05,
             )
             await pipeline.open_role(make_card("timeout"))
             aborted = []
@@ -3812,21 +4094,106 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 ),
                 timeout=2.0,
             )
-            self.assertIsNone(result)
-            self.assertEqual(aborted[-1].reason, "turn_timeout")
+            self.assertIsNotNone(result)
+            self.assertEqual(result.response.say, "……")
+            self.assertEqual(aborted, [])
+            records = pipeline.records.read()
+            self.assertFalse(
+                [record for record in records if record.kind == "turn_aborted"]
+            )
             self.assertTrue(
                 any(
-                    record.kind == "turn_aborted"
-                    and record.data.get("reason") == "turn_timeout"
-                    for record in pipeline.records.read()
+                    record.kind == "model_error"
+                    and record.data.get("reason") == "provider_timeout"
+                    for record in records
                 )
-            )
-            history = pipeline.get_role_history("timeout") or ()
-            self.assertFalse(
-                [entry for entry in history if entry.kind == "speech"]
             )
             await asyncio.wait_for(pipeline.wait_idle(), timeout=2.0)
             await pipeline.close()
+
+    async def test_processing_timeout_aborts_with_distinct_reason(self):
+        """系统处理阻塞时按 processing_timeout 中止，而不是模型超时。"""
+        game = _StreamingGame()
+        pipeline = Pipeline(
+            llm_provider=CountingSpeak(),
+            context_builder=ContextBuilder(),
+            record_store=MemoryRecordStore(),
+            game_input=game,
+            game_output=game,
+            processing_timeout_seconds=0.05,
+        )
+        install_preset(pipeline, preset="minimal", actions=True)
+        entered = asyncio.Event()
+
+        async def block(event):
+            """阻塞在解析事实观察处，等待处理预算超时。"""
+            entered.set()
+            await asyncio.Event().wait()
+
+        pipeline.events.on_event(ResponseParsed, block)
+        await pipeline.open_role(make_card("timeout"))
+        aborted = []
+        pipeline.events.on_event(TurnAborted, aborted.append)
+        task = asyncio.create_task(
+            pipeline.perceive_role(
+                "timeout",
+                {"text": "slow"},
+                source_id="game",
+                activation=Activation.FORCE,
+            )
+        )
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        result = await asyncio.wait_for(task, timeout=2.0)
+        self.assertIsNone(result)
+        self.assertEqual(aborted[-1].reason, "processing_timeout")
+        self.assertTrue(
+            any(
+                record.kind == "turn_aborted"
+                and record.data.get("reason") == "processing_timeout"
+                for record in pipeline.records.read()
+            )
+        )
+        await asyncio.wait_for(pipeline.wait_idle(), timeout=2.0)
+        await pipeline.close()
+
+    async def test_processing_timeout_excludes_model_wait(self):
+        """模型等待不占系统处理预算，慢 provider 仍可正常完成。"""
+        class SlowProvider:
+            """等待超过处理预算后返回台词。"""
+
+            async def complete(self, request: LLMRequest) -> LLMResponse:
+                """模拟网络慢但未超过模型超时。"""
+                await asyncio.sleep(0.12)
+                return LLMResponse(text='{"say": "slow", "actions": []}')
+
+        game = _StreamingGame()
+        pipeline = Pipeline(
+            llm_provider=SlowProvider(),
+            context_builder=ContextBuilder(),
+            record_store=MemoryRecordStore(),
+            game_input=game,
+            game_output=game,
+            llm_timeout_seconds=1.0,
+            processing_timeout_seconds=0.05,
+        )
+        install_preset(pipeline, preset="minimal", actions=True)
+        await pipeline.open_role(make_card("timeout"))
+        aborted = []
+        pipeline.events.on_event(TurnAborted, aborted.append)
+        result = await asyncio.wait_for(
+            pipeline.perceive_role(
+                "timeout",
+                {"text": "slow"},
+                source_id="game",
+                activation=Activation.FORCE,
+            ),
+            timeout=2.0,
+        )
+        self.assertIsNotNone(result)
+        self.assertEqual(result.response.say, "slow")
+        self.assertEqual(aborted, [])
+        await asyncio.wait_for(pipeline.wait_idle(), timeout=2.0)
+        await pipeline.close()
 
     async def test_recovery_reports_committed_steps(self):
         """有已提交 step 的未完成 Turn 只修复，并报告提交步数。"""
@@ -3835,25 +4202,7 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
             await h.pipeline.close()
             h.store.append(
                 "turn_started",
-                {
-                    "role_id": "blacksmith",
-                    "turn_id": "blacksmith:multi",
-                    "turn_seq": 999,
-                    "trigger": {
-                        "source_id": "game",
-                        "target_id": "blacksmith",
-                        "kind": "perceive",
-                        "data": {"text": "multi"},
-                        "message_role": "system",
-                        "activation": "auto",
-                        "preempt": False,
-                        "reason": "",
-                        "meta": {},
-                        "idempotency_key": "",
-                    },
-                    "observation_seq": 0,
-                    "required": False,
-                },
+                suspended_turn("blacksmith", "blacksmith:multi", "multi"),
             )
             for step in range(2):
                 h.store.append(
@@ -3887,18 +4236,7 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                     "action": "repair_and_restart",
                     "status": "started_precommit",
                     "committed": False,
-                    "trigger": {
-                        "source_id": "game",
-                        "target_id": "blacksmith",
-                        "kind": "perceive",
-                        "data": {"text": "resume"},
-                        "message_role": "system",
-                        "activation": "auto",
-                        "preempt": False,
-                        "reason": "",
-                        "meta": {},
-                        "idempotency_key": "",
-                    },
+                    "trigger": perceive_trigger("blacksmith", "resume"),
                     "observation_seq": 0,
                     "required": False,
                     "reason": "startup_reconcile",
@@ -3925,26 +4263,7 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
             await h.pipeline.close()
             h.store.append(
                 "turn_started",
-                {
-                    "role_id": "blacksmith",
-                    "turn_id": "blacksmith:cached",
-                    "turn_seq": 999,
-                    "trigger": {
-                        "source_id": "game",
-                        "target_id": "blacksmith",
-                        "kind": "perceive",
-                        "data": {"text": "cached"},
-                        "message_role": "system",
-                        "activation": "auto",
-                        "preempt": False,
-                        "reason": "",
-                        "meta": {},
-                        "idempotency_key": "",
-                    },
-                    "observation_seq": 0,
-                    "required": False,
-                    "meta": {},
-                },
+                suspended_turn("blacksmith", "blacksmith:cached", "cached"),
             )
             cache_path = Path(directory) / "recovery-cache.json"
             first = Pipeline(
@@ -3991,18 +4310,7 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 "role_id": "npc",
                 "turn_id": "npc:old",
                 "action": "repair_and_restart",
-                "trigger": {
-                    "source_id": "game",
-                    "target_id": "npc",
-                    "kind": "perceive",
-                    "data": {"text": "resume"},
-                    "message_role": "system",
-                    "activation": "auto",
-                    "preempt": False,
-                    "reason": "",
-                    "meta": {},
-                    "idempotency_key": "",
-                },
+                "trigger": perceive_trigger("npc", "resume"),
                 "observation_seq": 0,
                 "required": False,
             },
@@ -4024,18 +4332,7 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(CountingSpeak(), save_dir=directory)
             await h.pipeline.close()
-            trigger = {
-                "source_id": "game",
-                "target_id": "blacksmith",
-                "kind": "perceive",
-                "data": {"text": "canceled"},
-                "message_role": "system",
-                "activation": "auto",
-                "preempt": False,
-                "reason": "",
-                "meta": {},
-                "idempotency_key": "",
-            }
+            trigger = perceive_trigger("blacksmith", "canceled")
             h.store.append(
                 "turn_ticket",
                 {
@@ -4109,50 +4406,124 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_pending_intent_survives_restart(self):
-        """忙时 pending 批次写入记录，重启后恢复为 pending 但不自动出票。"""
+        """忙时 pending 批次写入记录，重启后恢复但不自动出票（软/硬都如此）。"""
+        for required in (False, True):
+            with self.subTest(required=required):
+                with tempfile.TemporaryDirectory() as directory:
+                    h = await build_scenario(CountingSpeak(), save_dir=directory)
+                    await h.pipeline.close()
+                    trigger = {
+                        "source_id": "game",
+                        "target_id": "blacksmith",
+                        "kind": "perceive",
+                        "data": {"text": "pending"},
+                        "message_role": "system",
+                        "activation": "auto",
+                        "preempt": False,
+                        "reason": "",
+                        "meta": {},
+                        "idempotency_key": "pending-1",
+                    }
+                    h.store.append(
+                        "activation_pending",
+                        {
+                            "role_id": "blacksmith",
+                            "trigger": trigger,
+                            "observation_seq": 0,
+                            "required": required,
+                            "enqueued_at": 0.0,
+                            "reason": "deferred",
+                            "idempotency_key": "pending-1",
+                        },
+                    )
+                    provider = CountingSpeak()
+                    h2 = await build_scenario(provider, save_dir=directory)
+                    await asyncio.wait_for(
+                        h2.pipeline.wait_idle(), timeout=2.0
+                    )
+                    self.assertEqual(provider.calls, 0)
+                    turns = h2.pipeline.recovery_report.turns
+                    self.assertEqual(
+                        [turn.status for turn in turns], ["pending"]
+                    )
+                    self.assertEqual(
+                        [turn.required for turn in turns], [required]
+                    )
+                    runtime = h2.pipeline.runtime.get_role_runtime(
+                        "blacksmith"
+                    )
+                    self.assertIsNotNone(runtime.pending)
+                    self.assertEqual(runtime.pending.required, required)
+                    result = await h2.pipeline.perceive_role(
+                        "blacksmith", {"text": "next"}, source_id="player"
+                    )
+                    await asyncio.wait_for(
+                        h2.pipeline.wait_idle(), timeout=2.0
+                    )
+                    self.assertEqual(provider.calls, 1)
+                    self.assertIsNotNone(result)
+
+    async def test_required_pending_restored_after_restart_settles(self):
+        """悬空回合重开后，被抑制的必跑 pending 在 settle 后放行。"""
         with tempfile.TemporaryDirectory() as directory:
             h = await build_scenario(CountingSpeak(), save_dir=directory)
             await h.pipeline.close()
-            trigger = {
+            recover_trigger = {
                 "source_id": "game",
                 "target_id": "blacksmith",
                 "kind": "perceive",
-                "data": {"text": "pending"},
+                "data": {"text": "recover"},
                 "message_role": "system",
                 "activation": "auto",
                 "preempt": False,
                 "reason": "",
                 "meta": {},
-                "idempotency_key": "pending-1",
+                "idempotency_key": "",
             }
-            h.store.append(
-                "activation_pending",
-                {
-                    "role_id": "blacksmith",
-                    "trigger": trigger,
-                    "observation_seq": 0,
-                    "required": False,
-                    "enqueued_at": 0.0,
-                    "reason": "deferred",
-                    "idempotency_key": "pending-1",
-                },
+            pending_trigger = {
+                **recover_trigger,
+                "data": {"text": "must"},
+                "idempotency_key": "pending-hard",
+            }
+            h.store.append_many(
+                [
+                    (
+                        "turn_started",
+                        {
+                            "role_id": "blacksmith",
+                            "turn_id": "blacksmith:fake",
+                            "turn_seq": 999,
+                            "trigger": recover_trigger,
+                            "observation_seq": 0,
+                            "required": False,
+                            "meta": {},
+                        },
+                    ),
+                    (
+                        "activation_pending",
+                        {
+                            "role_id": "blacksmith",
+                            "trigger": pending_trigger,
+                            "observation_seq": 0,
+                            "required": True,
+                            "enqueued_at": 0.0,
+                            "reason": "deferred",
+                            "idempotency_key": "pending-hard",
+                        },
+                    ),
+                ]
             )
             provider = CountingSpeak()
             h2 = await build_scenario(provider, save_dir=directory)
             await asyncio.wait_for(h2.pipeline.wait_idle(), timeout=2.0)
-            self.assertEqual(provider.calls, 0)
+            self.assertEqual(provider.calls, 2)
+            node = h2.pipeline.runtime.get_role_runtime("blacksmith")
+            self.assertIsNone(node.pending)
+            tickets = h2.store.read(kind="turn_ticket")
             self.assertEqual(
-                [turn.status for turn in h2.pipeline.recovery_report.turns],
-                ["pending"],
+                [ticket.data["required"] for ticket in tickets],
+                [False, True],
             )
-            runtime = h2.pipeline.runtime.get_role_runtime("blacksmith")
-            self.assertIsNotNone(runtime.pending)
-            result = await h2.pipeline.perceive_role(
-                "blacksmith", {"text": "next"}, source_id="player"
-            )
-            await asyncio.wait_for(h2.pipeline.wait_idle(), timeout=2.0)
-            self.assertEqual(provider.calls, 1)
-            self.assertIsNotNone(result)
 
     async def test_pending_is_reported_alongside_postcommit_turn(self):
         """提交后残留 Turn 与 pending 同时存在时，pending 只报告不自动出票。"""
@@ -4359,26 +4730,12 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
             await h.pipeline.close()
             h.store.append(
                 "turn_started",
-                {
-                    "role_id": "blacksmith",
-                    "turn_id": "blacksmith:meeting",
-                    "turn_seq": 999,
-                    "trigger": {
-                        "source_id": "game",
-                        "target_id": "blacksmith",
-                        "kind": "perceive",
-                        "data": {"text": "meeting"},
-                        "message_role": "system",
-                        "activation": "auto",
-                        "preempt": False,
-                        "reason": "",
-                        "meta": {"meeting_id": "m-1"},
-                        "idempotency_key": "",
-                    },
-                    "observation_seq": 0,
-                    "required": False,
-                    "meta": {"meeting_id": "m-1"},
-                },
+                suspended_turn(
+                    "blacksmith",
+                    "blacksmith:meeting",
+                    "meeting",
+                    meta={"meeting_id": "m-1"},
+                ),
             )
             provider = CountingSpeak()
             pipeline = Pipeline(

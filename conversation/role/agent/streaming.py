@@ -95,9 +95,7 @@ class StreamingCompletion:
             except StopAsyncIteration:
                 break
             if not isinstance(chunk, LLMStreamChunk):
-                raise TypeError(
-                    "StreamingProviderProtocol 必须产出 LLMStreamChunk"
-                )
+                raise TypeError("流式 provider 必须产出 LLMStreamChunk")
             if chunk.text:
                 parts.append(chunk.text)
                 piece = projector.feed(chunk.text)

@@ -36,23 +36,9 @@ from conversation.turn_events import (
 from conversation.types import Activation, Effect, SlotState
 from outbound.output_port import ActionResult
 from pipeline import Pipeline
+from tests.support.fakes import NumberedProvider, suspended_turn
 from tests.support.harness import build
 from tests.support.roles import make_card
-
-
-class NumberedProvider:
-    """每次返回递增发言，便于断言会议顺序。"""
-
-    def __init__(self) -> None:
-        """初始化调用计数。"""
-        self.calls = 0
-
-    async def complete(self, request: LLMRequest) -> LLMResponse:
-        """返回一句带序号的发言。"""
-        self.calls += 1
-        return LLMResponse(
-            text=f'{{"say": "发言{self.calls}", "actions": []}}'
-        )
 
 
 class ToolRoundProvider:
@@ -562,6 +548,34 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([snapshot.status for snapshot in snapshots], ["canceled", "canceled"])
             self.assertEqual(len(finished), 1)
             self.assertEqual(h.pipeline.runtime.snapshot()["meetings"]["active"], ())
+            self.assertEqual(
+                h.pipeline.runtime.get_role_runtime("blacksmith").slot_state,
+                SlotState.IDLE,
+            )
+
+    async def test_concurrent_finish_scope_records_one_terminal(self):
+        """两个并发终态调用共享同一清理任务，只发布一次终态。"""
+        with tempfile.TemporaryDirectory() as directory:
+            provider = BlockingProvider()
+            h = await self._build(directory, provider)
+            finished = []
+            h.events.on_event(MeetingFinished, finished.append)
+            meeting = asyncio.create_task(
+                h.pipeline.submit(
+                    MeetingRequest(("blacksmith", "elder"), "并发收尾", "meeting:1")
+                )
+            )
+            await asyncio.wait_for(provider.started.get(), 1)
+            scope = h.pipeline.runtime._sessions.get("meeting:1")
+            self.assertIsNotNone(scope)
+            snapshots = await asyncio.gather(
+                h.pipeline.runtime._finish_scope(scope, "canceled", "first"),
+                h.pipeline.runtime._finish_scope(scope, "canceled", "second"),
+            )
+            self.assertEqual([snapshot.status for snapshot in snapshots], ["canceled", "canceled"])
+            self.assertEqual(len(finished), 1)
+            await asyncio.gather(meeting, return_exceptions=True)
+            await h.pipeline.wait_idle()
             self.assertEqual(
                 h.pipeline.runtime.get_role_runtime("blacksmith").slot_state,
                 SlotState.IDLE,
@@ -1115,26 +1129,12 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             )
             h.store.append(
                 "turn_started",
-                {
-                    "role_id": "blacksmith",
-                    "turn_id": "blacksmith:meeting",
-                    "turn_seq": 999,
-                    "trigger": {
-                        "source_id": "game",
-                        "target_id": "blacksmith",
-                        "kind": "perceive",
-                        "data": {"text": "meeting"},
-                        "message_role": "system",
-                        "activation": "auto",
-                        "preempt": False,
-                        "reason": "",
-                        "meta": {"meeting_id": "m-turn"},
-                        "idempotency_key": "",
-                    },
-                    "observation_seq": 0,
-                    "required": False,
-                    "meta": {"meeting_id": "m-turn"},
-                },
+                suspended_turn(
+                    "blacksmith",
+                    "blacksmith:meeting",
+                    "meeting",
+                    meta={"meeting_id": "m-turn"},
+                ),
             )
             pipeline = Pipeline(
                 llm_provider=NumberedProvider(),

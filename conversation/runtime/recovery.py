@@ -170,6 +170,7 @@ def save_recovery_cache(path: str | Path, cache: RecoveryCache) -> None:
             "restart_intents": copy.deepcopy(cache.restart_intents),
             "anchor": copy.deepcopy(cache.anchor),
         },
+        compact=True,
     )
 
 
@@ -285,12 +286,27 @@ def fold_restart_intents(
     return intents
 
 
+def effect_payload(effect: Effect) -> dict[str, Any]:
+    """把 Effect 编码为记录中可持久化、可重建的完整载荷。"""
+    return {
+        "source_id": effect.source_id,
+        "target_id": effect.target_id,
+        "kind": effect.kind,
+        "data": copy.deepcopy(effect.data),
+        "message_role": effect.message_role,
+        "activation": effect.activation.value,
+        "preempt": effect.preempt,
+        "reason": effect.reason,
+        "meta": copy.deepcopy(effect.meta),
+        "idempotency_key": effect.idempotency_key,
+    }
+
+
 def effect_from_data(data: Any) -> Effect | None:
     """从记录中的 JSON 投影重建 Effect；非法数据返回 None。
 
-    新记录直接带 activation/preempt；旧记录流不迁移，缺失字段按默认值
-    处理，不再读取遗留的 `strength`。重启时没有活跃 Turn，preempt 只作为
-    审计事实保留。
+    记录直接带 activation/preempt；缺失字段按默认值处理。重启时没有活跃
+    Turn，preempt 只作为审计事实保留。
     """
     if not isinstance(data, dict):
         return None
@@ -409,15 +425,6 @@ def project_turn_ledger(
             state.open_turn = dict(data)
             state.open_turn.setdefault("steps_committed", 0)
             state.admitted = None
-        elif record.kind == "turn_built":
-            if (
-                state.open_turn is not None
-                and state.open_turn.get("turn_id") == data.get("turn_id")
-            ):
-                state.open_turn["knowledge_upto"] = data.get(
-                    "knowledge_upto", 0
-                )
-                state.open_turn["context"] = dict(data.get("context") or {})
         elif record.kind == "role_patch_committed":
             if (
                 state.open_turn is not None
@@ -492,9 +499,6 @@ def incomplete_turns(
                     trigger=trigger,
                     observation_seq=_non_negative_int(
                         data.get("observation_seq")
-                    ),
-                    knowledge_upto=_non_negative_int(
-                        data.get("knowledge_upto")
                     ),
                     required=_required(data),
                     committed=committed,
@@ -655,11 +659,7 @@ def _non_negative_int(value: Any) -> int:
 
 
 def _decode_activation(data: dict[str, Any]) -> tuple[Activation, bool]:
-    """读取激活三态与抢占标记；缺失或非法值按默认值处理。
-
-    旧记录流不迁移：只有新格式的 `activation`/`preempt` 会被解释，
-    不再读取遗留的 `strength`。
-    """
+    """读取激活三态与抢占标记；缺失或非法值按默认值处理。"""
     raw = data.get("activation", Activation.NEVER.value)
     try:
         activation = raw if isinstance(raw, Activation) else Activation(raw)
@@ -681,6 +681,7 @@ __all__ = [
     "TERMINAL_KINDS",
     "detect_committed_steps",
     "effect_from_data",
+    "effect_payload",
     "fold_action_outbox",
     "fold_effect_outbox",
     "fold_restart_intents",
