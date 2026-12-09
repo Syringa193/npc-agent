@@ -16,7 +16,12 @@ from conversation.graph.edges import Edge
 from conversation.graph.routing import ChannelRouting
 from conversation.permissions import parse_permission
 from conversation.role.agent.tools import ToolRegistry
-from conversation.role.types import LLMRequest, LLMResponse, TurnToken
+from conversation.role.types import (
+    LLMRequest,
+    LLMResponse,
+    Message,
+    TurnToken,
+)
 from conversation.scheduler import Scheduler, install_causal
 from conversation.scheduler.causal import CausalGuard, CausalRule
 from conversation.scheduler.priority import AgingRule
@@ -32,6 +37,7 @@ from conversation.types import (
     EventStream,
     GameView,
 )
+from examples.text_rules import TextRule, TextRules, install_text_rules
 from inbound import BroadcastAdapter, EngineEvent
 from pipeline.loader import PluginLoader
 from tests.support.harness import build as build_scenario
@@ -720,6 +726,110 @@ class _Rule:
     def is_ready(self, ticket):
         """始终就绪。"""
         return True
+
+
+class TextRulesTest(unittest.IsolatedAsyncioTestCase):
+    """文本规则示例：input/output/prompt 三类接缝。"""
+
+    def test_rules_apply_placements_macros_and_depth(self):
+        """宏先展开，规则按 placement 与 prompt depth 生效。"""
+        rules = TextRules(
+            rules=(
+                TextRule(
+                    "name",
+                    r"\bworld\b",
+                    "npc",
+                    placement="output",
+                ),
+                TextRule(
+                    "prompt",
+                    "secret",
+                    "redacted",
+                    placement="prompt",
+                    depth=1,
+                ),
+            ),
+            macros={"who": "player"},
+        )
+        self.assertEqual(
+            rules.apply("hello {{who}} world", "output"),
+            "hello player npc",
+        )
+        messages = [
+            Message("user", "secret one"),
+            Message("user", "secret two"),
+        ]
+        changed = rules.apply_messages(messages, "prompt")
+        self.assertEqual(changed[0].content, "secret one")
+        self.assertEqual(changed[1].content, "redacted two")
+
+    async def test_plugin_wires_all_three_seams(self):
+        """input 改写输入、output 在提交前改写、prompt 只改本轮请求。"""
+        seen = []
+
+        class Provider:
+            """记录请求并返回固定台词。"""
+
+            async def complete(self, request):
+                """记录消息并返回一句含世界词的台词。"""
+                seen.append(request)
+                return LLMResponse(
+                    text='{"say": "hello world", "actions": []}'
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(Provider(), save_dir=directory)
+            plugin = install_text_rules(
+                h.pipeline,
+                TextRules(
+                    rules=(
+                        TextRule(
+                            "input",
+                            r"\bhi\b",
+                            "hello",
+                            placement="input",
+                        ),
+                        TextRule(
+                            "output",
+                            r"\bworld\b",
+                            "npc",
+                            placement="output",
+                        ),
+                        TextRule(
+                            "prompt",
+                            "private",
+                            "public",
+                            placement="prompt",
+                        ),
+                    ),
+                    macros={"speaker": "blacksmith"},
+                ),
+            )
+            effect = Effect(
+                source_id="player",
+                target_id="blacksmith",
+                kind="perceive",
+                activation=Activation.FORCE,
+                data={"text": "hi private {{speaker}}"},
+                message_role="user",
+            )
+            await h.pipeline.submit(effect)
+            await asyncio.wait_for(h.pipeline.wait_idle(), timeout=2.0)
+            texts = [
+                entry.payload.get("text", "")
+                for entry in h.pipeline.get_role_history("blacksmith")
+            ]
+            self.assertTrue(
+                any("hello private blacksmith" in text for text in texts)
+            )
+            self.assertIn("hello npc", texts)
+            prompt = "\n".join(
+                message.content for message in seen[0].messages
+            )
+            self.assertIn("hello public blacksmith", prompt)
+            self.assertNotIn("private blacksmith", prompt)
+            plugin.close()
+            self.assertFalse(plugin.installed)
 
 
 class PluginHostTest(unittest.IsolatedAsyncioTestCase):

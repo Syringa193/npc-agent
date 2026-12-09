@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -71,6 +72,10 @@ class StudioService:
     async def snapshot(self) -> dict[str, Any]:
         """返回工作台状态。"""
         return await self._runtime.snapshot_locked()
+
+    async def revision(self) -> str:
+        """返回 SSE 使用的轻量修订号。"""
+        return await self._runtime.revision_locked()
 
     async def submit(self, data: dict[str, Any]) -> dict[str, Any]:
         """提交一次高层剧情输入。"""
@@ -268,6 +273,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/state":
                 self._send_json(200, self._call(self.server.service.snapshot()))
+            elif path == "/api/events":
+                self._stream_events()
             elif path == "/api/project":
                 snapshot = self._call(self.server.service.snapshot())
                 self._send_json(200, snapshot["project"])
@@ -293,55 +300,71 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if not self._host_allowed():
             self._send_json(403, {"error": "forbidden host"})
             return
+        service = self.server.service
+        routes = {
+            "/api/submit": service.submit,
+            "/api/scene/run": service.run_scene,
+            "/api/script/run": service.run_script,
+            "/api/profile": service.set_profile,
+            "/api/role": service.update_role,
+            "/api/role/create": service.create_role,
+            "/api/role/delete": service.delete_role,
+            "/api/scene/save": service.save_scene,
+            "/api/scene/delete": service.delete_scene,
+            "/api/script/save": service.save_script_step,
+            "/api/script/delete": service.delete_script_step,
+            "/api/script/move": service.move_script_step,
+            "/api/fact/save": service.save_fact,
+            "/api/fact/delete": service.delete_fact,
+            "/api/channel/save": service.save_channel,
+            "/api/channel/delete": service.delete_channel,
+            "/api/import": service.import_state,
+            "/api/project/save": lambda _data: service.save(),
+            "/api/reset": lambda _data: service.reset(),
+        }
+        handler = routes.get(path)
+        if handler is None:
+            self._send_json(404, {"error": "not found"})
+            return
         try:
             data = self._read_json()
-            if path == "/api/submit":
-                result = self._call(self.server.service.submit(data))
-            elif path == "/api/scene/run":
-                result = self._call(self.server.service.run_scene(data))
-            elif path == "/api/script/run":
-                result = self._call(self.server.service.run_script(data))
-            elif path == "/api/profile":
-                result = self._call(self.server.service.set_profile(data))
-            elif path == "/api/role":
-                result = self._call(self.server.service.update_role(data))
-            elif path == "/api/role/create":
-                result = self._call(self.server.service.create_role(data))
-            elif path == "/api/role/delete":
-                result = self._call(self.server.service.delete_role(data))
-            elif path == "/api/scene/save":
-                result = self._call(self.server.service.save_scene(data))
-            elif path == "/api/scene/delete":
-                result = self._call(self.server.service.delete_scene(data))
-            elif path == "/api/script/save":
-                result = self._call(self.server.service.save_script_step(data))
-            elif path == "/api/script/delete":
-                result = self._call(self.server.service.delete_script_step(data))
-            elif path == "/api/script/move":
-                result = self._call(self.server.service.move_script_step(data))
-            elif path == "/api/fact/save":
-                result = self._call(self.server.service.save_fact(data))
-            elif path == "/api/fact/delete":
-                result = self._call(self.server.service.delete_fact(data))
-            elif path == "/api/channel/save":
-                result = self._call(self.server.service.save_channel(data))
-            elif path == "/api/channel/delete":
-                result = self._call(self.server.service.delete_channel(data))
-            elif path == "/api/import":
-                result = self._call(self.server.service.import_state(data))
-            elif path == "/api/project/save":
-                result = self._call(self.server.service.save())
-            elif path == "/api/reset":
-                result = self._call(self.server.service.reset())
-            else:
-                self._send_json(404, {"error": "not found"})
-                return
-            self._send_json(200, result)
+            self._send_json(200, self._call(handler(data)))
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})
         except Exception as exc:
             self.log_error("POST %s failed: %s", path, exc)
             self._send_json(500, {"error": "internal server error"})
+
+    def _stream_events(self) -> None:
+        """推送轻量修订号；客户端收到后用既有接口刷新状态。"""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        last: str | None = None
+        last_ping = time.monotonic()
+        try:
+            while True:
+                revision = self._call(self.server.service.revision())
+                now = time.monotonic()
+                if revision != last:
+                    payload = json.dumps(
+                        {"revision": revision}, ensure_ascii=False
+                    ).encode("utf-8")
+                    self.wfile.write(b"data: " + payload + b"\n\n")
+                    self.wfile.flush()
+                    last = revision
+                    last_ping = now
+                elif now - last_ping >= 15:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    last_ping = now
+                time.sleep(0.5)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+        except Exception:
+            return
 
     def _host_allowed(self) -> bool:
         """本机绑定时只接受本机 Host，降低 DNS rebinding 攻击面。"""

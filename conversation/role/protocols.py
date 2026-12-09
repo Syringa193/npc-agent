@@ -228,13 +228,17 @@ class ContextContributor(ABC):
     """按稳定性层级渲染消息的上下文来源。
 
     order 可选；未声明或为 None 时排在该层最后。显式 order 与策略级
-    source_order 只影响层内顺序，不能跨 tier。
+    source_order 只影响层内顺序，不能跨 tier。position/depth 把块放到历史
+    前后或历史尾部深度；mandatory=False 的块在预算不足时可被丢弃。
     """
 
     source: str
     tier: StabilityTier
     trust: TrustLevel = TrustLevel.SYSTEM
     order: int | None = None
+    position: str = "tier"
+    depth: int = 0
+    mandatory: bool = True
 
     @abstractmethod
     def render(

@@ -7,6 +7,7 @@ const state = {
   editingChannel: null,
   newRole: false,
   autoRefreshing: false,
+  sseConnected: false,
 };
 const busyDisabled = new WeakMap();
 
@@ -1376,7 +1377,7 @@ byId("import-file").addEventListener("change", (event) => {
 
 byId("refresh-button").addEventListener("click", () => run(loadState));
 
-window.setInterval(() => {
+function refreshFromEvent() {
   if (state.busy || state.autoRefreshing || document.hidden) return;
   state.autoRefreshing = true;
   loadState()
@@ -1384,6 +1385,32 @@ window.setInterval(() => {
     .finally(() => {
       state.autoRefreshing = false;
     });
+}
+
+function connectEvents() {
+  if (typeof EventSource !== "function") return;
+  const source = new EventSource("/api/events");
+  source.onopen = () => {
+    state.sseConnected = true;
+  };
+  source.onmessage = () => {
+    refreshFromEvent();
+  };
+  source.onerror = () => {
+    state.sseConnected = false;
+    source.close();
+    window.setTimeout(connectEvents, 5000);
+  };
+}
+
+window.setInterval(() => {
+  if (state.sseConnected) return;
+  refreshFromEvent();
 }, 3000);
 
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !state.busy) refreshFromEvent();
+});
+
 run(loadState);
+connectEvents();

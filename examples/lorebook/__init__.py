@@ -12,7 +12,15 @@ from .records import MemoryRecord, SecretRecord
 from .retrieval import summarize_records
 from .service import MemoryService
 from .store import MemoryStore
+from .tavern import TavernImport, import_character_card
 from .tool import RecallTool
+from .world_info import (
+    WorldInfoBook,
+    WorldInfoContributor,
+    WorldInfoEntry,
+    WorldInfoState,
+    install_world_info,
+)
 
 __all__ = [
     "BM25Index",
@@ -25,8 +33,15 @@ __all__ = [
     "MemoryStore",
     "RecallTool",
     "SecretRecord",
+    "TavernImport",
+    "WorldInfoBook",
+    "WorldInfoContributor",
+    "WorldInfoEntry",
+    "WorldInfoState",
+    "import_character_card",
     "install",
     "install_lorebook",
+    "install_world_info",
     "summarize_records",
     "tokenize",
 ]

@@ -1,18 +1,21 @@
-# npc-agent 设计依据与路线图（v0.95.0，含后续规划）
+# npc-agent 设计依据与路线图（v0.96.0）
 
-> 状态：设计已实现。当前实现指南在 `AGENTS.md`，本文件不再是 v0.50 的分阶段实施规格。
-> 它回答三个问题：**为什么核心只保留这些机制、什么时候该写插件或主体会话运行时、
-> 接下来还准备做什么**。版本演进见附录 A。
+> 本文件记录**为什么这样取舍、删除了什么、接下来准备做什么**。
+> 当前架构与编码规范在 `AGENTS.md`，项目介绍与接入在 `README.md`。
+> 状态：设计已实现，不再是 v0.50 的分阶段实施规格。
+> 事实优先级：**代码 → `AGENTS.md` → 本文件**。
 
 ## 0. 文档定位
 
 | 文档 | 回答的问题 | 更新时机 |
 |---|---|---|
-| `AGENTS.md` | 现在是什么、入口在哪、改动要守什么规则 | 结构、合同、基线发生变化时 |
+| `README.md` | 这是什么、怎么用、怎么接入 | 能力、使用方式、示例入口变化时 |
+| `AGENTS.md` | 现在是什么、入口在哪、改动要守什么规则 | 结构、合同、依赖、基线变化时 |
 | `PLAN.md` | 为什么这样取舍、扩展边界、未排期方向、历史决策 | 设计原则、主体会话边界或路线变化时 |
 
-发生冲突时按以下顺序取事实：**代码 → `AGENTS.md` → 本文件**。
-本文件不重复 `AGENTS.md` 中的目录、字段清单和日常操作步骤。
+本文件不重复 `AGENTS.md` 中的目录、字段清单和日常操作步骤；需要实现细节时直接
+查 `AGENTS.md` 或代码。状态标记统一使用：**已实现 / 部分实现 / 待排期 / 暂缓 /
+不引入**。
 
 ## 1. 设计出发点
 
@@ -37,13 +40,13 @@ lane 票号机。结果是：
 
 ### 1.3 责任阶梯
 
-| 层 | 负责 | 不负责 |
-|---|---|---|
-| 核心机制 | 单票单回合、激活与工作需求、generation、FIFO+N 槽、effect 注册表、step 提交/交付、观测事实 | 判断谁该说话、传播、排序、记忆 |
-| plugins | 给现有流程加规则或接缝：闸门、激活策略、调度规则、路由、effect handler、工具/动作 | 替换整个回合/输出/调度结构 |
-| 主体会话运行时 | 与 runtime 齐平的完整会话协议（当前只有 `conversation/meeting/`）：输入协议、会话生命周期、回合顺序编排 | 用规则就能表达的先后/权限/传播 |
-| role hooks | 角色内部上下文、LLM 请求、解析、工具钩子的增量逻辑 | 节点调度与拓扑 |
-| inbound / outbound | 游戏输入输出适配与边界闸门 | 对话语义 |
+0.50 的核心判断是：不同变更应落在不同层级，而不是都改 runtime。当前可执行的层级
+定义、组件矩阵与检查问题在 `AGENTS.md` §3；这里只记录判断顺序的由来：
+
+1. 先问是否属于不变量、数据完整性或固定相位 → 核心机制。
+2. 只是给现有流程加规则或接缝 → 插件或 role hook。
+3. 需要完整会话生命周期或替换执行骨架 → `conversation/meeting/` 或 runtime 子类。
+4. 世界真相、UI、存档、账号与导演状态 → host / adapter。
 
 这条阶梯是判断“代码放哪”的第一依据。新需求先分类：核心机制（不变量、合同、
 固定相位）、插件规则、role hook、主体会话协议、host 接入。以 SillyTavern
@@ -55,7 +58,7 @@ lane 票号机。结果是：
 - 不做消息去重、自动重试投递、全局因果排序器的内置实现；
 - 不内置记忆/信念/关系/心情/检索/摘要/规划；
 - 不追求任意版本兼容；
-- 不把游戏世界模型搬进框架；世界真相、位置、证据、分支仍在游戏侧。
+- 不把游戏世界模型搬进框架；世界真相、位置、证据、分支仍在游戏侧；
 - 核心对话层不拥有世界存档格式、UI 审计、自然 floor 或共同认知算法；这些由外层
   host/adapter 或插件承担。各域（role/meeting）可用共享记录流记录并回放自己的
   操作事实，但世界真相与存档格式仍归游戏侧。
@@ -125,23 +128,27 @@ Runtime 在提交前解析动作/效果，调用 `Role.apply_patch` 原子提交
 新增模型格式只改 ResponseParser，新增本地状态只注册 RoleUpdate，新增对外命令沿用
 Action/Effect 注册项，不需要继续扩展核心 if/elif 或混合输出桶。
 
-## 2. 核心模型与不变量
+## 2. 核心设计决策
 
-### 2.1 六条 invariant
+> 不变量、合同字段与执行细节见 `AGENTS.md` §2/§5/§6；这里只保留为什么。
 
-| Invariant | 含义 | 为什么必须在核心 |
-|---|---|---|
-| 游戏权威 | 节点知道什么、何时被告知，全由游戏决定 | 框架不能替游戏判断“谁应该听到/看到” |
-| 信息与工作分离 | 感知到达即记录；是否开工是另一个决定 | 中止/取消不能丢信息，观察必须住在历史里 |
-| 单票单回合 | 一个节点最多一张在途取餐票 + 一个活跃 Turn；忙时新激活只能换票或成为唯一 pending | 避免同角色并发回合破坏历史与提交顺序 |
-| 并行默认 | 一条输入激活多个节点时各自独立、并行执行，上限 N 槽 | 节点之间默认不串行、不互相等待 |
-| FIFO 调度 | 一条全局等待队列 + N 个匿名执行槽，默认先到先得 | 提供无策略的公平基线；排序/持留交给规则 |
-| effect 唯一改节点通道 | 节点只有 `receive_effect` 入口，注册表分发 | 保证并发下 last-wins 与槽位不被旁路修改 |
+### 2.1 六条 invariant 及必须在核心的理由
+
+定义与行为见 `AGENTS.md` §2/§6.4；这里只保留“为什么不能交给插件”的判断。
+
+| Invariant | 为什么必须在核心 |
+|---|---|
+| 游戏权威 | 框架不能替游戏判断“谁应该听到/看到” |
+| 信息与工作分离 | 中止/取消不能丢信息，观察必须住在历史里 |
+| 单票单回合 | 避免同角色并发回合破坏历史与提交顺序 |
+| 并行默认 | 节点之间默认不串行、不互相等待 |
+| FIFO 调度 | 提供无策略的公平基线；排序/持留交给规则 |
+| effect 唯一改节点通道 | 保证并发下 last-wins 与槽位不被旁路修改 |
 
 框架不保证“消息不重复、不丢失、按业务语义排序”；这些由游戏的建图、输入设计
 和插件规则负责。
 
-### 2.2 event / effect / action / tool / history
+### 2.2 event / effect / action / tool / history 的边界
 
 | 概念 | 边界 | 设计理由 |
 |---|---|---|
@@ -186,7 +193,7 @@ routing 在投递前修改或过滤。这样核心不承担消息层，改图也
 - 已交付输出不可撤回。核心只发 `CompensationNeeded`：`output_failed`、
   `close_postcommit`。tools 只读，不进入工具副作用补偿链；补偿是游戏/插件责任。
 
-## 3. 插件与主体会话协议边界
+## 3. 插件、钩子与会话协议边界
 
 ### 3.1 插件：给现有流程加规则
 
@@ -204,17 +211,8 @@ routing 在投递前修改或过滤。这样核心不承担消息层，改图也
 - 卡更新 → `card_updates`；
 - 动作类型 → `default_actions`。
 
-这些默认实现按功能归属放置，不集中在 `plugins/defaults`：activation（决策主流程 +
-默认环境策略 + 阈值策略 + 角色级绑定）在 `conversation/activation/`，通信层由
-`conversation/graph/graph.py` 的 `Graph` 门面统一持有（内部为 routing / propagation /
-topology / edges），会话私有子图在 `conversation/graph/subgraph.py`，多角色调度在
-`conversation/scheduler/causal.py` / `priority.py` / `serial.py`，default_actions
-在 `conversation/actions.py`，card_updates/effect_guard 在 `conversation/effects.py`；
-`conversation/plugins/` 只保留 PluginHost/API/precommit；工具注册表实现
-统一在 `conversation/role/agent/tools.py`；插件只读投影在
-`conversation/runtime/views.py`，不存放当前项目实例。
-
-组合关系靠预设表达：`causal = standard + causal`，
+默认实现按功能归属放置，不集中在 `plugins/defaults`；具体位置与安装入口见
+`AGENTS.md` §8.3。组合关系靠预设表达：`causal = standard + causal`，
 `full = causal + edge_permissions + effect_guard`。ORDER 与 READY 是独立接缝，
 `priority` 与 `causal` 可同时启用。`ChannelPlan` 只记录纯边/权限数据，实际建图
 通过 runtime 的 `update_edge` 完成；`install_preset` 通过 runtime 安装组件，
@@ -236,16 +234,11 @@ MeetingRuntime 原生启用。不需要为“内部对话有先后”新增独�
 按框架演进新增独立主体包，不恢复 `conversation/extension/`。
 
 完整会话流程通常需要同时组合：自定义入站事件、跨回合共享记录、角色预约与话轮、
-会话私有边/受众，以及和 runtime 一致的提交/取消/恢复边界。当前替换点包括：
-
-| 场景 | 替换/组合点 | 说明 |
-|---|---|---|
-| 自定义输入协议与会话生命周期 | 自定义入站事件 + 侧表 + `RoleRuntime` / `SingleRuntime` 子类 | 会议、审判、拍卖、谈判：输入不是普通感知，且需要会话级共享记录 |
-| 替换回合执行顺序 | `Turn.execute` / `_run` | 改变提交、effect 投递、输出交付的先后；稳定入口仍是 `execute` |
-| 替换输出交付策略 | `OutputGateway` / `_create_output_gateway` | 流式输出、批量交付、多角色原子输出 |
-| 替换调度器结构 | `_create_scheduler` | 动态槽位、lane、资源池；不是只换一条 `SchedulerRule` |
-| 多角色原子提交/群组事务 | `Turn` / `SingleRuntime` | 多个角色的回合必须全成或全败 |
-| 自定义节点状态机 | `RoleRuntime` 子类 / `_create_role_runtime` | 节点需要插件侧表难以承载的状态与决策顺序 |
+会话私有边/受众，以及和 runtime 一致的提交/取消/恢复边界。可替换骨架与装配方式
+见 `AGENTS.md` §9.2；判断标准是：只有需要替换/编排一个完整会话流程，而不是给现有
+流程加规则或接缝时，才新增主体会话包。典型替换点包括回合执行顺序、输出交付策略、
+调度器结构、多角色原子提交和自定义节点状态机；这些都需要与 runtime 相同的提交/
+取消/恢复边界。
 
 主体会话包以“一个完整会话流程”为组织单位，不按单个类组织：可以包含 DTO + 私有状态
 + 路由 + 策略 + 运行时子类；简单流程仍是 plugins，复杂流程可以是包。
@@ -253,34 +246,19 @@ MeetingRuntime 原生启用。不需要为“内部对话有先后”新增独�
 > 当前没有通用 `ConversationScope` 或 rule_based 预设。meeting 是唯一完整协议，
 > 尚未出现第二个真实消费者；在此之前不提前提炼通用抽象。
 
-### 3.3 meeting 的定位
+### 3.3 meeting 为什么是包而不是插件
 
-`conversation/meeting/` 是当前完整的多角色会话协议包：
+meeting 需要同时拥有：角色预约、成员加入退出、结构化 Act、会话私有边、
+audience/visibility、floor/eligibility/termination、取消/超时、会议记录与回放。
+这些不是单一接缝能表达的“加规则”，而是跨回合的会话生命周期；因此它沿用 runtime
+骨架但拥有自己的协议包。具体文件与职责见 `AGENTS.md` §9.3，这里保留三条设计结论：
 
-- `meeting_types.py`：请求、限制、结构化 act、快照与事件（纯数据合同）；
-- `meeting_policy.py`：MeetingPolicy 合同与默认策略，eligibility、floor 与策略结果校验；
-- `meeting_scope.py`：MeetingScope（单场私有状态/轮次/acts/当前话轮/`GraphScope`
-  会话子图）、MeetingSessions（活动索引/角色预约/成员增删）与 SessionBoundary
-  （私有边/audience/visibility 路由边界/跨会话隔离/私有任务静音）；
-- `meeting_record.py`：Act 投影与 MeetingRecorder（Act 事件桥、meeting_* 持久化、
-  按 meeting_id 重放快照）；
-- `meeting_runtime.py`：MeetingRuntime 编排生命周期、floor、取消、成员/边外界接口、
-  终态与快照，并在权威点委托 recorder 落记录。
-
-MeetingRuntime 继承 SingleRuntime，不修改单票单回合不变量。每个角色同一时刻只属于
-一个 session；session 内部串行，不同 session 可并行。角色仍只用 Effect 交流，
-session 内默认完全连接；角色不能改边或改成员，只有外界通过 runtime 的
-`cut_meeting_edge` / `restore_meeting_edge` / `join_meeting` / `leave_meeting` 修改。
-加入成员受 `max_members`、空闲与预约约束，当前发言成员不能退出，终态会议拒绝修改。
-
-MeetingRuntime 通过 runtime 的 `set_scheduler_base_components` 把 `CausalPolicy` 的
-READY 与 `AgingRule` 的 ORDER 组合成 `Scheduler` 基础规则，不再需要
-`install_meeting_scheduling`。CausalGuard 拒绝因果环，
-依赖中止后既有工作保持持留，新依赖以 `dependency_aborted` 拒绝。`SpeechPropagation`
-跳过 meeting_id 提交，避免全局拓扑重复传播。MeetingAct
-同时记录 say/actions，默认 floor 优先点名候选；活动快照与 `MeetingTurnStarted` 暴露
-当前话轮、剩余时间和会话边。audience/visibility 既约束 runtime 投影 Act，也约束当前
-话轮角色 Effect；输出 adapter/UI 的展示与审计仍由外层负责。
+- MeetingRuntime 继承 SingleRuntime，不修改单票单回合不变量；每个角色同一时刻只
+  属于一个 session，session 内部串行，不同 session 可并行。
+- 角色之间仍只通过 Effect 交流；角色不能改边或改成员，只有外界通过 runtime 的
+  `cut_meeting_edge` / `restore_meeting_edge` / `join_meeting` / `leave_meeting` 修改。
+- audience/visibility 既约束 runtime 投影 Act，也约束当前话轮角色 Effect；
+  输出 adapter/UI 的展示与审计仍由外层负责。
 
 当前未实现会议 Turn 与私有单角色 Turn 的真正并行；这需要单角色核心演进，必须单独
 批准。通用 `ConversationScope`、插件自定义入站与 `rule_based` 预设仍保留在 5.2.2；
@@ -355,12 +333,12 @@ READY 与 `AgingRule` 的 ORDER 组合成 `Scheduler` 基础规则，不再需�
   “已发文本不可撤回”的补偿边界。
 
 跨层插件组合、会话协议、异步/带位置上下文、utility inference 等已识别的通用
-缺口见 5.2；它们不改变上面的删除/保留结论，也不把新语义写回核心。
+缺口见 §5.2；它们不改变上面的删除/保留结论，也不把新语义写回核心。
 
 ## 5. 路线图
 
-> 5.2 是当前架构计划；5.3 是 SillyTavern 设计借鉴与兼容性压力测试；5.4 是历史
-> 参考 backlog 与 2026-12-09 四库扫描补充，非承诺；5.5/5.6 是验证欠账与非目标。
+> §5.2 是当前架构计划；§5.3 是 SillyTavern 设计借鉴与兼容性压力测试；§5.4 是历史
+> 参考 backlog 与 2026-12-09 四库扫描补充，非承诺；§5.5/§5.6 是验证欠账与非目标。
 
 ### 5.1 近期验证
 
@@ -376,10 +354,10 @@ READY 与 `AgingRule` 的 ORDER 组合成 `Scheduler` 基础规则，不再需�
 调度骨架时才新增主体会话包或按框架演进扩展 runtime。每项先做最小验证，同一类需求
 第二次出现再升级为正式合同。
 
-先按 1.3 判定归属：角色卡/UI/账号/导演状态属于 host；lore/memory/RAG/regex 属于
+先按 §1.3 判定归属：角色卡/UI/账号/导演状态属于 host；lore/memory/RAG/regex 属于
 插件；流式/多角色原子提交等骨架替换按框架演进处理，当前只有 meeting。
 
-#### 5.2.1 跨层插件组合（P0）
+#### 5.2.1 跨层插件组合（P0，待排期）
 
 问题：loader 一个 `PLUGIN_KIND` 只给一个 API；跨 surface/role 的功能只能拆插件
 或写主体会话包。
@@ -441,7 +419,7 @@ READY 与 `AgingRule` 的 ORDER 组合成 `Scheduler` 基础规则，不再需�
 
 不做：核心内置群聊/共享 transcript/固定发言顺序；多角色原子提交仍属于主体会话包或未来框架演进。
 
-#### 5.2.2.1 对话层收尾审计（v0.77）
+#### 5.2.2.1 对话层收尾审计（v0.77，历史）
 
 v0.77 对单角色与多角色做了一次分项审计，结论是对话层只保留“组织对话”的职责：
 
@@ -467,7 +445,7 @@ v0.77 对单角色与多角色做了一次分项审计，结论是对话层只�
 UI 审计、真实模型压力验证。会议转录的记录与回放已由 MeetingRecorder 在共享记录流上
 落地（域 recorder，不是核心语义）；会议与私有任务真正并行涉及单角色核心演进，保持 deferred。
 
-#### 5.2.3 上下文组合（P1，按需）
+#### 5.2.3 上下文组合（P1，部分实现）
 
 问题：contributor 同步、只有 tier、字符预算；RAG/深度注入/多模型预算会撞墙。
 
@@ -493,6 +471,10 @@ itemization（source/token/dropped/hash）。Prompt Manager 的 identifier、顺
 
 验收：一个异步检索 source + 一个 depth 注入 source + token 预算测试；缺 profile 时
 明确回退字符预算。
+
+> **2026-12-09 状态**：position/depth/mandatory/optional 与逐项 token 统计的最小版已
+> 落地（`ContextPlanItem` / `AssembledContext.plan` / `ContextBuilt.plan`）；
+> 异步 source、per-role 命名 catalog 与哈希 itemization 仍待。
 
 不做：把 lore/memory/RAG 语义写进 context 核心；compactor 仍由角色策略/装配方选择。
 
@@ -591,9 +573,9 @@ itemization（source/token/dropped/hash）。Prompt Manager 的 identifier、顺
 
 | 能力 | 参考来源 | 建议归属 | 状态 / 约束 |
 |---|---|---|---|
-| 事件时记忆写入、repository/retriever 分离、可重建索引、混合检索 | private_companion `memory/`；paper-reader `docs/retrieval.py` | 外部 role 插件；示例在 `examples/lorebook/` | BM25/repository/retriever 已落地；事件时写入、dense/RRF/rerank 与 World Info 导入未做 |
+| 事件时记忆写入、repository/retriever 分离、可重建索引、混合检索 | private_companion `memory/`；paper-reader `docs/retrieval.py` | 外部 role 插件；示例在 `examples/lorebook/` | BM25/World Info v2 导入已落地（示例）；事件时写入、dense/RRF/rerank 未做 |
 | registered/active/exposed 工具目录、串行/并行批执行、结构化结果 | pi `agent-loop.ts`、`ai/types.ts` | `role/agent/tools.py` | 未实现；tools 仍只读，结果消息保持源顺序 |
-| provider 流式终态、stop reason/error、部分结果与 usage 留存 | pi `ai/types.ts`、`agent/types.ts` | `role/provider/` + `role/agent/` | say 增量投影与 provider/解析失败的部分结果已实现；stop reason 结构化仍未实现 |
+| provider 流式终态、stop reason/error、部分结果与 usage 留存 | pi `ai/types.ts`、`agent/types.ts` | `role/provider/` + `role/agent/` | `stop_reason` 与截断批保护已落地；流式终态/错误细分与工具级 usage 未做 |
 | steering/follow-up 队列、整回合总超时与强制收敛 | pi `QueueMode`；paper-reader `agent.py` | `role/agent/` | 模型请求独立 `llm_timeout_seconds`，非模型处理独立 `processing_timeout_seconds`；steering/follow-up 队列与强制收敛仍未实现；不能绕过单票单回合与 generation |
 | telemetry span、重试事件、cache/cost usage、幂等计量 | pi `telemetry/`；AstrBot `trace.py`；qq-bridge `token-ledger.js` | `observability/` + provider | 未实现；先做窄事件，不引入全局 OTel 常驻 |
 | 多场景/大图管理 | 组合根/游戏侧需求 | `pipeline/` | 未实现；拓扑与角色生命周期边界 |
@@ -616,7 +598,7 @@ skills 渐进披露、运行时动态加工具、onYield 自续跑、100ms 部�
 #### 5.4.1 2026-12-09 四库扫描：可执行借用清单（非承诺）
 
 > 本轮重扫 `pi-main`、`AstrBot-master`、`SillyTavern-release` 与 `dsh-tavern-main`
->（v0.95.0 工作区），只保留能落在现有接缝、且证据明确的设计。`已登记` 表示
+>（v0.95–0.96 工作区），只保留能落在现有接缝、且证据明确的设计。`已登记` 表示
 > 5.2/5.3/5.4 已有同类条目，这里补最小形状；`新增` 表示首次登记。行号以当前
 > 工作区版本为准。
 >
@@ -628,27 +610,27 @@ skills 渐进披露、运行时动态加工具、onYield 自续跑、100ms 部�
 
 | # | 缺口 | 参考（file:line） | 最小形状与落点 | 状态 |
 |---|---|---|---|---|
-| A1 | lorebook 无世界书条目语义，无法导入 ST 内容 | ST `world-info.js:4080`（字段表）、`:4736`（预算）、`:4993`（sticky/概率）、`:5096`（递归）、`:299`（扫描来源）；dsh `sillytavern-compatibility.js:136`（单缝编译） | `examples/lorebook/` 增 WI 条目适配：key/keysecondary/selectiveLogic、constant、order、position/depth/role、probability、sticky/cooldown/delay、scan；每次扫描只掷一次概率，sticky 优先，内容累加到预算，ignoreBudget 后置；计时计数由 `msg_append` seq 派生；注入只进 VOLATILE 块。host importer 映射 V2 `character_book` | 已登记（5.3.1），补形状 |
+| A1 | lorebook 无世界书条目语义，无法导入 ST 内容 | ST `world-info.js:4080`（字段表）、`:4736`（预算）、`:4993`（sticky/概率）、`:5096`（递归）、`:299`（扫描来源）；dsh `sillytavern-compatibility.js:136`（单缝编译） | `examples/lorebook/` 增 WI 条目适配：key/keysecondary/selectiveLogic、constant、order、position/depth/role、probability、sticky/cooldown/delay、scan；每次扫描只掷一次概率，sticky 优先，内容累加到预算，ignoreBudget 后置；计时计数由 `msg_append` seq 派生；注入只进 VOLATILE 块。host importer 映射 V2 `character_book` | 已实现（0.96） |
 | A2 | 检索只有 BM25，无向量增量索引/混合 | ST `extensions/vectors/index.js:463`（hash diff）、`:298`（递归切块）；AstrBot `knowledge_base/retrieval/rank_fusion.py:58`（每 KB 归一 + RRF 兜底） | 示例插件可选向量索引：内容 hash 分块表（可重建），追加补缺失、删除消失；有 embedding 能力才启用，否则 BM25；检索走 VOLATILE | 已登记（5.3.1/5.4），补形状 |
 | A3 | 普通多角色无“谁回应”策略，仅 meeting 默认 floor | ST `group-chats.js:1242`（自然选择）、`:1197`（POOLED）、`:1002`（策略分发） | S1 激活策略插件：muted、talkativeness、点名优先、禁止自续、POOLED；只裁决 AUTO，FORCE 必须绕过；随机源可注入 | 已登记（5.3.1），落点改为 S1 插件 |
 | A4 | 入站无洋葱前后阶段、限流、唤醒规则、按会话锁 | AstrBot `pipeline/stage.py:32`、`scheduler.py:53`（洋葱）；`rate_limit_check/stage.py:62`（STALL/DISCARD）；`waking_check/stage.py:110`；`utils/session_lock.py:33` | inbound 示例插件：限流、白名单、@/引用/前缀唤醒、每 UMO 串行。先扁平 middleware；确需前后对称时再补通用洋葱接缝 | 新增 |
-| A5 | 正则/宏无正式落点 | ST `extensions/regex/engine.js:281`（作用域）、`:334`（depth/runOnEdit） | user_input→inbound middleware；ai_output→precommit（提交前改写）；prompt/world_info→contributor；拒绝对已存历史替换；quick replies 归 Studio | 已登记（5.3.1），补落点 |
-| A6 | 摘要仅预算触发，无空闲/间隔触发与 stale 守护 | ST `extensions/memory/index.js:565`、`:399`、`:446` | `LLMSummaryCompactor` 增可选间隔/字数/空闲闸门，按 `(last_seq, role_id)` 丢弃过期摘要；摘要仍是 prompt 视图，不写记录 | 新增 |
-| A7 | Studio 3 秒轮询 | AstrBot `core/log.py:241`（有界订阅）、`dashboard/api/logs.py:36`（SSE + Last-Event-ID） | Studio 事件/快照走 SSE，保留轮询兜底；不加鉴权、不暴露公网 | 新增 |
+| A5 | 正则/宏无正式落点 | ST `extensions/regex/engine.js:281`（作用域）、`:334`（depth/runOnEdit） | user_input→inbound middleware；ai_output→precommit（提交前改写）；prompt/world_info→contributor；拒绝对已存历史替换；quick replies 归 Studio | 已实现（0.96） |
+| A6 | 摘要仅预算触发，无空闲/间隔触发与 stale 守护 | ST `extensions/memory/index.js:565`、`:399`、`:446` | `LLMSummaryCompactor` 增可选间隔/字数/空闲闸门，按 `(last_seq, role_id)` 丢弃过期摘要；摘要仍是 prompt 视图，不写记录 | 已实现（0.95） |
+| A7 | Studio 3 秒轮询 | AstrBot `core/log.py:241`（有界订阅）、`dashboard/api/logs.py:36`（SSE + Last-Event-ID） | Studio 事件/快照走 SSE，保留轮询兜底；不加鉴权、不暴露公网 | 已实现（0.96） |
 | A8 | 插件无命名空间 KV/配置 schema；无时间触发 | AstrBot `utils/plugin_kv_store.py:9`、`star/star_manager.py:611`、`cron/manager.py:37` | P3：KV 等第二个消费者（同 5.2.4）；cron 先用 host 定时器→GameSession 动词+幂等键，不绕过发票 | 新增（延后） |
 
 **B. 非约束轨（需核心/框架演进，逐项批准）**
 
 | # | 缺口 | 参考 | 最小形状 | 前提/触发 |
 |---|---|---|---|---|
-| B1 | ContextPolicy 无位置/depth/role、逐角色顺序、强制/可选预算 | ST `PromptManager.js:80`、`openai.js:1210`（骨架）/`:810`（depth 合并）/`:4199`（强制溢出） | 5.2.3 ContextPlan：命名注入项、VOLATILE 内相对/绝对插入、预留输出预算、mandatory 硬失败/optional 软跳过、逐项 token 统计 | 已有两个消费者（WI 位置、ST 导入），可启动 |
-| B2 | 无结构化 stop reason；截断批可能执行工具；ToolResult 单载荷；工具批串行；无工具级用量 | pi `ai/types.ts:599`；`agent-loop.ts:296`/`:571`；`durable/harness/types.ts:140`；`usage.ts:6` | `LLMResponse.stop_reason`；length→整批工具不执行、只留已说台词；ToolResult 增 `details/diagnostics`；并行批按源序回填，任一 sequential 则整批串行；用量加工具维度 | 小核心，需批准 |
-| B3 | 失败/中止 assistant 仍正常重放；压缩按字符而非 usage；溢出走重试 | pi `context.ts:10`/`:222`、`compaction.ts:279`/`:331`、`generation.ts:344` | 渲染时排除失败 assistant（不删历史）；以 provider usage 校正上下文用量；context-length 溢出转压缩 | 与 B2 同批 |
-| B4 | 崩溃恢复无重启预算；失败后队列处置固定 | pi `scheduler.ts:378`、`generation.ts:404` | 同一 `origin_turn_id` 连续 N 次重开失败则 park 进 recovery report；pending 结算加 keep/withdraw 策略 | 小改恢复层 |
+| B1 | ContextPolicy 无位置/depth/role、逐角色顺序、强制/可选预算 | ST `PromptManager.js:80`、`openai.js:1210`（骨架）/`:810`（depth 合并）/`:4199`（强制溢出） | 5.2.3 ContextPlan：命名注入项、VOLATILE 内相对/绝对插入、预留输出预算、mandatory 硬失败/optional 软跳过、逐项 token 统计 | 已实现最小版（0.96） |
+| B2 | 无结构化 stop reason；截断批可能执行工具；ToolResult 单载荷；工具批串行；无工具级用量 | pi `ai/types.ts:599`；`agent-loop.ts:296`/`:571`；`durable/harness/types.ts:140`；`usage.ts:6` | `LLMResponse.stop_reason`；length→整批工具不执行、只留已说台词；ToolResult 增 `details/diagnostics`；并行批按源序回填，任一 sequential 则整批串行；用量加工具维度 | B2a 已实现；B2b–d 未做 |
+| B3 | 失败/中止 assistant 仍正常重放；压缩按字符而非 usage；溢出走重试 | pi `context.ts:10`/`:222`、`compaction.ts:279`/`:331`、`generation.ts:344` | 渲染时排除失败 assistant（不删历史）；以 provider usage 校正上下文用量；context-length 溢出转压缩 | 审计后不照搬（部分台词已流式交付） |
+| B4 | 崩溃恢复无重启预算；失败后队列处置固定 | pi `scheduler.ts:378`、`generation.ts:404` | 同一 `origin_turn_id` 连续 N 次重开失败则 park 进 recovery report；pending 结算加 keep/withdraw 策略 | 重开预算已实现（0.95）；pending 处置未做 |
 | B5 | 忙时输入只有 pending 合并，无边界放置/过期语义 | pi `agent-loop.ts:198`/`:333`、`inbox.ts:64`；AstrBot `follow_up.py:176` | 不新增队列：把边界放置、one-at-a-time、过期 unanswered、失败处置借进 pending 合批；先出与单票单回合的对照稿 | 设计稿先行 |
-| B6 | 提示前缀无字节稳定约束，无缓存差异观测 | dsh `session-stable-prefix.js:169`、`worldbook-context-delta.js:49`、`request-cache-diff.js:1`；pi `context.ts:203` | STATIC/SLOW 按会话/回合冻结；变化世界书以 hash 增量块追加；Studio 缓存 diff 面板 | 与 B1 同批 |
+| B6 | 提示前缀无字节稳定约束，无缓存差异观测 | dsh `session-stable-prefix.js:169`、`worldbook-context-delta.js:49`、`request-cache-diff.js:1`；pi `context.ts:203` | STATIC/SLOW 按会话/回合冻结；变化世界书以 hash 增量块追加；Studio 缓存 diff 面板 | 降级为 Studio/插件项（`ContextBlock.content_hash` 已存在） |
 | B7 | 回合后副作用无规范结算车道 | dsh `settlement-jobs.js:7`、`settlement-run.js:206`、`durable-task-mailbox.js:57` | 先用 `PluginAPI.spawn` 示例验证 before/settle/parallel/after；后台不得写历史或开回合；第二消费者再提炼核心接缝 | 插件先行 |
-| B8 | Provider 不做错误补救 | AstrBot `provider/sources/openai_source.py:1078`/`:1223` | 请求副本补救：context-length 按整轮裁剪重试；模态不支持去图片；多 key 轮换归宿主 | 小改 provider |
+| B8 | Provider 不做错误补救 | AstrBot `provider/sources/openai_source.py:1078`/`:1223` | 请求副本补救：context-length 按整轮裁剪重试；模态不支持去图片；多 key 轮换归宿主 | 已实现上下文超长补救（0.95） |
 
 **批次顺序（建议，非承诺）**
 
@@ -661,7 +643,7 @@ skills 渐进披露、运行时动态加工具、onYield 自续跑、100ms 部�
 
 顺序取 B→A→C；若 ST 导入需要 depth 保真，C 的 B1 子集可提前与 A 合并。
 
-**2026-12-09 已执行（本轮）**
+**2026-12-09 已执行（第一批）**
 
 - **B2a**：`LLMResponse.stop_reason` 归一化（OpenAI complete/stream）；`length` /
   `max_tokens` 时整批工具不执行，逐调用发 `ToolRejected(reason="stop_length")`，
@@ -679,6 +661,24 @@ skills 渐进披露、运行时动态加工具、onYield 自续跑、100ms 部�
   语义，另行决策；A6 只做消息/字数阈值，空闲触发归宿主；B8 只做上下文超长，
   npc 消息没有图像段，模态去图不适用。
 
+**2026-12-09 第二批已执行（P0/P1）**
+
+- **A1 World Info v2**：`examples/lorebook/world_info.py` 提供条目激活、概率、
+  order、预算、sticky/cooldown/delay、扫描深度与一轮递归；`tavern.py` 导入
+  V2 信封与 `character_book`，未映射字段进 `RoleCard.data["tavern"]`。
+- **A5 文本规则**：`examples/text_rules/` 用 inbound middleware、precommit 与
+  after_context_build 实现 input/output/prompt 正则与宏替换；output 同步改写
+  历史中的 assistant 台词，prompt 只改本轮视图。
+- **A7 Studio SSE**：`/api/events` 推送轻量修订号；前端 EventSource 断开时
+  回退 3 秒轮询，页面恢复可见时补一次刷新。
+- **B1 ContextPlan**：`ContextBlock`/`Contributor` 增加 position/depth/mandatory；
+  `AssembledContext.messages` 支持历史前后与深度注入；`ContextPlanItem` 与
+  `ContextBuilt.plan` 提供逐项 token 统计；optional 块超预算按逆序丢弃并标记，
+  mandatory 仍超预算失败。
+- 真实模型冒烟仍缺端点，未执行；其余 P2/P3 未动。
+- 以上 A1/A5/A7/B1 与第一批 B2a/B4/B8/A6 均已实现；5.4.1 的 A/B 表保留原始
+  候选与证据，不再逐行维护状态。
+
 **2026-12-09 补充不借**
 
 - 运行时动态加工具（pi `durable/agent.ts:259`）：破坏白名单确定性。
@@ -695,6 +695,7 @@ skills 渐进披露、运行时动态加工具、onYield 自续跑、100ms 部�
 gate/timeout、HookBus 异常隔离、Effect 外部输入、audience 私聊来源、causal 双输入
 合并与 provider 关闭已在 v0.78–v0.85 回归中补齐；模型请求/系统处理分离超时、
 `PluginLoader` 三层路由/逆序 teardown、纯动作与空输出直接断言也已补齐。
+
 仍未覆盖的只剩：
 
 - 真实模型小样本（需要外部 key 与网络，不进离线回归）。
@@ -705,24 +706,9 @@ gate/timeout、HookBus 异常隔离、Effect 外部输入、audience 私聊来�
 - 核心内置因果/优先级/定向发言：graph/scheduler 的默认组件已经提供；
 - 为兼容旧版本保留别名/垫片：与项目原则冲突。
 
-## 6. 验收与维护
+## 6. 文档维护与设计变更
 
-### 6.1 离线验收
-
-```bash
-python -m tests
-python -m unittest discover -s tests -t .
-python -m unittest discover -s tests/functional -t .
-python -m unittest discover -s tests/scenarios -t .
-python -m tests.scenarios.run_all
-python -m tests.examples.demo
-```
-
-改动 import 关系必须额外确认 `tests/functional/test_architecture.py`。
-真实模型冒烟只使用环境变量 `NPC_LLM_BASE_URL` / `NPC_LLM_API_KEY` /
-`NPC_LLM_MODEL`，不进入默认离线套件。
-
-### 6.2 设计变更检查
+### 6.1 设计变更检查
 
 1. 先判断是否真的需要改核心：能否用现有接缝表达？
 2. 只能加规则时走 plugins；需要完整会话流程时走 `conversation/meeting/` 或按框架
@@ -731,8 +717,18 @@ python -m tests.examples.demo
 4. 任何新语义都要有对应场景或功能测试；跨层 import 改动跑架构护栏。
 5. 同步更新 `AGENTS.md`；设计理由、删除项和路线变化更新到本文件。
 6. 不保留向后兼容层；直接改到最新设计并同步测试与文档。
-7. 新功能先按 1.3 判定归属：host / 插件 / role hook / 主体会话包；只有通用机制
+7. 新功能先按 §1.3 判定归属：host / 插件 / role hook / 主体会话包；只有通用机制
    缺失时才动核心，不能把某个产品的内容语义写回框架。
+
+可执行的操作清单在 `AGENTS.md` §14.2；验收命令在 `AGENTS.md` §12。
+
+### 6.2 本文件何时更新
+
+- 新增/推翻一条设计原则：改 §1/§2，并在附录 A 记录版本。
+- 删除或保留一项核心机制：更新 §4 的设计账本。
+- 路线项开始/完成/放弃：更新 §5 对应条目的状态与日期；完成的版本写入附录 A。
+- 借鉴条目落地：在 §5.4.1 标记“已实现”，保留证据行号；不要删除候选表。
+- 文档冲突：以代码和 `AGENTS.md` 为准，并修正本文件。
 
 ## 附录 A：版本演进
 
@@ -784,18 +780,13 @@ python -m tests.examples.demo
 | 0.87.0 | History 视角渲染重构：新增 `HistoryObservation(event_kind/modality/relation/identified/source/trust)` 作为投递侧中性感知事件；`HistoryEntry` 改为写入时已渲染的角色视角条目，保存 `lane/text/trust/relation/...` 与最小 provenance，移除 `message_role` 的内容分类职责；新增 `conversation/role/history.py` 渲染注册表、默认 message/speech/action/world_event/silence/tool/summary 渲染器与必达 fallback；`Pipeline.register_history_renderer`/`GameSession` 暴露新感官扩展点；graph/meeting/perceive 投递统一带 event 标签，Graph 按 direct/observer 区分“对你说/你听到”，会议 speech 走 user 侧、action 走 system 事实、匿名不泄漏 source；own speech 直接生成 assistant 条目并在 Turn.commit_step 补 step/event_id；Context 只按 entry.lane 组装并逐条应用 trust；RoleStore 写入新字段并兼容旧记录（丢弃 message_role 后推导 lane）；新增渲染/感官/fallback 回归测试。离线 360、Studio 46、场景 12/12 |
 | 0.88.0 | Store 记录配对规范：Store 本体保持 seq/kind/data 不变，新增 `conversation/role/store/record_contract.py` 作为全部 kind 的唯一契约清单（域归属 + STATE/AUDIT/DERIVED 分类 + 写入口/读取方），`RecordContractTest` 用 AST 扫描守护“写出的每个 kind 已登记、恢复投影不消费 AUDIT、state 写读往返”。移除遗留 `card_version`（RoleView/Role/RoleRuntime 计数、`role_card_version` 记录、账本与快照字段、投影死读），上下文版本收敛为 `(last_seq, game_view_revision)`。修复幂等恢复：`_load_delivery_ledger` 折叠 `input_received`，崩溃在 intent 前的输入重启后同键仍拒绝；`effect_intent` 补完整 effect 载荷、`IncompleteEffect.effect` 可重建供宿主重放；会议 `priority` 进快照与 rebuild。pending 只存末触发、定向受众瞬时、图拓扑游戏权威等列为有意边界。离线 367、Studio 46、场景 12/12 |
 | 0.89.0 | conversation 全量审查修复（6 分区深读 + 合同层审查，逐条核实）：causal 依赖改为回合正常完成（TurnCompleted）才满足，部分提交不放行、中止撤销完成标记；工具声明/白名单实时读活配置（数值预算循环级稳定），`AgentTurnHost` 补 `commit_step` 默认实现、删死 `streamed_say`；`Graph.out_edges` 读时解析权限（精确→通配），通配变化不再留过期边策略，`set/remove_permission` 与改边对称触发撤票对账；插件屏障超时改 `asyncio.wait` 不再误杀 blocking 任务，路由中间件非法返回隔离为 `route_middleware_invalid`；settle 二次裁决复查 busy 并重新合并 pending，消除双票竞态；启动对账加锁防重复上报，必跑 pending 不再被悬空回合抑制、重开票后经 `restore_pending` 重新登记，终态快照携带未结算 pending；JsonRecordStore 写失败尽力回卷前缀、损坏报错不再静默供旧缓存、检查点重放从 `record_seq` 快进；历史渲染补 `("*","*")` 全通配查找与 self 动作视角，双重失败兜底保持匿名；RoleCard 裸字符串按单元素收敛；压缩字符路径保底最新轮 + 失败回退，摘要缓存按内容重叠复用（滑动窗口稳态不再每回合全量重摘）；provider SDK 重试收口到 RetryingProvider（`max_retries=0`），429 quota/billing 先判不可重试，流式预算只计模型块等待，Routing/Fallback 透传能力声明；会议终态快照深拷贝、剪边对匿名投影同样生效、中途中止回合仍投影已提交 Act、`wait_idle` 排除当前 owner 防活锁、中性 source 改空来源；移除 `PendingActivation.future` 兼容字段、`Graph.transmit`、`text_tool_envelope`、`project_action_outbox`、`current_turn_id` 等死代码与冗余深拷贝、EffectGuard 三重订阅；Redactor 缓存秘密排序、`to_jsonable` 集合顺序确定、原子写 fsync 父目录。Turn 内提交两段落盘的掉电窗口本轮有意不动，待专项重构。离线 385、Studio 46、场景 12/12 |
-
 | 0.90.0 | Turn 内流程收口（逐 step 提交已是现状，本轮清理旧设计残留并补齐"执行即记录"）：删除 `_finish_turn` 不可达的整回合兜底提交与 `AgentTurnOutcome.product/blocks`（`model_response` 保留为观测出口），`_generate` 返回标注修正为 `AgentTurnOutcome`，`turn_started.context.last_seq` 改读真实视图水位。工具结果落历史：`AgentTurnHost.record_tool_exchange` 缓冲工具交换，Turn 在下一步提交前与收尾/中断时按 step 交错写入 `tool_result` 历史条目，跨回合不再失忆、中断随不完整回合保留（只读工具崩溃后由重开重新执行）。自身动作/效果落历史：本步实际执行的非 Say 动作与受理的效果写 `relation=self` 的 `action` 自身观察。掉电窗口关闭：启动对账 `detect_committed_steps` 读带 turn_id/step 戳的 `msg_append`，把"历史已落盘但缺 `role_patch_committed` 标记"的悬空回合升级为已提交，只修复/补偿不重开（纯卡更新无历史戳不在范围）。新增幻影提交/工具中断保留/自身观察回归。离线 389、Studio 46、场景 12/12 |
-
 | 0.91.0 | 激活/工作需求模型收敛：删除 `ActivationStrength` 与 `defer/queued/interrupt` 两变量组合；`Effect.activation` 只回答 never/auto/force，`FORCE` 可带 `preempt` 在提交点前中止当前 Turn，提交点后只报 `CancelTooLate`；`ActivationDecision` 只返回 activate/reason，策略不能替发送方承诺必做；忙时 AUTO 进入软 pending、FORCE 进入硬 pending，硬意图即使被刷新步看到也必须再跑。准入活性：取消纪元区分 cancel(all)/close（丢弃批次）与 abort/cancel(turn)（保留但不立即出票）；`wait_idle` 等待活跃 Turn、可派发票与在途 settle，持留票与孤儿 pending 不阻塞；启动恢复的孤儿 pending 只登记不自动出票。记录改为 required/preempt，recovery cache v6，旧 strength 记录流不迁移。离线 410、Studio 47、场景 12/12 |
-
 | 0.92.0 | 角色写入边界与超时分离：新增 `RoleWriter`/`RoleWritePolicy`，模型、插件、宿主、运行时内部各按字段路径白名单写入；模型 `role_updates` 在解析后、`after_parse` 前过滤（默认只允许 `card.data`，可通过装配策略增加 `card.goals` 等），插件 `update_card` 默认允许卡内容与 configs，宿主默认不限制，内部只写历史；`Role.apply_patch` 在提交点整体拒绝越界补丁。超时拆分：`llm_timeout_seconds` 仍只约束单次模型请求并走 provider 降级；新增 `processing_timeout_seconds` 只累计 Turn 非模型阶段，模型等待暂停计时，超时以 `processing_timeout` 中止并保留已提交 step 补偿；终态落地后不再转中止。节点入口锁拆分：effect/观察串行段与激活裁决/事件广播分离，内部 cancel 走控制旁路，取消纪元在账本段复查。上下文 contributor 共享同一份只读 trigger 快照；Studio 快照按记录水位与项目对象复用事件/步骤/脱敏投影；路由上下文使用刷新后的 trigger，卡片更新字段常量收敛。Python 下限升至 3.11。工具 transcript 只保留尚未落历史的尾段，step 提交成功后丢弃已写入历史的工具交换；终态 `turn_completed`/`turn_aborted` 的落盘投影剥离 `blocks`，事件与返回值保留完整上下文；会议每个 scope 只创建一个终态 task，并发 finish 共享清理并只发布一次 `meeting_finished`。另清理 supersede 序列、step 流收尾、未使用 `_defer` 与 graph 权限同步路径，复核示例和 Studio 写路径。测试资产收敛共享 provider/host/trigger 与角色检查点夹具，crash 后提交窗口改 mode 表，Studio 标准用例共享 asyncSetUp，并补 GameSession 超时/恢复策略转发与 start 幂等回归。存储升级：新增 SQLite WAL `SqliteRecordStore`（单事务原子批次，Studio 存档默认）与 JSONL 提交标记日志（掉电不留批次前缀）；`RoleStore` 检查点改为增量日志（基帧 + 追加帧 + 链式摘要 + 几何压缩），10k 基准 append p50 从约 3.0ms 降至 SQLite 约 0.07ms，检查点累计从约 4.4s 降至约 0.25s；`StoreProtocol` 保持同步提交语义。收尾：meeting 从 `conversation/extension/meeting/` 提升为与 runtime 齐平的 `conversation/meeting/`，删除 extension 目录；新增 `runtime_kwargs` 让 Pipeline 透传会议策略/限制；修复会议重启 id 复用、收尾竞态丢 Act、图撤权误取消、匿名标识泄漏与插件关闭后派生任务。外层接入收尾：`EngineEvent` 透传可选 `idempotency_key` 并深拷贝广播载荷；输出端口非法回执归一为 `ActionDispatchError` 且保留已落账动作事实；入站中间件非法替换值按丢弃处理；loader 禁用态保留 configure 配置、未知禁用名不再伪成功，预设安装失败关闭 API；`GameSession.stop` 只执行一次且停止后拒绝重启；架构护栏把相对导入还原为绝对模块名；Studio 重启以项目为权威校正记录重放的角色卡、HTTP 超时只放弃等待不中止写操作、reset 清理检查点与恢复缓存、脱敏忽略过短秘密值；lorebook 记忆水位可随角色记录流恢复重置、事件重放保留首次时间地点；proposal 默认写入策略收窄到 `card.data` 与 `configs`。离线 442、Studio 52、场景 12/12 |
-
 | 0.93.0 | 跨层协作收口（conversation / inbound / 外层接入）：广播 `EngineEvent` 的幂等键按收件人展开并保留事件级 trace，修复 runtime 全局幂等账本只放行第一个收件人的问题；speech 传播按 step 还原流式前缀+后缀为同一句台词，避免换行拆开；工具交换历史提交失败不再清空缓冲，回合收尾可重试；`drain` 覆盖“票已派发、Turn 未建立”的窗口并受 `drain_timeout` 约束；会议级启动对账加独立锁，并发首次 `open_role` 不重复写 `meeting_recovered` 或重复补偿；删除 `GroupRouter.broadcast` 死代码；Studio 提交后复用同一份记录快照做事件窗口与脱敏，并按存储 `latest_seq` 取水位，避免每次提交重复全量读取。新增广播幂等、流式传播、工具缓冲重试、会议并发对账回归。离线 446、Studio 52、场景 12/12 |
-
 | 0.94.0 | 开发者高层对话接口：GameSession 新增 receive/tell/notify/ask/speak/say/announce/connect/disconnect 与 InteractionResult（delivered/reason/turn/changes、replied/say），隐藏 Effect/Activation/边权限与传播细节；剧本 say 直投目标且不写来源历史，生成式与剧本式共享受众、匿名、幂等与传播控制。传播控制：turn meta 支持 max_depth（0=只输出不传播，per-turn 不超过全局上限，深度预算随 speech effect 传递）与 speech_activation（NEVER/AUTO/FORCE，只作用于当前层听众）；合批时受众取交集、匿名优先，max_depth 取最小、speech_activation 按 NEVER>FORCE>AUTO，恢复票据保留合并 meta。定向受众支持实名/匿名（_DirectedAudience.visible），叫号后、Turn 前从 meta 绑定；边配置随 routing 安装常驻同步进权限表，后启用权限不丢边。角色变化：InteractionResult.changes 汇总已提交字段与越界拒绝（path-level，如 card.goals/configs.private），新增 RoleUpdateRejected 事件；可见 speech/识别输入的 trigger 补 source_id，匿名/悄悄话不补。新增三幕 story_demo 与 announce/传播控制/changes/来源/合批回归；离线 452、Studio 52、场景 12/12 |
-
 | 0.95.0 | Studio 开发者动词工作台与故事案例：`ScriptStep` 从 EngineEvent 输入升级为 receive/announce/tell/notify/ask/speak/say 高层动词，加载期校验目标/说话者/听众/回应受众/匿名/抢占/传播参数；StudioRuntime 统一经 GameSession 高层接口执行脚本、场景与手动输入，`InteractionResult.changes` 写入 `studio_change` 记录并在工作台“角色变化”面板重放。网页工作台新增动词选择、目标/说话者/多听众、回应受众、激活/抢占/匿名/最大深度/听众反应、单步脚本执行与剧本步骤增删改移；事实/通道/场景可在工作台编辑并实时生效，事实台账按项目初始知识 + 已记录揭示重建；角色可在引用为空时创建/删除；整份状态导出/导入通过存储 `replace_records` 保留记录序号、历史、输出与知识；工作台每 3 秒自动刷新；新增 greyhaven / whisper / council 三个可运行故事案例。pipeline 补齐 `announce` 的 audience/whisper/interrupt 参数，与其余广播收件人控制对称；`announce` 的可迭代 audience 只归一化一次，避免多收件人共享生成器；场景输入恢复 `world_event` 历史语义，并支持来源、激活、呈现、传播深度与听众反应等控制，内置场景默认 `max_depth=0`；工作台新增场景编辑与脚本“新建步骤”模式。同版收口 stop_reason 截断保护、恢复重开预算/park、上下文超长请求副本补救与摘要触发阈值（2026-12-09）。Studio 74、离线 462、场景 12/12 |
+| 0.96.0 | 上下文计划与参考示例落地：`ContextBlock`/`ContextContributor` 增加 position/depth/mandatory，`AssembledContext.plan`/`ContextBuilt.plan` 提供逐项 token 统计，optional 块预算不足可丢弃、mandatory 仍硬失败；历史支持 before/after/in_chat(depth) 注入。`examples/lorebook` 增加 World Info v2 激活器（概率/order/预算/sticky/cooldown/delay/递归）与 V2 角色卡导入；`examples/text_rules` 用 inbound/precommit/role hook 实现 input/output/prompt 正则与宏。Studio 增加 SSE 修订推送与轮询兜底。结构简化：pipeline/types 并回 session，studio/context 并回 assembly，Studio POST 路由表与测试服务夹具收敛。离线 473、Studio 75、场景 12/12 |
 
 > 通用 ConversationScope、插件自定义入站与 rule_based/host_scripted 预设仍是未排期
 > 方向（见 5.2.2）；会议与私有单角色任务真正并行需要单角色核心演进，另行批准。
@@ -803,4 +794,5 @@ python -m tests.examples.demo
 > 0.81.0 发布时基线：213 tests / 11 scenarios / Studio 21 / demo + 4 示例插件冒烟通过
 > （旧 v6 角色存档按无兼容策略拒绝；demo 冒烟使用干净存档目录）。
 > 2026-12-03 收尾后基线：233 tests / 11 scenarios / Studio 31（全量回归通过）。
-> 本文档只保留决策依据和路线；具体合同、入口和操作步骤以 `AGENTS.md` 与代码为准。
+> 本文档只保留决策依据和路线；当前合同、入口和测试命令以 `AGENTS.md` 与代码为准，
+> 使用与接入说明以 `README.md` 为准。

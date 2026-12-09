@@ -9,7 +9,10 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any
 
+from conversation.actions import Say
 from conversation.plugins.api import PluginAPI
 from conversation.role.hooks import RoleHookAPI
 from conversation.role.protocols import ContextContributor, StoreProtocol
@@ -36,7 +39,6 @@ from interfaces import InterfaceAPI
 from pipeline.adapter import AdapterLifecycle, GameStatePort
 from pipeline.core import Pipeline
 from pipeline.presets import PresetStack
-from pipeline.types import InteractionResult, RoleChange
 
 _WORLD_HISTORY = {
     "event_kind": "world_event",
@@ -62,6 +64,47 @@ _SPEECH_HISTORY = {
     "source_kind": "role",
     "trust": "untrusted",
 }
+
+
+@dataclass(frozen=True)
+class RoleChange:
+    """一次角色字段变更；accepted=False 时 value 为空、reason 说明拒绝原因。"""
+
+    field: str
+    value: Any
+    accepted: bool
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class InteractionResult:
+    """一次高层对话动词的结果：目标角色、送达状态、原因与可选回合。
+
+    changes 汇总本次调用关联回合实际提交与写入边界拒绝的角色字段变更；
+    没有回合、history 追加或被过滤的越界更新不会作为字段变更返回。
+    """
+
+    role_id: str
+    delivered: bool
+    reason: str = ""
+    turn: TurnResult | None = None
+    changes: tuple[RoleChange, ...] = ()
+
+    @property
+    def replied(self) -> bool:
+        """目标是否完成了一次实际执行台词的回合。"""
+        return self.turn is not None and self.turn.spoke
+
+    @property
+    def say(self) -> str:
+        """目标回合实际执行的台词拼接；没有回合或未执行台词时为空串。"""
+        if self.turn is None:
+            return ""
+        return "\n".join(
+            action.text
+            for action in self.turn.executed
+            if isinstance(action, Say) and action.text
+        )
 
 
 class _ChangeRecorder:

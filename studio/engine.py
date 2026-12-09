@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
+import json
 import shutil
 import time
 import uuid
@@ -1069,6 +1071,27 @@ class StudioRuntime:
         """在 mutation 锁内返回一致性快照；跨线程读取必须使用此入口。"""
         async with self._lock:
             return self.snapshot()
+
+    async def revision_locked(self) -> str:
+        """在 mutation 锁内返回轻量修订号；供 SSE 判断是否需要刷新。"""
+        async with self._lock:
+            return self.revision()
+
+    def revision(self) -> str:
+        """返回项目、运行状态与记录水位的稳定短哈希。"""
+        raw = json.dumps(
+            {
+                "record_seq": self._store.latest_seq,
+                "dirty": self._dirty,
+                "running": self.running,
+                "profile": self._profile.name,
+                "project": self._project.to_dict(),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
     def snapshot(self) -> dict[str, Any]:
         """返回 UI 所需的项目、运行、知识与有界事件快照。"""

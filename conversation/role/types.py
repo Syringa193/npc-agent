@@ -552,13 +552,14 @@ class TurnStarted:
 
 @dataclass(frozen=True)
 class ContextBuilt:
-    """上下文组装完成。blocks 带 hash/字数，是观测前缀缓存命中的窗口。"""
+    """上下文组装完成。blocks 带 hash/字数，plan 提供逐项 token 统计。"""
 
     name: ClassVar[str] = "context_built"
     role_id: str
     blocks: tuple[ContextBlock, ...]
     message_count: int
     char_count: int
+    plan: tuple[ContextPlanItem, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -706,6 +707,11 @@ class StabilityTier(IntEnum):
     VOLATILE = 3     # 场景感知 / 游戏状态快照：每轮变，必须在尾部
 
 
+CONTEXT_POSITIONS = frozenset(
+    {"tier", "before_history", "after_history", "in_chat"}
+)
+
+
 @dataclass(frozen=True)
 class ContextBlock:
     """一个上下文来源渲染出的块。hash 与字数用于观测缓存命中情况。"""
@@ -714,12 +720,32 @@ class ContextBlock:
     tier: StabilityTier
     messages: tuple[Message, ...]
     trust: TrustLevel = TrustLevel.SYSTEM
+    position: str = "tier"
+    depth: int = 0
+    mandatory: bool = True
+
+    def __post_init__(self) -> None:
+        """收敛位置/深度/必选标记，非法位置回退普通层内排序。"""
+        position = str(self.position or "tier").lower()
+        object.__setattr__(
+            self,
+            "position",
+            position if position in CONTEXT_POSITIONS else "tier",
+        )
+        object.__setattr__(self, "depth", max(0, int(self.depth)))
+        object.__setattr__(self, "mandatory", bool(self.mandatory))
 
     @property
     def content_hash(self) -> str:
-        """返回块内容的短哈希，用于观测缓存前缀。"""
-        raw = self.trust.value + "\n" + "\n".join(
-            m.role + ":" + m.content for m in self.messages
+        """返回块内容与注入位置的短哈希，用于观测缓存前缀。"""
+        raw = (
+            self.trust.value
+            + "\n"
+            + self.position
+            + ":"
+            + str(self.depth)
+            + "\n"
+            + "\n".join(m.role + ":" + m.content for m in self.messages)
         )
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
 
@@ -729,19 +755,102 @@ class ContextBlock:
         return sum(len(m.content) for m in self.messages)
 
 
+@dataclass(frozen=True)
+class ContextPlanItem:
+    """一条上下文计划项：来源、注入位置、预算属性与 token 统计。"""
+
+    source: str
+    tier: StabilityTier
+    position: str = "tier"
+    depth: int = 0
+    mandatory: bool = True
+    tokens: int = 0
+    dropped: bool = False
+
+
 @dataclass
 class AssembledContext:
-    """一次上下文构建结果；messages 由 blocks 顺序拼接并追加 trigger 派生。"""
+    """一次上下文构建结果；messages 由 blocks 与注入位置共同派生。"""
 
     blocks: list[ContextBlock]
     trigger: tuple[Message, ...] = ()
+    plan: tuple[ContextPlanItem, ...] = ()
 
     @property
     def messages(self) -> list[Message]:
-        """按块顺序拼接全部消息，并在末尾追加当前 trigger。"""
-        return [
-            message for block in self.blocks for message in block.messages
-        ] + list(self.trigger)
+        """按块顺序拼接消息，并应用历史前后的绝对/深度注入。"""
+        history_block = next(
+            (
+                block
+                for block in self.blocks
+                if block.tier == StabilityTier.APPEND_ONLY
+                and block.position == "tier"
+            ),
+            None,
+        )
+        before = [
+            block for block in self.blocks
+            if block.position == "before_history"
+        ]
+        after = [
+            block for block in self.blocks
+            if block.position == "after_history"
+        ]
+        in_chat = [
+            block for block in self.blocks
+            if block.position == "in_chat"
+        ]
+        if history_block is None:
+            messages: list[Message] = []
+            for block in before:
+                messages.extend(block.messages)
+            for block in self.blocks:
+                if block.position == "tier":
+                    messages.extend(block.messages)
+            for block in in_chat:
+                messages.extend(block.messages)
+            for block in after:
+                messages.extend(block.messages)
+            return messages + list(self.trigger)
+        history = list(history_block.messages)
+        spliced = self._splice_history(history, in_chat)
+        messages: list[Message] = []
+        for block in self.blocks:
+            if block is history_block:
+                messages.extend(
+                    message
+                    for injected in before
+                    for message in injected.messages
+                )
+                messages.extend(spliced)
+                messages.extend(
+                    message
+                    for injected in after
+                    for message in injected.messages
+                )
+                continue
+            if block.position != "tier":
+                continue
+            messages.extend(block.messages)
+        return messages + list(self.trigger)
+
+    @staticmethod
+    def _splice_history(
+        history: list[Message], injections: list[ContextBlock]
+    ) -> list[Message]:
+        """按 depth 从尾部插入历史；同位置保持块声明顺序。"""
+        if not injections:
+            return list(history)
+        buckets: dict[int, list[Message]] = {}
+        for block in injections:
+            index = max(0, len(history) - min(block.depth, len(history)))
+            buckets.setdefault(index, []).extend(block.messages)
+        result: list[Message] = []
+        for index in range(len(history) + 1):
+            result.extend(buckets.get(index, ()))
+            if index < len(history):
+                result.append(history[index])
+        return result
 
 
 @dataclass(frozen=True)

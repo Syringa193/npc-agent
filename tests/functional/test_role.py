@@ -33,7 +33,7 @@ from conversation.role.context.sources import DialogueHistory, RoleStateContribu
 from conversation.role.history import HistoryRenderers
 from conversation.role.hooks import RoleHookAPI, RoleHooks
 from conversation.role.hooks.hook_bus import HookBus
-from conversation.role.protocols import StoreProtocol
+from conversation.role.protocols import ContextContributor, StoreProtocol
 from conversation.role.role import Role
 from conversation.role.store.record_store import (
     JsonRecordStore,
@@ -44,6 +44,7 @@ from conversation.role.store.role_store import RoleStore
 from conversation.role.types import (
     AssembledContext,
     ContextBlock,
+    ContextPlanItem,
     ContextPolicy,
     HeuristicTokenCounter,
     HistoryEntry,
@@ -83,6 +84,11 @@ from examples.lorebook import (
     MemoryService,
     MemoryStore,
     RecallTool,
+    WorldInfoBook,
+    WorldInfoContributor,
+    WorldInfoEntry,
+    WorldInfoState,
+    import_character_card,
 )
 from examples.lorebook.retrieval import summarize_records
 from examples.lorebook.sync import history_record, sync_store
@@ -1788,6 +1794,171 @@ class RecallToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(third.ok)
 
 
+class WorldInfoTest(unittest.TestCase):
+    """World Info 示例：激活、计时、递归与 V2 导入。"""
+
+    def test_order_secondary_logic_and_budget(self):
+        """条目按 order 降序、次级键命中并受预算限制。"""
+        entries = [
+            WorldInfoEntry(
+                "low", "x" * 8, keys=("dragon",), order=100
+            ),
+            WorldInfoEntry(
+                "high", "y" * 8, keys=("dragon",), order=200
+            ),
+            WorldInfoEntry(
+                "second",
+                "z" * 8,
+                keys=("dragon",),
+                secondary_keys=("sword",),
+                selective=True,
+                selective_logic="and_all",
+                order=300,
+            ),
+        ]
+        counter = _CharCounter()
+        book = WorldInfoBook(entries, token_counter=counter)
+        active = book.activate("dragon and sword", ())
+        self.assertEqual(
+            [entry.id for entry in active], ["second", "high", "low"]
+        )
+        limited = WorldInfoBook(
+            entries, max_tokens=10, token_counter=counter
+        )
+        self.assertEqual(
+            [entry.id for entry in limited.activate("dragon", ())],
+            ["high"],
+        )
+
+    def test_sticky_cooldown_and_history_delay(self):
+        """sticky 到期后进入 cooldown，delay 按历史条数推迟。"""
+        entry = WorldInfoEntry(
+            "e",
+            "lore",
+            keys=("dragon",),
+            sticky=2,
+            cooldown=1,
+        )
+        delayed = WorldInfoEntry(
+            "d", "late lore", keys=("dragon",), delay=2
+        )
+        book = WorldInfoBook([entry, delayed])
+        state = WorldInfoState()
+        self.assertEqual(
+            [item.id for item in book.activate("dragon", (), state=state)],
+            ["e"],
+        )
+        self.assertEqual(state.sticky["e"], 2)
+        self.assertTrue(book.activate("none", (), state=state))
+        self.assertTrue(book.activate("none", (), state=state))
+        self.assertNotIn("e", state.sticky)
+        self.assertEqual(state.cooldown["e"], 1)
+        self.assertEqual(book.activate("dragon", (), state=state), [])
+        self.assertEqual(
+            [
+                item.id
+                for item in book.activate(
+                    "dragon", (), state=state, history_count=2
+                )
+            ],
+            ["d", "e"],
+        )
+
+    def test_recursion_activates_follow_up_entry(self):
+        """本轮激活内容可触发一轮递归。"""
+        entries = [
+            WorldInfoEntry(
+                "rumor", "a dragon sleeps here", keys=("rumor",), order=200
+            ),
+            WorldInfoEntry("dragon", "dragon lore", keys=("dragon",)),
+        ]
+        active = WorldInfoBook(entries, max_recursion=1).activate(
+            "you hear a rumor", ()
+        )
+        self.assertEqual(
+            [entry.id for entry in active], ["rumor", "dragon"]
+        )
+
+    def test_constant_entry_injects_with_role(self):
+        """常量条目直接注入，消息角色来自条目声明。"""
+        book = WorldInfoBook(
+            [WorldInfoEntry("e", "constant lore", constant=True, role="user")]
+        )
+        contributor = WorldInfoContributor(book)
+        role = _HistoryRole()
+        messages = contributor.render(role, {"text": "hello"})
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0].role, "user")
+        self.assertEqual(messages[0].content, "constant lore")
+
+    def test_import_character_card_v2(self):
+        """V2 信封映射角色卡、开放字段与世界书条目。"""
+        payload = {
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "data": {
+                "name": "Old Miller",
+                "description": "磨坊主",
+                "first_mes": "欢迎",
+                "character_book": {
+                    "entries": [
+                        {
+                            "keys": ["mill"],
+                            "content": "磨坊在河边",
+                            "insertion_order": 50,
+                            "position": "before_char",
+                            "extensions": {
+                                "probability": 80,
+                                "role": 1,
+                                "depth": 2,
+                                "sticky": 1,
+                                "selectiveLogic": 3,
+                            },
+                        }
+                    ]
+                },
+            },
+        }
+        imported = import_character_card(payload)
+        self.assertEqual(imported.card.id, "old-miller")
+        self.assertEqual(imported.card.name, "Old Miller")
+        self.assertEqual(imported.card.persona, "磨坊主")
+        self.assertEqual(
+            imported.card.data["tavern"]["first_mes"], "欢迎"
+        )
+        self.assertEqual(imported.extras["spec"], "chara_card_v2")
+        entry = imported.world_info.entries[0]
+        self.assertEqual(entry.keys, ("mill",))
+        self.assertEqual(entry.order, 50)
+        self.assertEqual(entry.position, "before")
+        self.assertEqual(entry.role, "user")
+        self.assertEqual(entry.depth, 2)
+        self.assertEqual(entry.sticky, 1)
+        self.assertEqual(entry.selective_logic, "and_all")
+        self.assertEqual(entry.probability, 80)
+
+
+class _HistoryRole:
+    """World Info contributor 需要的只读角色替身。"""
+
+    def __init__(self, texts: tuple[str, ...] = ()) -> None:
+        """保存角色 id、策略与历史文本。"""
+        self.id = "npc"
+        self.context_policy = ContextPolicy()
+        self._history = tuple(
+            HistoryEntry("message", {"text": text})
+            for text in texts
+        )
+
+    def history_snapshot(self, limit: int | None = None):
+        """按 limit 返回独立历史快照。"""
+        if limit is None:
+            return self._history
+        if limit <= 0:
+            return ()
+        return self._history[-limit:]
+
+
 class LorebookPluginTest(unittest.IsolatedAsyncioTestCase):
     """Lorebook 外部插件的装配与关闭。"""
 
@@ -1805,6 +1976,175 @@ class LorebookPluginTest(unittest.IsolatedAsyncioTestCase):
             harness.lorebook.close()
             self.assertFalse(harness.lorebook.installed)
             self.assertNotIn("recall", harness.pipeline._tools.names())
+
+
+class ContextPlanTest(unittest.IsolatedAsyncioTestCase):
+    """上下文计划：注入位置、optional 丢弃与逐项 token 统计。"""
+
+    def test_injections_splice_around_and_into_history(self):
+        """before/after/in_chat 块按历史位置拼接。"""
+        blocks = [
+            ContextBlock(
+                "static", StabilityTier.STATIC, (Message("system", "sys"),)
+            ),
+            ContextBlock(
+                "before",
+                StabilityTier.VOLATILE,
+                (Message("system", "before"),),
+                position="before_history",
+            ),
+            ContextBlock(
+                "history",
+                StabilityTier.APPEND_ONLY,
+                (
+                    Message("user", "h1"),
+                    Message("user", "h2"),
+                    Message("user", "h3"),
+                ),
+            ),
+            ContextBlock(
+                "note",
+                StabilityTier.VOLATILE,
+                (Message("system", "note"),),
+                position="in_chat",
+                depth=1,
+            ),
+            ContextBlock(
+                "after",
+                StabilityTier.VOLATILE,
+                (Message("system", "after"),),
+                position="after_history",
+            ),
+        ]
+        build = AssembledContext(
+            blocks, trigger=(Message("user", "now"),)
+        )
+        self.assertEqual(
+            [message.content for message in build.messages],
+            ["sys", "before", "h1", "h2", "note", "h3", "after", "now"],
+        )
+
+    def test_builder_records_position_mandatory_and_tokens(self):
+        """builder 从 contributor 读取注入属性并生成计划项。"""
+
+        class Note(ContextContributor):
+            """一个位于历史尾部、可选的来源。"""
+
+            source = "note"
+            tier = StabilityTier.VOLATILE
+            position = "in_chat"
+            depth = 2
+            mandatory = False
+
+            def render(self, role, trigger):
+                """返回一条固定消息。"""
+                return [Message("system", "note")]
+
+        class RolePort:
+            """builder 需要的最小角色面。"""
+
+            id = "npc"
+            context_policy = ContextPolicy()
+
+            def history_snapshot(self, limit=None):
+                """返回空历史。"""
+                return ()
+
+            def response_schema(self):
+                """返回空 schema。"""
+                return {}
+
+        builder = ContextBuilder(token_counter=_CharCounter())
+        builder.register(Note())
+        build = builder.build(RolePort(), {"text": "hello"})
+        self.assertEqual(build.blocks[0].position, "in_chat")
+        self.assertEqual(build.blocks[0].depth, 2)
+        self.assertFalse(build.blocks[0].mandatory)
+        self.assertEqual(build.plan[0].source, "note")
+        self.assertFalse(build.plan[0].mandatory)
+        self.assertGreater(build.plan[0].tokens, 0)
+
+    async def test_mandatory_overflow_still_fails(self):
+        """没有 optional 块可丢时，mandatory 超预算仍然失败。"""
+        build = AssembledContext(
+            [
+                ContextBlock(
+                    "static",
+                    StabilityTier.STATIC,
+                    (Message("system", "x" * 20),),
+                ),
+                ContextBlock(
+                    "history",
+                    StabilityTier.APPEND_ONLY,
+                    (Message("user", "h"),),
+                ),
+            ],
+            trigger=(Message("user", "now"),),
+        )
+        with self.assertRaises(ContextCompactionError):
+            await ContextBuilder(
+                token_counter=_CharCounter()
+            ).compact(
+                build,
+                max_prompt_chars=None,
+                max_prompt_tokens=10,
+                compact_trigger=1.0,
+                options={},
+            )
+
+    async def test_optional_source_is_dropped_under_budget(self):
+        """预算不足时丢弃 optional 块并在计划中标记。"""
+        blocks = [
+            ContextBlock(
+                "static",
+                StabilityTier.STATIC,
+                (Message("system", "sysss"),),
+            ),
+            ContextBlock(
+                "optional",
+                StabilityTier.VOLATILE,
+                (Message("system", "optional"),),
+                mandatory=False,
+            ),
+            ContextBlock(
+                "history",
+                StabilityTier.APPEND_ONLY,
+                (Message("user", "h"),),
+            ),
+        ]
+        build = AssembledContext(
+            blocks,
+            trigger=(Message("user", "now"),),
+            plan=(
+                ContextPlanItem("static", StabilityTier.STATIC, tokens=5),
+                ContextPlanItem(
+                    "optional",
+                    StabilityTier.VOLATILE,
+                    mandatory=False,
+                    tokens=8,
+                ),
+                ContextPlanItem(
+                    "history", StabilityTier.APPEND_ONLY, tokens=1
+                ),
+            ),
+        )
+        result = await ContextBuilder(
+            token_counter=_CharCounter()
+        ).compact(
+            build,
+            max_prompt_chars=None,
+            max_prompt_tokens=10,
+            compact_trigger=1.0,
+            options={},
+        )
+        self.assertEqual(
+            [block.source for block in result.blocks],
+            ["static", "history"],
+        )
+        dropped = [
+            item for item in result.plan if item.source == "optional"
+        ]
+        self.assertTrue(dropped and dropped[0].dropped)
 
 
 class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):

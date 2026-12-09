@@ -210,6 +210,7 @@ class RoleAgent:
                     blocks=copy.deepcopy(tuple(assembled.blocks)),
                     message_count=len(assembled.messages),
                     char_count=sum(b.char_count for b in assembled.blocks),
+                    plan=copy.deepcopy(assembled.plan),
                 )
             )
             role_runtime.raise_if_token_invalid(token)
