@@ -237,8 +237,23 @@ class RoleRuntime:
         return await self._effects.apply(self, effect)
 
     def _trigger_for(self, effect: Effect) -> dict:
-        """返回效果携带的开放触发载荷。"""
-        return effect.data
+        """返回效果携带的开放触发载荷，并为可见来源补充 source_id。
+
+        听众回合会从历史中排除触发观察，历史里“谁对你说”的渲染不会进入
+        上下文；这里只在可见时写入来源，让模型知道是谁在说话/发送输入。
+        匿名定向发言与不识别来源保持不补充，避免破坏悄悄话。
+        """
+        data = dict(effect.data)
+        source = effect.source_id
+        if source:
+            anonymous = (
+                effect.meta.get("visible") is False
+                if effect.kind == "speech"
+                else effect.meta.get("identified") is False
+            )
+            if not anonymous:
+                data.setdefault("source_id", source)
+        return data
 
     async def _decide_activation(
         self, effect: Effect, *, recheck: bool = False
@@ -553,6 +568,7 @@ class RoleRuntime:
                     merged.all_futures(),
                     required=merged.required,
                     enqueued_at=merged.enqueued_at,
+                    meta=merged.meta,
                 )
                 return future, "activated", tuple(events)
             events.extend(self._clear_pending_state("superseded"))
@@ -631,6 +647,84 @@ class RoleRuntime:
         self._record_pending(self._pending)
         return [ActivationDeferred(self.id, effect, reason, required)]
 
+    @staticmethod
+    def _merge_audience_meta(meta: dict, previous: dict) -> None:
+        """合并两个触发的定向受众：取交集，任一方要求匿名即匿名。
+
+        pending 只产生一个回合，合并后的输出不能扩大任何请求的听众；公开
+        与定向合并时保留定向集合，两个不同的定向集合交集为空则静默扇出。
+        """
+        if "audience" not in meta and "audience" not in previous:
+            return
+        previous_targets = previous.get("audience")
+        current_targets = meta.get("audience")
+        if previous_targets is None:
+            merged = current_targets
+        elif current_targets is None:
+            merged = previous_targets
+        else:
+            previous_set = set(previous_targets)
+            merged = tuple(
+                target for target in current_targets
+                if target in previous_set
+            )
+        previous_visible = (
+            True
+            if previous_targets is None
+            else previous.get("audience_visible") is True
+        )
+        current_visible = (
+            True
+            if current_targets is None
+            else meta.get("audience_visible") is True
+        )
+        if merged is not None:
+            meta["audience"] = merged
+            meta["audience_visible"] = (
+                previous_visible and current_visible
+            )
+
+    @staticmethod
+    def _merge_speech_meta(meta: dict, previous: dict) -> None:
+        """合并 pending 批次的传播控制：深度取最小，NEVER 优先。
+
+        一次合并只产生一个回复，传播范围不能比任一请求更宽；听众反应按
+        只听 > 必须回 > 可回 的保守顺序合并，任一方要求 NEVER 即静默。
+        """
+        limits = [
+            value
+            for value in (
+                previous.get("max_depth"),
+                meta.get("max_depth"),
+            )
+            if isinstance(value, int)
+            and not isinstance(value, bool)
+            and value >= 0
+        ]
+        if limits:
+            meta["max_depth"] = min(limits)
+        activations: list[Activation] = []
+        for source in (previous, meta):
+            if "speech_activation" not in source:
+                continue
+            raw = source.get("speech_activation")
+            if isinstance(raw, Activation):
+                activations.append(raw)
+                continue
+            try:
+                activations.append(Activation(raw))
+            except (TypeError, ValueError):
+                continue
+        if not activations:
+            return
+        if Activation.NEVER in activations:
+            activation = Activation.NEVER
+        elif Activation.FORCE in activations:
+            activation = Activation.FORCE
+        else:
+            activation = Activation.AUTO
+        meta["speech_activation"] = activation
+
     def _merged_pending(
         self,
         existing: PendingActivation | None,
@@ -642,12 +736,14 @@ class RoleRuntime:
         futures: list[asyncio.Future],
         triggers: tuple[Effect, ...],
         enqueued_at: float,
+        meta: dict | None = None,
     ) -> PendingActivation:
         """构造合并后的 pending 批次；existing 为 None 时新建。"""
+        merged_meta = dict(trigger.meta if meta is None else meta)
         if existing is None:
             return PendingActivation(
                 trigger=trigger,
-                meta=dict(trigger.meta),
+                meta=merged_meta,
                 observation_seq=observation_seq,
                 required=required,
                 reason=reason,
@@ -655,13 +751,15 @@ class RoleRuntime:
                 triggers=triggers,
                 futures=list(futures),
             )
+        self._merge_audience_meta(merged_meta, existing.meta)
+        self._merge_speech_meta(merged_meta, existing.meta)
         merged_futures = existing.all_futures()
         merged_futures.extend(
             future for future in futures if future not in merged_futures
         )
         return PendingActivation(
             trigger=trigger,
-            meta=dict(trigger.meta),
+            meta=merged_meta,
             observation_seq=max(existing.observation_seq, observation_seq),
             required=existing.required or required,
             reason=reason,
@@ -717,19 +815,31 @@ class RoleRuntime:
         *,
         required: bool = False,
         enqueued_at: float | None = None,
+        meta: dict | None = None,
     ) -> AdmissionTicket:
-        """发放取餐票并提交给调度器；所有调用方共享叫号后的结果。"""
+        """发放取餐票并提交给调度器；所有调用方共享叫号后的结果。
+
+        meta 为空时沿用触发 effect 的工作元数据；pending 合并批次用合并后的
+        元数据出票，并同步到 ticket.trigger，保证传播读到的受众/深度/反应档位
+        与票据一致，不会退回到最后一次触发的值。
+        """
         self.bump_generation()
+        ticket_meta = dict(effect.meta if meta is None else meta)
+        ticket_trigger = (
+            effect
+            if meta is None
+            else replace(effect, meta=dict(ticket_meta))
+        )
         token = self._runtime.new_turn_token(
             self.id,
             self.generation,
-            str(effect.meta.get("trace_id", "")),
+            str(ticket_meta.get("trace_id", "")),
         )
         ticket = AdmissionTicket(
             token=token,
-            trigger=effect,
+            trigger=ticket_trigger,
             observation_seq=observation_seq,
-            meta=dict(effect.meta),
+            meta=ticket_meta,
             enqueued_at=(
                 enqueued_at if enqueued_at is not None else time.monotonic()
             ),
@@ -744,7 +854,7 @@ class RoleRuntime:
                 "turn_id": ticket.ticket_id,
                 "ticket_id": ticket.ticket_id,
                 "trace_id": ticket.token.trace_id,
-                "trigger": effect,
+                "trigger": ticket_trigger,
                 "observation_seq": observation_seq,
                 "required": required,
                 "preempt": effect.preempt,
@@ -823,6 +933,7 @@ class RoleRuntime:
         result: TurnResult | None,
     ) -> None:
         """清理当前票并落定全部回执；仅当票仍属本节点时放行 pending。"""
+        self.runtime.clear_turn_audience(ticket.ticket_id)
         self._cancelled_tickets.pop(ticket.ticket_id, None)
         current = self._ticket is ticket
         if current:
@@ -853,6 +964,7 @@ class RoleRuntime:
         self._active_turn = turn
         self._notify_idle()
         try:
+            self.runtime.apply_turn_audience(ticket)
             return await turn.execute()
         finally:
             self._last_turn = turn
@@ -945,6 +1057,7 @@ class RoleRuntime:
             pending.all_futures(),
             required=pending.required,
             enqueued_at=pending.enqueued_at,
+            meta=pending.meta,
         )
 
     def _cancel_during(self, epoch: int) -> str:
@@ -980,6 +1093,7 @@ class RoleRuntime:
             futures=pending.all_futures(),
             triggers=pending.triggers or (pending.trigger,),
             enqueued_at=pending.enqueued_at,
+            meta=pending.meta,
         )
         self._pending_epoch = self._cancel_epoch
         self._record_pending(self._pending)
@@ -1159,18 +1273,20 @@ class RoleRuntime:
         *,
         required: bool,
         reason: str = "startup_reconcile",
+        meta: dict | None = None,
     ) -> None:
         """启动对账把被悬空回合抑制的必跑 pending 重新登记进节点。
 
         在重开票之后调用：activation_pending 记录落在 turn_ticket 之后，
         持久折叠不会把 pending 清掉；重开回合 settle 时按正常路径放行。
-        调用方回执跨崩溃不保留，工作本身必须继续。
+        meta 为空时沿用 trigger 的工作元数据；合并批次用记录中保存的合并
+        结果恢复定向受众。调用方回执跨崩溃不保留，工作本身必须继续。
         """
         if not self.enabled or self._pending is not None:
             return
         self._pending = PendingActivation(
             trigger=trigger,
-            meta=dict(trigger.meta),
+            meta=dict(trigger.meta if meta is None else meta),
             observation_seq=observation_seq,
             required=required,
             reason=reason,
@@ -1187,22 +1303,30 @@ class RoleRuntime:
         *,
         required: bool = False,
         origin_turn_id: str = "",
+        meta: dict | None = None,
     ) -> None:
-        """启动对账选择重开时，按已记录的触发重新发票。"""
+        """启动对账选择重开时，按已记录的触发重新发票。
+
+        meta 为空时沿用 trigger 的工作元数据；恢复出的合并票用记录中保存
+        的合并受众出票，避免重启后把定向发言退回公开。
+        """
         if not self.enabled or not self._roles.has(self.id):
             return
         if self.busy or self._pending is not None:
             return
+        ticket_meta = dict(trigger.meta if meta is None else meta)
         if origin_turn_id:
             trigger = replace(
                 trigger,
                 meta={**trigger.meta, "origin_turn_id": origin_turn_id},
             )
+            ticket_meta["origin_turn_id"] = origin_turn_id
         self._admit(
             trigger,
             observation_seq,
             [],
             required=required,
+            meta=ticket_meta,
         )
 
     def _write_terminal_snapshot(

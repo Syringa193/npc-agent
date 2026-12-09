@@ -2036,6 +2036,66 @@ class ContextCompactionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(provider.calls), 2)
         self.assertEqual(again, second)
 
+    async def test_llm_summary_compactor_respects_min_new_messages(self):
+        """新增消息不足阈值时不做摘要，回退整轮截断。"""
+
+        class _Provider:
+            """记录摘要调用次数。"""
+
+            def __init__(self):
+                """初始化调用计数。"""
+                self.calls = 0
+
+            async def complete(self, request):
+                """返回固定摘要。"""
+                self.calls += 1
+                return LLMResponse(text="summary")
+
+        history = (
+            Message("user", "old-a"),
+            Message("assistant", "old-b"),
+            Message("user", "latest"),
+            Message("assistant", "ok"),
+        )
+        provider = _Provider()
+        compactor = LLMSummaryCompactor(
+            provider, max_summary_tokens=20
+        )
+        skipped = await compactor(
+            CompactionRequest(
+                history=history,
+                max_tokens=1000,
+                token_counter=_CharCounter(),
+                options={
+                    "keep_recent_ratio": 0.0,
+                    "summary_min_new_messages": 3,
+                },
+            )
+        )
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual(
+            [message.content for message in skipped],
+            ["old-a", "old-b", "latest", "ok"],
+        )
+
+        sampled = await compactor(
+            CompactionRequest(
+                history=history,
+                max_tokens=1000,
+                token_counter=_CharCounter(),
+                options={
+                    "keep_recent_ratio": 0.0,
+                    "summary_min_new_messages": 2,
+                },
+            )
+        )
+        self.assertEqual(provider.calls, 1)
+        self.assertIn("<summary>", sampled[0].content)
+        self.assertEqual(
+            [message.content for message in sampled[-2:]],
+            ["latest", "ok"],
+        )
+
     async def test_llm_summary_compactor_falls_back_on_failure(self):
         """摘要 provider 失败时回退整轮截断，不抛出压缩错误。"""
 

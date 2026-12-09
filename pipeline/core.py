@@ -280,6 +280,12 @@ class Pipeline:
         """提交一个外部信号；节点操作必须是 Effect，扩展事件走注册处理器。"""
         return await self.runtime.submit(event)
 
+    async def submit_effect(
+        self, effect: Effect, *, wait: bool = True
+    ) -> EffectReceipt:
+        """提交单条 effect，返回完整受理回执与可选回合结果。"""
+        return await self.runtime.submit_effect(effect, wait=wait)
+
     async def submit_batch(self, events: list[object]) -> list[TurnResult | None]:
         """按输入顺序提交外部信号，但不串行化角色执行。
 
@@ -365,9 +371,15 @@ class Pipeline:
         """在已安装的通道路由上启用或替换整张权限表。"""
         self.runtime.enable_channel_permissions(permissions)
 
-    def direct_speech(self, turn_id: str, targets: Iterable[str]) -> None:
-        """标记一个回合的定向受众。"""
-        self.runtime.direct_speech(turn_id, targets)
+    def direct_speech(
+        self,
+        turn_id: str,
+        targets: Iterable[str],
+        *,
+        visible: bool = False,
+    ) -> None:
+        """标记一个回合的定向受众与身份可见性。"""
+        self.runtime.direct_speech(turn_id, targets, visible=visible)
 
     def clear_direct_speech(self, turn_id: str) -> None:
         """清除一个回合的定向受众。"""

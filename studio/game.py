@@ -115,6 +115,10 @@ class StudioAdapter:
             )
         self.outputs = outputs
 
+    def forget_role(self, role_id: str) -> None:
+        """删除角色的游戏视图；角色删除后旧视图不得随导出或重建回流。"""
+        self.role_views.pop(role_id, None)
+
     def get_world_state(self) -> dict[str, Any]:
         """返回调试用世界状态副本。"""
         return copy.deepcopy(self.state)

@@ -42,6 +42,21 @@ class ServiceValidationTests(unittest.IsolatedAsyncioTestCase):
         role = next(item for item in saved.roles if item.id == "lin")
         self.assertEqual(role.persona, "服务层保存测试")
 
+    async def test_service_import_round_trip(self) -> None:
+        """服务层导出后可清空并导入，恢复提交与输出投影。"""
+        service = StudioService(EXAMPLES / "story.json")
+        await service.start()
+        try:
+            await service.submit({"audience": "lin", "text": "hello"})
+            payload = await service.export()
+            await service.reset()
+            await service.import_state(payload)
+            snapshot = await service.snapshot()
+        finally:
+            await service.close()
+        self.assertEqual(snapshot["outputs_total"], 1)
+        self.assertEqual(snapshot["submissions_total"], 1)
+
     async def test_submit_rejects_invalid_presentation_fields(self) -> None:
         """message_role 只允许 user/system，source_id 必须非空。"""
         service = StudioService(EXAMPLES / "story.json")
@@ -54,6 +69,10 @@ class ServiceValidationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "source_id"):
                 await service.submit(
                     {"audience": "lin", "text": "hello", "source_id": "  "}
+                )
+            with self.assertRaisesRegex(ValueError, "未知脚本动词"):
+                await service.submit(
+                    {"verb": "dance", "audience": "lin", "text": "hello"}
                 )
         finally:
             await service.close()
@@ -184,6 +203,31 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(role["persona"], "HTTP 更新")
 
+                created = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/role/create",
+                    {
+                        "role": {
+                            "id": "observer",
+                            "name": "观察者",
+                            "persona": "记录一切。",
+                        }
+                    },
+                )
+                self.assertIn(
+                    "observer",
+                    [item["id"] for item in created["project"]["roles"]],
+                )
+                removed = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/role/delete",
+                    {"role_id": "observer"},
+                )
+                self.assertNotIn(
+                    "observer",
+                    [item["id"] for item in removed["project"]["roles"]],
+                )
+
                 profile = await asyncio.to_thread(
                     _post_json,
                     base + "/api/profile",
@@ -200,6 +244,77 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                     _post_json, base + "/api/script/run", {}
                 )
                 self.assertEqual(len(script), 2)
+                single = await asyncio.to_thread(
+                    _post_json, base + "/api/script/run", {"index": 0}
+                )
+                self.assertEqual(len(single), 1)
+                self.assertEqual(single[0]["submission"]["status"], "completed")
+
+                fact_state = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/fact/save",
+                    {
+                        "fact": {
+                            "id": "temp_fact",
+                            "text": "临时事实",
+                            "known_by": ["lin"],
+                        }
+                    },
+                )
+                self.assertTrue(
+                    any(
+                        item["id"] == "temp_fact"
+                        for item in fact_state["facts"]
+                    )
+                )
+                await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/fact/delete",
+                    {"fact_id": "temp_fact"},
+                )
+                channel_state = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/channel/save",
+                    {
+                        "channel": {
+                            "source": "lin",
+                            "target": "zhou",
+                            "can_activate": False,
+                        }
+                    },
+                )
+                self.assertTrue(channel_state["project"]["channels"])
+                await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/channel/delete",
+                    {"source": "lin", "target": "zhou"},
+                )
+                script_state = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/script/save",
+                    {"step": {"verb": "tell", "target": "lin", "text": "临时"}},
+                )
+                self.assertEqual(len(script_state["project"]["script"]), 3)
+                moved = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/script/move",
+                    {"index": 2, "offset": -1},
+                )
+                self.assertEqual(
+                    moved["project"]["script"][1]["text"], "临时"
+                )
+                await asyncio.to_thread(
+                    _post_json, base + "/api/script/delete", {"index": 1}
+                )
+                scene_state = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/scene/delete",
+                    {"scene_id": "chapter1"},
+                )
+                self.assertEqual(
+                    [item["id"] for item in scene_state["project"]["scenes"]],
+                    ["chapter2"],
+                )
 
                 reset = await asyncio.to_thread(
                     _post_json, base + "/api/reset", {}

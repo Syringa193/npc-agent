@@ -4387,6 +4387,140 @@ class TurnLifecycleTest(unittest.IsolatedAsyncioTestCase):
             )
             await second.close()
 
+    async def test_restart_budget_parks_exhausted_intent(self):
+        """持久化重开意图达到上限后只报告停车，不再自动重开。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
+            await h.pipeline.close()
+            h.store.append(
+                "turn_recovered",
+                {
+                    "role_id": "blacksmith",
+                    "turn_id": "blacksmith:old",
+                    "action": "repair_and_restart",
+                    "status": "started_precommit",
+                    "committed": False,
+                    "trigger": perceive_trigger("blacksmith", "resume"),
+                    "observation_seq": 0,
+                    "required": False,
+                    "restart_attempts": 3,
+                    "reason": "startup_reconcile",
+                },
+            )
+            provider = CountingSpeak()
+            pipeline = Pipeline(
+                llm_provider=provider,
+                context_builder=ContextBuilder(),
+                record_store=h.store,
+                game_input=h.game,
+                game_output=h.game,
+                recovery_cache_path=Path(directory) / "recovery-cache.json",
+                runtime_kwargs={"recovery_restart_limit": 3},
+            )
+            recovered = []
+            pipeline.events.on_event(TurnRecovered, recovered.append)
+            await pipeline.open_role(make_card("blacksmith"))
+            await asyncio.wait_for(pipeline.wait_idle(), timeout=2.0)
+            self.assertEqual(provider.calls, 0)
+            self.assertEqual(len(recovered), 1)
+            self.assertTrue(recovered[0].restart_exhausted)
+            self.assertEqual(recovered[0].action, "repair")
+            self.assertFalse(
+                any(
+                    record.kind == "turn_started"
+                    and record.data.get("origin_turn_id")
+                    == "blacksmith:old"
+                    for record in h.store.read()
+                )
+            )
+            parked = pipeline.recovery_report.turns
+            self.assertEqual(len(parked), 1)
+            self.assertTrue(parked[0].restart_exhausted)
+            await pipeline.close()
+
+    async def test_restart_budget_parks_exhausted_turn(self):
+        """未完成 Turn 的重开次数达上限后只修复，不再发票。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
+            await h.pipeline.close()
+            h.store.append(
+                "turn_started",
+                suspended_turn(
+                    "blacksmith",
+                    "blacksmith:crash",
+                    "crash",
+                    meta={"restart_attempts": 3},
+                ),
+            )
+            provider = CountingSpeak()
+            pipeline = Pipeline(
+                llm_provider=provider,
+                context_builder=ContextBuilder(),
+                record_store=h.store,
+                game_input=h.game,
+                game_output=h.game,
+                recovery_cache_path=Path(directory) / "recovery-cache.json",
+                runtime_kwargs={"recovery_restart_limit": 3},
+            )
+            recovered = []
+            pipeline.events.on_event(TurnRecovered, recovered.append)
+            await pipeline.open_role(make_card("blacksmith"))
+            await asyncio.wait_for(pipeline.wait_idle(), timeout=2.0)
+            self.assertEqual(provider.calls, 0)
+            self.assertTrue(recovered[-1].restart_exhausted)
+            self.assertEqual(recovered[-1].action, "repair")
+            self.assertTrue(
+                pipeline.recovery_report.turns[-1].restart_exhausted
+            )
+            self.assertFalse(
+                any(
+                    record.kind == "turn_started"
+                    and record.data.get("origin_turn_id")
+                    == "blacksmith:crash"
+                    for record in h.store.read()
+                )
+            )
+            await pipeline.close()
+
+    async def test_restart_budget_propagates_attempts(self):
+        """未达上限的重开把已消费次数带进新票，供下次崩溃继续计数。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await build_scenario(CountingSpeak(), save_dir=directory)
+            await h.pipeline.close()
+            h.store.append(
+                "turn_started",
+                suspended_turn(
+                    "blacksmith",
+                    "blacksmith:crash",
+                    "crash",
+                    meta={"restart_attempts": 2},
+                ),
+            )
+            provider = CountingSpeak()
+            pipeline = Pipeline(
+                llm_provider=provider,
+                context_builder=ContextBuilder(),
+                record_store=h.store,
+                game_input=h.game,
+                game_output=h.game,
+                recovery_cache_path=Path(directory) / "recovery-cache.json",
+                runtime_kwargs={"recovery_restart_limit": 3},
+            )
+            await pipeline.open_role(make_card("blacksmith"))
+            await asyncio.wait_for(pipeline.wait_idle(), timeout=2.0)
+            self.assertEqual(provider.calls, 1)
+            starts = [
+                record
+                for record in h.store.read()
+                if record.kind == "turn_started"
+                and record.data.get("origin_turn_id") == "blacksmith:crash"
+            ]
+            self.assertTrue(starts)
+            self.assertEqual(
+                starts[-1].data["meta"]["restart_attempts"], 3
+            )
+            await pipeline.close()
+
     def test_restart_intent_is_consumed_by_origin_ticket(self):
         """重开票以 origin_turn_id 消费意图，后续折叠不再保留。"""
         store = MemoryRecordStore()

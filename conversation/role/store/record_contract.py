@@ -183,6 +183,10 @@ _register(
     "studio_reveal", "studio", _S,
     "StudioRecorder.reveal", "StudioRecorder.rebuild + FactLedger.apply",
 )
+_register(
+    "studio_change", "studio", _S,
+    "StudioRecorder.change", "StudioRecorder.rebuild + snapshot",
+)
 
 
 def spec(kind: str) -> RecordKindSpec | None:

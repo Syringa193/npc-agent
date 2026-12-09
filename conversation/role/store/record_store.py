@@ -64,6 +64,20 @@ class MemoryRecordStore:
         """返回缓存中的末端序号。"""
         return self._records[-1].seq if self._records else 0
 
+    def replace_records(self, records: Sequence[Record]) -> None:
+        """用给定序号与内容整体替换记录流，供宿主导入存档。"""
+        normalized: list[Record] = []
+        previous = 0
+        for record in records:
+            if not isinstance(record, Record):
+                raise TypeError("replace_records 只接受 Record")
+            if record.seq <= previous:
+                raise ValueError("导入记录序号必须严格递增")
+            kind, value, _ = _validate_item(record.kind, record.data)
+            normalized.append(Record(record.seq, kind, value))
+            previous = record.seq
+        self._records = normalized
+
     def clear(self) -> None:
         """清空内存记录流。"""
         self._records.clear()
@@ -761,6 +775,35 @@ class SqliteRecordStore:
                 "SELECT COALESCE(MAX(seq), 0) FROM records"
             ).fetchone()
             return int(row[0])
+
+    def replace_records(self, records: Sequence[Record]) -> None:
+        """在单事务中用给定序号与内容整体替换记录流。"""
+        rows: list[tuple[int, str, str]] = []
+        previous = 0
+        for record in records:
+            if not isinstance(record, Record):
+                raise TypeError("replace_records 只接受 Record")
+            if record.seq <= previous:
+                raise ValueError("导入记录序号必须严格递增")
+            kind, _, encoded = _validate_item(record.kind, record.data)
+            rows.append((record.seq, kind, encoded))
+            previous = record.seq
+        with self._lock:
+            connection = self._ensure_open()
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute("DELETE FROM records")
+                connection.executemany(
+                    "INSERT INTO records(seq, kind, data) VALUES(?, ?, ?)",
+                    rows,
+                )
+                connection.execute("COMMIT")
+            except Exception:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    log.exception("SQLite 导入回滚失败: %s", self._path)
+                raise
 
     def clear(self) -> None:
         """清空全部记录，下一次追加重新从序号 1 开始。"""

@@ -4,7 +4,7 @@
 
 `npc-agent` 把游戏输入转换为节点 Effect，管理 NPC 的激活、排队、模型回合、角色间通信和游戏输出。核心只负责稳定机制，具体语义由插件、角色 Hooks、主体会话运行时或扩展实现。
 
-- 当前版本：`0.93.0`
+- 当前版本：`0.95.0`
 - Python：`>= 3.11`
 - 核心依赖：无
 - 真实模型：通过 OpenAI 兼容 Provider 接入，支持能力声明与回退；密钥只读环境变量
@@ -338,7 +338,20 @@ python -m studio serve my-npc-project
 
 然后访问终端显示的本地地址，默认绑定 `127.0.0.1:8765`。
 
-Studio 支持角色与场景编辑、场景运行、脚本回放、事件追踪、项目显式保存和状态导出；
+Studio 支持角色/场景编辑与增删、场景运行、脚本回放、单步剧情执行、剧本步骤增删改移、
+事实/通道/场景增删、事件追踪、角色变化面板、项目显式保存、整份状态导入导出和
+自动刷新；剧情脚本可直接
+使用 `receive/announce/tell/notify/ask/speak/say` 高层动词，并在界面中选择目标、
+说话者、听众、回应受众、激活、抢占、匿名、传播深度与听众反应。场景也可编辑来源、
+激活、呈现方式、传播深度与听众反应，内置场景默认 `max_depth=0`，避免运行场景时
+沿角色边持续级联。三个内置故事案例可直接运行：
+
+```bash
+python -m studio serve studio/examples/greyhaven.json
+python -m studio serve studio/examples/whisper.json
+python -m studio serve studio/examples/council.json
+```
+
 指定 `save_dir` 时记录写入 SQLite WAL 存档 `records.sqlite3`；UI 快照与事件窗口会按
 敏感字段和已知秘密值脱敏，`export_state` 保留完整记录供恢复；未保存编辑会在顶栏标示，
 输出与事件只展示最近窗口。
@@ -557,9 +570,9 @@ python -m tests.scenarios.run_all
 
 当前离线基线（全量回归通过）：
 
-- 全量套件：446 项（功能测试 + 场景验收）；
+- 全量套件：462 项（功能测试 + 场景验收）；
 - 业务场景脚本：12 个（12/12 通过）；
-- Studio 测试：52 项。
+- Studio 测试：74 项。
 
 场景覆盖村庄广播、多轮对话、因果传播、记忆、会议、主动型角色、灰港故事与组合存档。
 
@@ -581,7 +594,6 @@ python -m unittest tests.functional.test_architecture
 
 - [AGENTS.md](AGENTS.md)：当前架构、编码规范、不变量和接手清单。
 - [PLAN.md](PLAN.md)：设计依据、扩展判断、版本演进和路线。
-- [PLAN-CHANGES.md](PLAN-CHANGES.md)：已执行项、未完成 backlog 与测试审计。
 - [tests/examples/demo.py](tests/examples/demo.py)：完整游戏接入示例。
 - [tests/scenarios](tests/scenarios)：端到端业务场景。
 - [studio](studio)：独立项目工作台。

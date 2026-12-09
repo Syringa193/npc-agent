@@ -19,6 +19,7 @@ from conversation.role.types import (
     ContextBuilt,
     FallbackUsed,
     LLMResponseReceived,
+    RoleUpdateRejected,
     ToolCompleted,
     ToolInvoked,
     ToolRejected,
@@ -421,6 +422,8 @@ class TurnRecovered:
     status: str = ""
     committed: bool = False
     steps_committed: int = 0
+    restart_attempts: int = 0
+    restart_exhausted: bool = False
     reason: str = ""
 
 
@@ -444,6 +447,7 @@ TurnEvent = (
     | ActionRejected
     | RolePatchCommitted
     | PartialStepCommitted
+    | RoleUpdateRejected
     | ToolInvoked
     | ToolCompleted
     | ToolRejected

@@ -132,10 +132,33 @@ class SpeechPropagation:
             return [joined]
         return parts
 
+    def _depth_limit(self, meta: dict) -> int:
+        """返回本回合允许的传播深度；per-turn 覆盖不得超过全局上限。"""
+        raw = meta.get("max_depth")
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return self._max_depth
+        return max(0, min(self._max_depth, raw))
+
+    @staticmethod
+    def _speech_activation(meta: dict) -> Activation:
+        """读取听众的反应档位；非法值回退 AUTO。"""
+        raw = meta.get("speech_activation", Activation.AUTO)
+        if isinstance(raw, Activation):
+            return raw
+        try:
+            return Activation(raw)
+        except (TypeError, ValueError):
+            return Activation.AUTO
+
     def effects(
         self, event: TurnCompleted, targets: Iterable[str]
     ) -> list[Effect]:
-        """按回合结果生成 speech effects；会议、空台词或超深回合返回空。"""
+        """按回合结果生成 speech effects；会议、空台词或超深回合返回空。
+
+        本回合 meta 可用 max_depth 覆盖本次链路的传播深度，用
+        speech_activation 决定听众是只听、可回还是必须回；链路预算随
+        speech effect 继续传递，反应档位只作用于本回合的听众人。
+        """
         if event.trigger.meta.get("meeting_id"):
             return []
         lines = [
@@ -149,12 +172,33 @@ class SpeechPropagation:
             depth = int(event.trigger.meta.get("depth", 0))
         except (TypeError, ValueError, OverflowError):
             return []
-        if depth < 0 or depth >= self._max_depth:
+        limit = self._depth_limit(event.trigger.meta)
+        if depth < 0 or depth >= limit:
             return []
+        activation = self._speech_activation(event.trigger.meta)
         text = "\n".join(lines)
         event_id = (
             f"{event.result.turn_id}:step:{event.result.step_index}:speech"
         )
+        meta = {
+            "turn_id": event.result.turn_id,
+            "trace_id": str(
+                event.trigger.meta.get(
+                    "trace_id",
+                    event.result.metrics.get("trace_id", ""),
+                )
+            ),
+            "depth": depth + 1,
+            "event_kind": "speech",
+            "modality": "auditory",
+            "relation": "observer",
+            "source_kind": "role",
+            "trust": TrustLevel.UNTRUSTED.value,
+            "event_id": event_id,
+            "step": event.result.step_index,
+        }
+        if limit != self._max_depth:
+            meta["max_depth"] = limit
         return [
             Effect(
                 source_id=event.role_id,
@@ -162,24 +206,8 @@ class SpeechPropagation:
                 kind="speech",
                 data={"text": text},
                 message_role="system",
-                activation=Activation.AUTO,
-                meta={
-                    "turn_id": event.result.turn_id,
-                    "trace_id": str(
-                        event.trigger.meta.get(
-                            "trace_id",
-                            event.result.metrics.get("trace_id", ""),
-                        )
-                    ),
-                    "depth": depth + 1,
-                    "event_kind": "speech",
-                    "modality": "auditory",
-                    "relation": "observer",
-                    "source_kind": "role",
-                    "trust": TrustLevel.UNTRUSTED.value,
-                    "event_id": event_id,
-                    "step": event.result.step_index,
-                },
+                activation=activation,
+                meta=dict(meta),
             )
             for target_id in targets
         ]

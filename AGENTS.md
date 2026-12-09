@@ -1,7 +1,7 @@
-# npc-agent 项目指南（v0.93.0）
+# npc-agent 项目指南（v0.95.0）
 
-> 版本：**0.93.0** ｜ 基线日期：2026-12-09
-> 离线测试：**446 个（通过）** ｜ 场景：**12 个（12/12 通过）** ｜ Studio：**52 个（通过）**
+> 版本：**0.95.0** ｜ 基线日期：2026-12-09
+> 离线测试：**462 个（通过）** ｜ 场景：**12 个（12/12 通过）** ｜ Studio：**74 个（通过）**
 > 文档分工：本文件描述“现在是什么、怎么改”；`PLAN.md` 记录设计依据、
 > 主体会话与扩展判断、路线与版本演进。冲突时以代码和本文件为准。
 
@@ -225,7 +225,8 @@ role 实现。`plugins` 不依赖 runtime 执行机制（runtime import plugins�
 | `conversation/effects.py` | 效果机制与默认效果实现：EffectRegistry/GenericEffectCodec、EffectGuardPlugin、install_card_updates |
 | `conversation/actions.py` | 文本通道 `Say` + ActionCodec/DataclassActionCodec + 开放动作注册表 + 默认动作内容 Emote/MoveTo；role 只依赖 schema 协议 |
 | `conversation/runtime/views.py` | 插件只读端口、records 接口与投影：RoleViewSet / RoleRuntimeViewSet / TopologyView / SchedulerView / PluginViews |
-| `conversation/turn_events.py` | runtime / 插件 / 适配器订阅的观测 schema；role 自产事件从 `role/types.py` 汇入 TurnEvent 联合，`TURN_EVENTS` 保留为事件目录 |
+| `conversation/turn_events.py` | runtime / 插件 / 适配器订阅的观测 schema；role 自产事件从 `role/types.py` 汇入 TurnEvent 联合（含 `RoleUpdateRejected`），`TURN_EVENTS` 保留为事件目录 |
+| `pipeline/types.py` | `InteractionResult` / `RoleChange`：GameSession 高层动词结果、送达原因与角色字段变更摘要 |
 | `conversation/role/role.py` | 单角色主对象：card / history / 开放 configs + 高水位；运行依赖交给内部 RoleAgent，自身保留 records/role_store/tool_gateway/response_parser 等提交与 schema 引用；字段级 apply_patch 入口；历史只追加 |
 | `conversation/role/services.py` | Role 写侧实现：字段事务、快照/恢复/重建与历史投影；不持有状态、不新增门面 |
 | `conversation/role/manager.py` | 角色域唯一门面：目录、生命周期、apply、共享 hooks 与 role_factory 构造；打开时从 RoleStore 取得状态，关闭不 flush |
@@ -367,6 +368,8 @@ ToolGateway 使用内部能力，不 import conversation 实现。
   执行参数，不包含 messages，避免 hook 改写实际 Prompt 后与 ContextBuilt/路由上下文不一致。
 - `LLMResponse` 是完整响应；`LLMStreamChunk(text, response)` 是可选流式块，文本增量
   只用于提交前投影，最后一个块的完整 `LLMResponse` 才是解析、提交与记录依据。
+  `LLMResponse.stop_reason` 是 provider 归一化结束原因；`length/max_tokens` 时
+  整批工具、动作、效果与角色更新都不执行，只提交已说台词。
   provider 可选实现 `stream` 方法（`OpenAICompatProvider` 已实现）；Routing/Retrying/
   Fallback 在内部不支持流时退化为单个完整块，流式路径不重试已开始的输出。
 - `ProviderCapabilities(model, modalities, context_window)` 是 provider 的可选能力
@@ -547,6 +550,45 @@ runtime 不再装配角色服务。cancel 无论内外都走控制旁路；内�
 `meta.runtime_internal=True` 与空 source，避免与任意角色 id 发生自目标碰撞。节点在
 获得接收入口锁后会再次检查 enabled/role 是否存在，关闭期间已排队的 effect 不得继续
 写入；runtime 关闭后投递统一以 `runtime_closed` 拒绝。
+
+#### 4.1.1 开发者高层动词（GameSession）
+
+`GameSession` 在低层转发之上提供一组面向游戏/剧情的原子动词；`Pipeline` 仍只做
+组合根与低级转发，不复制这套 API。返回值统一是 `InteractionResult`（`delivered`、
+`reason`、`turn`、`changes`，以及 `replied`/`say` 便捷属性）。
+
+| 动词 | 语义 | 关键分支 |
+|---|---|---|
+| `receive(role, payload, ...)` | 全参数逃生口 | `activation` 三态、`interrupt`、`message_role`、`history`、`meta`、`wait` |
+| `tell(role, text)` | 只记录事实，不请求开工（NEVER） | 历史标签/meta/幂等键 |
+| `notify(role, text)` | 记录消息，由角色策略决定（AUTO） | 受众、匿名、传播控制 |
+| `ask(role, text)` | 必须开工并返回回合（FORCE） | `interrupt` 抢占、受众、传播控制 |
+| `speak(role, note="")` | 无外部消息，主动开工 | 受众、匿名、`interrupt`、传播控制 |
+| `say(source, targets, text, ...)` | 外部剧本台词直投目标 | `targets=None` 全场、匿名、`activation`、传播控制 |
+| `announce(text, roles=None, ...)` | 向一组角色广播环境消息 | 默认 NEVER、逐角色幂等键、受众/匿名/抢占、传播控制 |
+| `connect/disconnect(a, b, ...)` | 边 + 权限一次配置 | 双向、can_respond、visible、writes、max_effects、transform |
+
+- **传播控制**：`max_depth` 限制本回合发言的传播层数（`0` 表示只输出给游戏、
+  不传给其他角色；per-turn 值不超过全局上限），`max_depth` 随 speech effect
+  继续传递。`speech_activation` 决定当前这一层听众 `NEVER` 只听、`AUTO` 可回、
+  `FORCE` 必须回；它不向下一层复制。`Effect` 的外部语义不变。
+- **受众与匿名**：`audience` 是角色 id/可迭代/None（`say` 的 None 表示全场），
+  `whisper=True` 只改变身份呈现；定向受众在叫号后、Turn 执行前绑定，支持实名
+  定向与匿名定向。未知/不支持的受众在投递点 fail-closed。
+- **说话者来源**：可见 speech 与被识别输入的 trigger 载荷补 `source_id`；匿名
+  定向发言与 `identified=False` 输入不补，避免破坏悄悄话。听众历史仍按
+  `HistoryObservation` 渲染，trigger 只补模型需要的来源。
+- **角色变化**：`InteractionResult.changes` 汇总本次回合已提交字段与写入边界
+  拒绝的字段/原因；模型越界更新发 `RoleUpdateRejected` 事件，不再只留日志。
+- **剧本台词**：`say` 不写来源角色自身历史，也不经过输出 adapter；它是游戏
+  已知的外部台词，展示/字幕由游戏侧负责。`speech` kind 仍需要 graph 传播组件
+  （standard 默认包含）。
+- **权限字段**：`connect` 的 can_respond/visible/writes/max_effects 由通道权限
+  组件执行；standard 只建边，full 或显式 `enable_channel_permissions` 后才拦截。
+  改边配置随 routing 安装常驻同步进权限表，后启用的边不会丢配置。
+- **合批**：pending 合并时受众取交集、任一方匿名即匿名；`max_depth` 取最小，
+  `speech_activation` 按 NEVER > FORCE > AUTO 的保守顺序合并；恢复票据携带
+  合并后的 meta。`tests/examples/story_demo.py` 是这组动词的三幕示例。
 
 ### 4.2 回合生命周期
 
@@ -746,7 +788,9 @@ provider/解析失败转为部分 step 正常提交；显式中止把当前已�
   `turn_recovered` 同时记录 trigger/observation_seq/required/preempt；修复后重开先写成
   持久化意图，重启后即使没有悬空 Turn 也会继续发票，`origin_turn_id` 命中重开票后
   消费该意图。`turn_recovered`/`TurnRecovered` 同时报告 `steps_committed`，有已提交
-  step 的未完成 Turn 不重放、只修复补偿。未落地动作由
+  step 的未完成 Turn 不重放、只修复补偿。重开票在 meta 携带 `restart_attempts`，
+  达到 `recovery_restart_limit`（默认 3）后只修复不重开，事件与记录带
+  `restart_exhausted`。未落地动作由
   `fold_action_outbox` + `outbox_actions` 进入 `recovery_report.actions`，宿主用
   `resolve_action` 标记处理后不再报告。上层可通过 `build_game_session(recovery_policy=...)` /
   `Pipeline(recovery_policy=...)` 改变默认，报告见 `recovery_report` 与
@@ -779,7 +823,9 @@ provider/解析失败转为部分 step 正常提交；显式中止把当前已�
 - **pending 合并**：唯一 pending 槽保存多个触发与多个调用方回执；软意图只要被
   刚结束的 Turn 看到（`observation_seq <= knowledge_upto`）就视为已使用，回执落
   当前结果并合并；硬意图不受水位影响，必须再跑。未看过的软意图用 `recheck=True`
-  的 `ActivationContext` 让角色策略二次判断（可决定不开口）。
+  的 `ActivationContext` 让角色策略二次判断（可决定不开口）。合批时定向受众取
+  交集、任一方匿名即匿名；`max_depth` 取最小，`speech_activation` 按
+  NEVER > FORCE > AUTO 合并；恢复票据携带合并后的 meta。
 - **工作需求**：`Effect.activation` 只回答 never/auto/force；`auto` 忙时是软待定，
   `force` 是必做，`force.preempt=True` 才在提交点前中止当前 Turn。`direct_event`
   默认 FORCE 且不抢占；`ambient` 的 urgent 只表示策略应接受，不代替发送方承诺必做。
@@ -833,7 +879,8 @@ provider/解析失败转为部分 step 正常提交；显式中止把当前已�
   `LLMSummaryCompactor`：更早轮次压成 user 背景摘要，缓存按逐条消息 digest
   记录已并入内容，历史窗口滑动时按"缓存后缀 == 新前缀"的最长重叠复用旧摘要、
   只增量摘要新增消息（滑出窗口的事实保留在摘要正文里）；摘要失败、为空、截断
-  或超预算时回退整轮截断；核心不自动安装该策略。
+  或超预算时回退整轮截断；`summary_min_new_messages` / `summary_min_new_chars`
+  可要求新增内容达到阈值才摘要，未达到时回退整轮截断；核心不自动安装该策略。
   `HeuristicTokenCounter` 在 `role/types.py`，可按角色注入替身；
   工具落盘预览按 token 截断。未设置 token 预算时沿用字符策略：同样保底最新轮，
   压缩器失败时回退整轮截断而非硬中止；`LLMSummaryCompactor` 在纯字符预算下
@@ -898,8 +945,8 @@ Store 本体永远只认识 `seq/kind/data`，不解释内容；**约束落在�
   finished/recovered` ↔ `rebuild` + `unfinished_meetings`（含 `priority`）。
   `meeting_finished` 携带最终 `round_no`（空轮不产生 Act，从 Act 推导会少计）；
   `rebuild` 折叠 `meeting_recovered`，被对账补偿的悬空会议重放为 `interrupted`。
-- **studio**：`submission_started/completed`、`studio_reveal` ↔
-  `StudioRecorder.rebuild` + `FactLedger`。
+- **studio**：`submission_started/completed`、`studio_reveal`、`studio_change` ↔
+  `StudioRecorder.rebuild` + `FactLedger` + 快照变化面板。
 
 **有意为之的边界**（不是漏洞，写读不强制一一对应）：
 
@@ -982,7 +1029,8 @@ StreamingCompletion（可选）   agent/streaming.py：provider 增量 → say �
   Studio 的 `events`/`snapshot` 使用它；权威记录流和 `export_state` 保留原始事实，
   供恢复/存档，不外显给 UI。
 - `provider/`：`openai.py`（OpenAI 形式调用，含流式增量与工具参数拼接）、
-  `retry.py`（错误分类、可回退判定与退避；流式开始后不重试）、
+  `retry.py`（错误分类、可回退判定与退避；上下文超长时裁剪请求副本重试一次；
+  流式开始后不重试）、
   `model_routing.py`（按模型名切换 provider，内层无流时退化为完整块）、
   `capabilities.py`（无工具能力的工具历史降级、上下文窗口裁剪）、
   `fallback.py`（显式模型优先的 provider 回退链）。测试用 MockProvider 位于
@@ -1313,10 +1361,11 @@ studio/                  独立项目工作台
   profiles.py            策略模板：speech / reactive / causal / full 预设映射
   redaction.py           Studio 外显边界的敏感字段/秘密值脱敏
   cli.py                 init / check / run / serve
+  examples/              village / story / greyhaven / whisper / council 项目
   web/                   index.html / app.js / styles.css
-  tests/                 项目、记录、脱敏、运行时与 HTTP 服务回归
+  tests/                 74 项：项目、记录、脱敏、运行时与 HTTP 服务回归
 
-tests/                   446 tests + 12 scenarios
+tests/                   462 tests + 12 scenarios
   functional/            11 个归属文件：architecture / contracts / runtime / role /
                          agent / plugins / pipeline / meeting / crash_recovery /
                          skills / proposals
@@ -1324,7 +1373,7 @@ tests/                   446 tests + 12 scenarios
                          causal_propagation / memory / meeting / meeting_lab /
                          proactive / greyhaven / greyhaven_beacon_testimony /
                          greyhaven_chain / greyhaven_save / capabilities）
-  examples/              demo.py / plugins/ / saves/（运行产物）
+  examples/              demo.py / story_demo.py / plugins/ / saves/（运行产物）
   support/               夹具与游戏侧替身：assets / game_adapters / text_game / harness /
                          fakes / roles / memory / mock_provider（测试专用示例，不属于框架）
   content/               世界与角色卡 JSON：village / greyhaven
@@ -1347,6 +1396,27 @@ Studio 是框架外的独立项目工作台，不修改对话核心。`StudioPro
 投影按记录 `latest_seq` 与项目对象缓存，追加记录或替换项目时失效。UI 快照与事件
 窗口经 `Redactor` 脱敏；`export_state` 仍导出完整记录，供宿主持久化与恢复。
 
+`ScriptStep` 直接用高层动词描述剧情：`receive/announce/tell/notify/ask/speak/say`，
+可选 `target`、`speaker`、`targets`、回应 `audience`、`activation`、`interrupt`、
+`whisper`、`max_depth` 与 `speech_activation`；加载期拒绝动词语义不支持的参数。
+网页工作台把这些控制面做成表单选项，并支持整段脚本回放、单步执行、步骤追加/
+编辑/移动/删除。事实、通道与场景可在工作台增删改：事实编辑立即刷新活台账
+（项目初始知识 + 已记录揭示），通道增删同步 `update_edge`，场景可编辑来源、
+激活、呈现、传播深度与听众反应并即时生效；内置场景默认 `max_depth=0`，运行
+场景不会沿角色边继续级联；
+角色可在引用为空时创建/删除，被通道/事实/场景/脚本引用时拒绝并列出引用点。
+导出状态包含项目、世界状态、完整记录流与知识台账；导入时通过存储的
+`replace_records` 原样恢复记录序号、历史、输出与知识，再重建会话。工作台每
+3 秒自动刷新快照（忙碌或页面隐藏时跳过）。高层回执中的
+`InteractionResult.changes` 写入 `studio_change` 记录，重启后仍会在“角色变化”
+面板显示已提交与越界拒绝字段。内置故事案例：
+
+```bash
+python -m studio serve studio/examples/greyhaven.json   # 三幕调查：say/speak/传播控制/角色变化
+python -m studio serve studio/examples/whisper.json     # 叙事短篇：tell/悄悄话/事实揭示
+python -m studio serve studio/examples/council.json     # 三方议会：多目标剧本台词
+```
+
 本地 HTTP 服务默认绑定 `127.0.0.1`，线程只做 IO，协程统一回到一个事件循环；
 请求体限制 1 MiB，静态资源使用白名单路径，`message_role` / `source_id` 在服务边界
 校验。网页工作台无外部前端依赖，支持提交、场景/脚本回放、角色与场景编辑、事件追踪、
@@ -1363,8 +1433,11 @@ Studio 是框架外的独立项目工作台，不修改对话核心。`StudioPro
 | 新游戏输入适配 | `inbound/` 新增适配器 → `Effect(kind="perceive")`；内容/新增变量放 data，工作参数放 meta；不动 conversation |
 | 新游戏输出适配 | 实现 `GameOutputPort.execute` 并返回 `ActionResult`；需要逐字显示台词时再实现可选 `stream_say`（收到的是增量片段）。动作闸门由 outbound dispatcher 统一处理 |
 | 温和接收 / 忙时需求 | 注册全局 S1 激活策略，或用 `set_role_activation_strategy` 绑定单个角色；忙时 AUTO 自动进入软待定，需要必做时发送 `activation=FORCE`；需要评分时使用 `conversation/activation/threshold.py` |
-| 主动发起 | 提交带目标文本的 perceive Effect，由场景策略或 FORCE 决定是否开工 |
-| 简单节点间交流 | 启用传播组件，或订阅 RolePatchCommitted + `deliver_effect_later` |
+| 主动发起 | `GameSession.speak(role, note=...)`，或提交带目标文本的 perceive Effect；是否开工由 FORCE/策略决定 |
+| 简单节点间交流 | `GameSession.connect` + `say/speak`；需要底层控制时用传播组件或订阅 RolePatchCommitted + `deliver_effect_later` |
+| 玩家/NPC 对话、环境广播、受控传播 | `GameSession.tell/notify/ask/announce`；`max_depth` 截断链路，`speech_activation` 控制听众反应 |
+| 剧情分支 / 模型结构化决策 | 注册自定义 action codec（`session.make_api().register_action`）并读 `TurnResult.executed`；示例见 `tests/examples/story_demo.py` |
+| 读取模型角色变化 | `InteractionResult.changes`；越界拒绝同时发 `RoleUpdateRejected` 事件 |
 | 多角色会议/议程/共享记录 | `conversation/meeting/`（MeetingRuntime + MeetingPolicy） |
 | 会议私有子图/剪边 | `conversation/graph/subgraph.py` 的 `GraphScope`；全局拓扑仍走 runtime |
 | 因果/先后/全局单飞 | `conversation/scheduler/causal.py` / `serial.py`；插件式注册 SchedulerReadiness + wake |
@@ -1395,14 +1468,15 @@ functional 测试按 `architecture / contracts / runtime / role / agent / plugin
 关闭围栏等唯一回归保留独立方法。scenarios 继续承载完整业务路径，不拆成机制断言。
 
 ```bash
-python -m tests                                        # 全部 446（functional + scenarios）
+python -m tests                                        # 全部 462（functional + scenarios）
 python -m unittest discover -s tests -t .              # 同上
 python -m unittest discover -s tests/functional -t .   # 仅机制/功能测试
 python -m unittest discover -s tests/scenarios -t .    # 仅场景验收
-python -m unittest discover -s studio/tests -t .       # Studio 50 项
+python -m unittest discover -s studio/tests -t .       # Studio 74 项
 python -m tests.scenarios.run_all                      # 12/12
 python -m tests.benchmarks.bench_records               # 10k 角色记录/检查点基准
 python -m tests.examples.demo
+python -m tests.examples.story_demo                     # 开发者高层动词三幕剧情
 python -m tests.examples.demo --plugin tests/examples/plugins/example_hooks.py
 python -m tests.examples.demo --plugin tests/examples/plugins/role_guard.py
 python -m tests.examples.demo --plugin tests/examples/plugins/group_router_plugin.py
@@ -1490,8 +1564,9 @@ Turn 内提交两段落盘窗口已由启动对账的幻影提交检测关闭（
 turn_id/step 戳，`detect_committed_steps` 据此把"历史已落盘但缺 `role_patch_committed`
 标记"的悬空回合识别为已提交，只修复/补偿不重开；纯卡更新无历史戳，不在检测范围。
 role / conversation / 外层（interfaces / inbound / outbound / pipeline）已收尾；
-studio 已完成结构重构与正确性收口（v0.85.0）。编辑能力补全（事实/通道/角色增删、
-脚本编辑、状态导入）与实时事件推送是后续独立任务。
+studio 已完成结构重构与正确性收口（v0.85.0）；v0.95.0 补齐剧情步骤、事实、
+通道、场景与角色编辑、整份状态导入导出、自动刷新及故事案例。剩余可选项是
+真正的服务端推送（当前工作台为 3 秒轮询自动刷新）。
 
 当前实现要点（细节见对应章节）：外部输入统一为 Effect，节点只通过
 `receive_effect` 受理；激活只回答 never/auto/force，忙时 AUTO 软待定、FORCE

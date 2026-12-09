@@ -423,7 +423,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_audience_is_rejected(self) -> None:
         """未知受众应在提交前报错。"""
         runtime = self.runtime
-        with self.assertRaisesRegex(ValueError, "受众不存在"):
+        with self.assertRaisesRegex(ValueError, "目标不存在"):
             await runtime.submit("missing", "hello")
 
     async def test_unknown_reveal_does_not_partially_apply_other_facts(self) -> None:
@@ -471,6 +471,297 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         serialized = json.dumps(result, ensure_ascii=False)
         self.assertNotIn("塔钥匙", serialized)
         self.assertIn("[redacted]", serialized)
+
+
+class EditingTests(unittest.IsolatedAsyncioTestCase):
+    """项目编辑：脚本步骤、事实、通道与场景的增删改。"""
+
+    async def asyncSetUp(self) -> None:
+        """启动标准故事项目。"""
+        self.runtime = open_runtime(EXAMPLES / "story.json")
+        await self.runtime.start()
+
+    async def asyncTearDown(self) -> None:
+        """停止运行时。"""
+        await self.runtime.stop()
+
+    async def test_script_step_crud_and_move(self) -> None:
+        """脚本步骤可追加、替换、移动与删除。"""
+        runtime = self.runtime
+        original = len(runtime.project.script)
+        await runtime.save_script_step(
+            {"verb": "tell", "target": "lin", "text": "临时记录"}
+        )
+        self.assertEqual(len(runtime.project.script), original + 1)
+        self.assertEqual(runtime.project.script[-1].verb, "tell")
+        await runtime.save_script_step(
+            {"verb": "ask", "target": "lin", "text": "改过的提问", "max_depth": 0},
+            original,
+        )
+        self.assertEqual(runtime.project.script[original].verb, "ask")
+        await runtime.move_script_step(original, -1)
+        self.assertEqual(runtime.project.script[original - 1].verb, "ask")
+        await runtime.delete_script_step(original - 1)
+        self.assertEqual(len(runtime.project.script), original)
+
+    async def test_fact_edits_refresh_live_ledger(self) -> None:
+        """事实增删与知识持有者实时刷新，并被下一次上下文读取。"""
+        runtime = self.runtime
+        await runtime.save_fact(
+            {
+                "id": "fresh",
+                "text": "钟楼二层藏着新的线索。",
+                "known_by": ["lin"],
+                "tags": ["evidence"],
+            }
+        )
+        fact = next(
+            item for item in runtime.snapshot()["facts"] if item["id"] == "fresh"
+        )
+        self.assertEqual(fact["holders"], ["lin"])
+        await runtime.save_fact(
+            {
+                "id": "fresh",
+                "text": "更新后的钟楼线索。",
+                "known_by": ["lin"],
+            }
+        )
+        fact = next(
+            item for item in runtime.snapshot()["facts"] if item["id"] == "fresh"
+        )
+        self.assertEqual(fact["holders"], ["lin"])
+        await runtime.submit("lin", "你还知道什么？", activation=Activation.FORCE)
+        request = runtime.provider.requests[-1]
+        content = "\n".join(message.content for message in request.messages)
+        self.assertIn("更新后的钟楼线索", content)
+        await runtime.delete_fact("fresh")
+        self.assertFalse(
+            any(
+                item["id"] == "fresh"
+                for item in runtime.snapshot()["facts"]
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "未知事实"):
+            await runtime.delete_fact("cut_wire")
+
+    async def test_announce_submit_keeps_verb_default_never(self) -> None:
+        """未显式给 activation 时，announce 仍按动词默认只记录。"""
+        runtime = self.runtime
+        result = await runtime.submit("all", "钟声响了", verb="announce")
+        self.assertEqual(runtime.snapshot()["outputs_total"], 0)
+        self.assertEqual(
+            result["submission"]["result_count"], len(runtime.project.roles)
+        )
+
+    async def test_channel_save_and_delete_update_project(self) -> None:
+        """通道保存/删除更新项目，并拒绝自环。"""
+        runtime = self.runtime
+        await runtime.save_channel(
+            {
+                "source": "lin",
+                "target": "zhou",
+                "can_activate": False,
+                "visible": False,
+            }
+        )
+        channels = runtime.snapshot()["project"]["channels"]
+        self.assertTrue(
+            any(
+                item["source"] == "lin" and item["target"] == "zhou"
+                for item in channels
+            )
+        )
+        await runtime.delete_channel("lin", "zhou")
+        self.assertFalse(
+            any(
+                item["source"] == "lin" and item["target"] == "zhou"
+                for item in runtime.snapshot()["project"]["channels"]
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "自身"):
+            await runtime.save_channel({"source": "lin", "target": "lin"})
+
+    async def test_role_create_and_delete(self) -> None:
+        """新角色立刻可打开；未引用角色可删除，被引用角色拒绝删除。"""
+        runtime = self.runtime
+        await runtime.create_role(
+            {
+                "id": "observer",
+                "name": "观察者",
+                "persona": "安静地记录一切。",
+                "goals": ["记录真相"],
+            }
+        )
+        self.assertIn("observer", runtime.project.role_map())
+        self.assertIsNotNone(runtime._session.get_role_view("observer"))
+        runtime._adapter.role_views["observer"] = {"stale": True}
+        await runtime.delete_role("observer")
+        self.assertNotIn("observer", runtime.project.role_map())
+        self.assertIsNone(runtime._session.get_role_view("observer"))
+        self.assertNotIn("observer", runtime._adapter.role_views)
+        with self.assertRaisesRegex(ValueError, "已存在于记录流"):
+            await runtime.create_role({"id": "observer", "name": "再次观察"})
+        with self.assertRaisesRegex(ValueError, "仍被引用"):
+            await runtime.delete_role("lin")
+
+    async def test_scene_records_world_event_history(self) -> None:
+        """场景输入保持世界事件语义，而不是退化为普通消息。"""
+        runtime = self.runtime
+        await runtime.run_scene("chapter1")
+        history = runtime._session.get_role_history("lin") or ()
+        entry = next(
+            (
+                item
+                for item in history
+                if item.kind == "world_event"
+                and "没有署名的信" in (item.payload or {}).get("text", "")
+            ),
+            None,
+        )
+        self.assertIsNotNone(entry)
+
+    async def test_scene_delete_is_idempotent_only_once(self) -> None:
+        """场景删除立即生效，重复删除明确失败。"""
+        runtime = self.runtime
+        await runtime.delete_scene("chapter1")
+        self.assertNotIn(
+            "chapter1",
+            [scene.id for scene in runtime.project.scenes],
+        )
+        with self.assertRaisesRegex(ValueError, "场景不存在"):
+            await runtime.delete_scene("chapter1")
+
+
+class StateImportTests(unittest.IsolatedAsyncioTestCase):
+    """整份状态导出/导入保留记录序号、历史、输出与知识。"""
+
+    async def test_import_rejects_non_object_record_data(self) -> None:
+        """导入记录的 data 必须是对象，避免重放阶段崩溃。"""
+        runtime = open_runtime(EXAMPLES / "story.json")
+        state = {
+            "project": runtime.project.to_dict(),
+            "records": {
+                "session": [
+                    {"seq": 1, "kind": "studio_reveal", "data": []}
+                ]
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "data 必须是对象"):
+            await runtime.import_state(state)
+
+    async def test_export_import_restores_records_world_and_knowledge(self) -> None:
+        """SQLite 存档导入后，提交、输出、历史与事实持有者保持一致。"""
+        with tempfile.TemporaryDirectory() as source_dir:
+            with tempfile.TemporaryDirectory() as target_dir:
+                source = open_runtime(
+                    EXAMPLES / "story.json", save_dir=source_dir
+                )
+                await source.start()
+                try:
+                    await source.submit(
+                        "zhou", "hello", reveals=["cut_wire"]
+                    )
+                    payload = await source.export_state()
+                finally:
+                    await source.close()
+
+                target = open_runtime(
+                    EXAMPLES / "story.json", save_dir=target_dir
+                )
+                await target.start()
+                try:
+                    await target.import_state(payload)
+                    snapshot = target.snapshot()
+                    history = target._session.get_role_history("zhou")
+                finally:
+                    await target.close()
+
+        self.assertEqual(snapshot["outputs_total"], 1)
+        self.assertEqual(snapshot["submissions_total"], 1)
+        self.assertEqual(snapshot["outputs"][0]["role_id"], "zhou")
+        self.assertTrue(
+            any(
+                entry.kind == "speech"
+                and "你终于来了" in entry.payload.get("text", "")
+                for entry in history or ()
+            )
+        )
+        cut_wire = next(
+            item for item in snapshot["facts"] if item["id"] == "cut_wire"
+        )
+        self.assertEqual(sorted(cut_wire["holders"]), ["lin", "zhou"])
+
+
+class StoryExampleTests(unittest.IsolatedAsyncioTestCase):
+    """三个内置故事案例通过 Studio 高层动词完整回放。"""
+
+    async def test_story_examples_run_end_to_end(self) -> None:
+        """每个案例的步骤、输出与角色变化符合剧本设计。"""
+        expected = {
+            "greyhaven": (7, 5, 1),
+            "whisper": (6, 3, 0),
+            "council": (7, 2, 0),
+        }
+        for name, (steps, outputs, changes) in expected.items():
+            runtime = open_runtime(EXAMPLES / f"{name}.json")
+            await runtime.start()
+            try:
+                results = await runtime.run_script()
+                snapshot = runtime.snapshot()
+            finally:
+                await runtime.stop()
+            self.assertEqual(len(results), steps, name)
+            self.assertEqual(snapshot["outputs_total"], outputs, name)
+            self.assertEqual(snapshot["changes_total"], changes, name)
+            self.assertEqual(snapshot["submissions_total"], steps, name)
+
+    async def test_scene_depth_limit_stops_cascade(self) -> None:
+        """场景自带传播深度时只运行参与者，不沿角色边继续级联。"""
+        runtime = open_runtime(EXAMPLES / "greyhaven.json")
+        await runtime.start()
+        try:
+            await runtime.run_scene("opening")
+            snapshot = runtime.snapshot()
+        finally:
+            await runtime.stop()
+        self.assertEqual(snapshot["outputs_total"], 2)
+        self.assertEqual(
+            {output["role_id"] for output in snapshot["outputs"]},
+            {"mira", "bran"},
+        )
+
+    async def test_greyhaven_exposes_committed_role_change(self) -> None:
+        """模型角色更新进入 InteractionResult.changes 并持久到 Studio 快照。"""
+        runtime = open_runtime(EXAMPLES / "greyhaven.json")
+        await runtime.start()
+        try:
+            results = await runtime.run_script()
+            oren = results[4]["results"][0]
+            self.assertEqual(oren["role_id"], "oren")
+            self.assertEqual(oren["changes"][0]["field"], "card")
+            self.assertTrue(oren["changes"][0]["accepted"])
+            snapshot = runtime.snapshot()
+        finally:
+            await runtime.stop()
+        self.assertEqual(snapshot["changes"][0]["role_id"], "oren")
+        self.assertIn("mood", snapshot["changes"][0]["value"]["data"])
+
+    async def test_whisper_hides_speaker_in_listener_history(self) -> None:
+        """悄悄话投递后，听众历史只保留匿名来源。"""
+        runtime = open_runtime(EXAMPLES / "whisper.json")
+        await runtime.start()
+        try:
+            await runtime.run_script()
+            history = runtime._session.get_role_history("lin")
+        finally:
+            await runtime.stop()
+        entry = next(
+            item
+            for item in history
+            if "别告诉" in (item.payload or {}).get("text", "")
+        )
+        self.assertIsNone(entry.source_id)
+        self.assertIn("有人", entry.payload["text"])
 
 
 class FactReplayTests(unittest.IsolatedAsyncioTestCase):

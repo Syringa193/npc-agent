@@ -450,6 +450,8 @@ class IncompleteTurn:
     """启动对账发现的一条不完整 Turn（或已发票未叫号意图）。
 
     required=True 表示该工作来自 FORCE，重启后必须继续；记录缺失该字段时按 False。
+    restart_attempts 是这张票之前已经消费过的重开次数；restart_exhausted 由
+    启动对账在达到上限后标记，表示只修复、不再自动重开。
     """
 
     role_id: str
@@ -460,6 +462,8 @@ class IncompleteTurn:
     required: bool = False
     committed: bool = False
     steps_committed: int = 0
+    restart_attempts: int = 0
+    restart_exhausted: bool = False
     ticket_meta: dict[str, Any] = field(default_factory=dict)
 
 

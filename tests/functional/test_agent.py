@@ -346,6 +346,55 @@ class ToolLoopBoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen, [{}])
         self.assertEqual(executed, [{}])
 
+    async def test_truncated_tool_batch_is_not_executed(self):
+        """finish_reason=length 时整批工具不执行，只提交已说台词。"""
+        executed = []
+        rejected = []
+
+        class Provider:
+            """返回带工具调用的截断响应。"""
+
+            async def complete(self, request):
+                """返回一次截断响应。"""
+                return LLMResponse(
+                    text=json.dumps(
+                        {
+                            "say": "话没说完",
+                            "actions": [{"type": "wave"}],
+                            "effects": [{"kind": "notify"}],
+                            "tools": [{"name": "look", "arguments": {}}],
+                        }
+                    ),
+                    stop_reason="length",
+                )
+
+        async def look(call):
+            """记录本不应发生的工具执行。"""
+            executed.append(call)
+            return ToolResult(call.call_id, True)
+
+        events = EventStream()
+        events.on_event(ToolRejected, rejected.append)
+        token = TurnToken("npc:1", "npc", 1, 0)
+        result = await run_agent_loop(
+            LLMRequest(messages=[Message("user", "查看")]),
+            Provider(),
+            RoleHooks(),
+            events,
+            RoleCard("npc"),
+            RoleTurnHost(token),
+            hook_context=RoleHookContext(token),
+            response_parser=DefaultResponseParser(),
+            tool_executor=look,
+            max_tool_rounds=1,
+        )
+        self.assertEqual(executed, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0].reason, "stop_length")
+        self.assertEqual(result.response.say, "话没说完")
+        self.assertEqual(result.response.actions, [])
+        self.assertEqual(result.response.effects, [])
+
     async def test_after_parse_rewrites_tool_call_envelope(self):
         """hook 改写调用参数后，assistant 声明与实际执行使用同一调用。"""
         requests = []
@@ -1712,6 +1761,7 @@ class OpenAICompatProviderTest(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertEqual(response.text, "ok")
+        self.assertEqual(response.stop_reason, "stop")
         self.assertEqual(response.data["finish_reason"], "stop")
         self.assertEqual(captured["timeout"], 1.5)
         self.assertEqual(captured["top_p"], 0.2)
@@ -2318,6 +2368,96 @@ class RetryingProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[0], seen[1])
         self.assertEqual(request.messages[0].content, "original")
         self.assertEqual(request.data["nested"]["value"], "original")
+
+    async def test_context_length_error_retries_with_pruned_copy(self):
+        """上下文超长时裁剪请求副本后重试，原请求保持不变。"""
+        seen = []
+
+        class OverflowFirst:
+            """首次报上下文超长，第二次成功。"""
+
+            async def complete(self, request):
+                """记录每次请求。"""
+                seen.append(copy.deepcopy(request))
+                if len(seen) == 1:
+                    raise RuntimeError("maximum context length exceeded")
+                return LLMResponse(text="ok")
+
+        messages = [Message("system", "sys")] + [
+            Message("user", "message " + "x" * 200 + str(index))
+            for index in range(30)
+        ]
+        request = LLMRequest(messages=messages, max_tokens=5)
+        provider = RetryingProvider(
+            OverflowFirst(), max_retries=0, base_delay=0.001
+        )
+        response = await provider.complete(request)
+        self.assertEqual(response.text, "ok")
+        self.assertEqual(len(seen), 2)
+        self.assertLess(len(seen[1].messages), len(seen[0].messages))
+        self.assertEqual(seen[1].messages[0].role, "system")
+        self.assertEqual(len(request.messages), 31)
+
+    async def test_context_length_retry_is_single_shot(self):
+        """裁剪后的请求仍超长时不再继续补救。"""
+        calls = {"n": 0}
+
+        class AlwaysOverflow:
+            """始终报上下文超长。"""
+
+            async def complete(self, request):
+                """累计尝试次数。"""
+                calls["n"] += 1
+                raise RuntimeError("prompt is too long: context length")
+
+        provider = RetryingProvider(
+            AlwaysOverflow(), max_retries=3, base_delay=0.001
+        )
+        with self.assertRaises(RuntimeError):
+            await provider.complete(
+                LLMRequest(
+                    messages=[
+                        Message("user", "x" * 400) for _ in range(20)
+                    ]
+                )
+            )
+        self.assertEqual(calls["n"], 2)
+
+    async def test_stream_context_length_retries_before_first_chunk(self):
+        """流式请求在首块前遇到上下文超长时用裁剪副本重试。"""
+        calls = []
+
+        class StreamOverflow:
+            """首次超长，第二次返回文本块。"""
+
+            async def complete(self, request):
+                """非流式入口不参与本用例。"""
+                raise AssertionError("不应走非流式入口")
+
+            async def stream(self, request):
+                """记录消息数并返回首个文本块。"""
+                calls.append(len(request.messages))
+                if len(calls) == 1:
+                    raise RuntimeError("context window exceeded")
+                yield LLMStreamChunk(text="ok")
+                yield LLMStreamChunk(response=LLMResponse(text="ok"))
+
+        provider = RetryingProvider(
+            StreamOverflow(), max_retries=0, base_delay=0.001
+        )
+        chunks = [
+            chunk
+            async for chunk in provider.stream(
+                LLMRequest(
+                    messages=[
+                        Message("user", "y" * 400) for _ in range(20)
+                    ]
+                )
+            )
+        ]
+        self.assertEqual(len(calls), 2)
+        self.assertLess(calls[1], calls[0])
+        self.assertEqual(chunks[0].text, "ok")
 
     async def test_non_retryable_raises_immediately(self):
         """不可重试错误只调用一次。"""

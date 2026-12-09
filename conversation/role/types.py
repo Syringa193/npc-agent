@@ -359,18 +359,46 @@ class RoleWritePolicy:
     def filter_model_updates(
         self, updates: tuple[RoleUpdate, ...] | list[RoleUpdate]
     ) -> tuple[list[RoleUpdate], tuple[str, ...]]:
-        """过滤模型更新并返回保留项与被拒绝的字段路径。"""
+        """过滤模型更新并返回保留项与被拒绝的字段路径。
+
+        部分保留的 card/configs 映射会给出具体子路径（如 card.goals），
+        避免调用方把“部分拒绝”误读成整张卡被拒。
+        """
         accepted: list[RoleUpdate] = []
         rejected: list[str] = []
         for update in updates:
             filtered = self.filter_update(RoleWriter.MODEL, update)
             if filtered is None:
-                rejected.append(update.field)
+                rejected.extend(self._rejected_paths(update))
             else:
                 accepted.append(filtered)
                 if filtered != update:
-                    rejected.append(update.field)
+                    rejected.extend(
+                        self._rejected_paths(update, filtered)
+                    )
         return accepted, tuple(rejected)
+
+    @staticmethod
+    def _rejected_paths(
+        update: RoleUpdate, filtered: RoleUpdate | None = None
+    ) -> tuple[str, ...]:
+        """列出被拒字段路径；card/configs 映射按未保留键展开。"""
+        if update.field in {"card", "configs"} and isinstance(
+            update.value, dict
+        ):
+            kept = (
+                filtered.value
+                if filtered is not None
+                and isinstance(filtered.value, dict)
+                else {}
+            )
+            paths = tuple(
+                f"{update.field}.{key}"
+                for key in update.value
+                if key not in kept
+            )
+            return paths or (update.field,)
+        return (update.field,)
 
     def _allowed_for(self, writer: RoleWriter) -> frozenset[str] | None:
         """返回来源对应的允许路径集合；None 表示不限制。"""
@@ -582,6 +610,17 @@ class ToolRejected:
     turn_id: str
     call: ToolCall
     reason: str
+
+
+@dataclass(frozen=True)
+class RoleUpdateRejected:
+    """模型角色更新在写入边界被拒绝；被拒字段不会进入提交。"""
+
+    name: ClassVar[str] = "role_update_rejected"
+    role_id: str
+    turn_id: str
+    fields: tuple[str, ...]
+    reason: str = "write_policy"
 
 
 @dataclass
@@ -833,10 +872,12 @@ class LLMRequestOptions:
 
 @dataclass
 class LLMResponse:
-    """一次模型响应：文本、模型名、用量与工具调用。"""
+    """一次模型响应：文本、模型名、结束原因、用量与工具调用。"""
 
     text: str
     model: str = ""
+    # provider 归一化的结束原因；length/max_tokens 表示响应被截断
+    stop_reason: str = ""
     # provider 报告的 token 用量（含缓存命中信息），仅用于观测，不影响逻辑
     usage: dict[str, Any] = field(default_factory=dict)
     # 原生 function calling 解析出的工具调用；JSON-in-text 路径为空

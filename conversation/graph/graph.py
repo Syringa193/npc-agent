@@ -184,11 +184,22 @@ class Graph:
             self._routing.clear(turn_id)
 
     # -- 定向受众与权限 --------------------------------------------------
-    def direct(self, turn_id: str, targets: Iterable[str]) -> None:
-        """标记一个回合的定向受众。"""
+    @property
+    def audience_enabled(self) -> bool:
+        """当前路由是否启用定向受众过滤。"""
+        return self._routing is not None and self._routing.audience_enabled
+
+    def direct(
+        self,
+        turn_id: str,
+        targets: Iterable[str],
+        *,
+        visible: bool = False,
+    ) -> None:
+        """标记一个回合的定向受众与身份可见性。"""
         if self._routing is None:
             raise RuntimeError("Graph 未安装 routing")
-        self._routing.direct(turn_id, targets)
+        self._routing.direct(turn_id, targets, visible=visible)
 
     def clear_direct(self, turn_id: str) -> None:
         """清除一个回合的定向受众。"""

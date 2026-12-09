@@ -50,7 +50,7 @@
       "name": "第一章：没有灯的站台",
       "description": "林夏在旧车站读到一封没有署名的信。",
       "participants": ["lin"],
-      "event": {"kind": "chapter", "chapter": 1},
+      "event": {"kind": "chapter", "chapter": 1, "max_depth": 0},
       "reveals": []
     },
     {
@@ -58,12 +58,18 @@
       "name": "第二章：断开的线路",
       "description": "周叔说出断线真相，林夏决定与他连夜前往灯塔。",
       "participants": ["lin", "zhou"],
-      "event": {"kind": "chapter", "chapter": 2},
+      "event": {"kind": "chapter", "chapter": 2, "max_depth": 0},
       "reveals": ["cut_wire"]
     }
   ],
   "script": [
-    {"audience": "lin", "text": "这封信是谁寄来的？"},
-    {"audience": "zhou", "text": "周叔，灯塔到底发生了什么？", "reveals": ["cut_wire"]}
+    {"verb": "ask", "target": "lin", "text": "这封信是谁寄来的？", "max_depth": 0},
+    {
+      "verb": "ask",
+      "target": "zhou",
+      "text": "周叔，灯塔到底发生了什么？",
+      "reveals": ["cut_wire"],
+      "max_depth": 0
+    }
   ]
 }

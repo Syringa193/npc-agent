@@ -27,6 +27,51 @@ class ContextWindowExceeded(ValueError):
     """保留系统前缀与最新消息后仍装不进 provider 窗口。"""
 
 
+def shrink_request_for_context_retry(
+    request: LLMRequest,
+    capabilities: ProviderCapabilities | None = None,
+    *,
+    token_counter: HeuristicTokenCounter | None = None,
+    keep_ratio: float = 0.8,
+) -> LLMRequest | None:
+    """构造上下文超长时的一次性重试请求；无法安全裁剪时返回 None。
+
+    只改请求副本：保留系统前缀与完整工具交换，裁掉最旧消息。目标预算优先按
+    provider 声明的窗口计算，未声明时按当前消息估算的固定比例收缩。
+    """
+    messages = list(request.messages)
+    if not messages:
+        return None
+    counter = token_counter or HeuristicTokenCounter()
+    total = counter.estimate_messages(messages)
+    if total <= 0:
+        return None
+    ratio = min(0.95, max(0.1, float(keep_ratio)))
+    reserve = max(0, request.max_tokens or 0)
+    window = capabilities.context_window if capabilities is not None else None
+    if window is not None and window > reserve:
+        budget = int(
+            (window - reserve - _WINDOW_SAFETY_TOKENS) * ratio
+        )
+    else:
+        budget = int(total * ratio)
+    budget = max(1, min(budget, total - 1))
+    context_window = (
+        window
+        if window is not None
+        else budget + reserve + _WINDOW_SAFETY_TOKENS
+    )
+    try:
+        fitted = _fit_messages(
+            messages, budget, counter, context_window
+        )
+    except ContextWindowExceeded:
+        return None
+    if fitted == messages:
+        return None
+    return replace(copy.deepcopy(request), messages=fitted)
+
+
 def prepare_request(
     request: LLMRequest,
     capabilities: ProviderCapabilities | None,
@@ -228,4 +273,8 @@ def _message_tokens(
     return token_counter.estimate_messages([message])
 
 
-__all__ = ["ContextWindowExceeded", "prepare_request"]
+__all__ = [
+    "ContextWindowExceeded",
+    "prepare_request",
+    "shrink_request_for_context_retry",
+]

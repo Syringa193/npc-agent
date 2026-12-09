@@ -16,6 +16,7 @@ from studio.redaction import Redactor
 
 EVENT_WINDOW = 200
 SUBMISSION_MEMORY_LIMIT = 500
+CHANGE_MEMORY_LIMIT = 200
 
 
 @dataclass(frozen=True)
@@ -45,14 +46,39 @@ class SubmissionRecord:
         }
 
 
+@dataclass(frozen=True)
+class ChangeRecord:
+    """一次高层回执中的角色字段变更，供工作台持久展示。"""
+
+    role_id: str
+    field: str
+    value: Any
+    accepted: bool
+    reason: str = ""
+    created_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出为 UI 可消费的字典。"""
+        return {
+            "role_id": self.role_id,
+            "field": self.field,
+            "value": to_jsonable(self.value),
+            "accepted": self.accepted,
+            "reason": self.reason,
+            "created_at": self.created_at,
+        }
+
+
 class StudioRecorder:
-    """Studio 记录域的唯一写入口，并负责提交摘要与揭示的重放。"""
+    """Studio 记录域的唯一写入口，并负责提交摘要、揭示与变化的投影。"""
 
     def __init__(self, store: StoreProtocol) -> None:
         """绑定共享记录流并初始化空的提交投影。"""
         self._store = store
         self._submissions: list[SubmissionRecord] = []
         self._submission_total = 0
+        self._changes: list[ChangeRecord] = []
+        self._change_total = 0
 
     @property
     def submissions(self) -> tuple[SubmissionRecord, ...]:
@@ -64,10 +90,22 @@ class StudioRecorder:
         """返回记录流中的提交总数；内存只保留最近窗口。"""
         return self._submission_total
 
+    @property
+    def changes(self) -> tuple[ChangeRecord, ...]:
+        """返回最近的字段变化。"""
+        return tuple(self._changes)
+
+    @property
+    def change_total(self) -> int:
+        """返回记录流中的变化总数；内存只保留最近窗口。"""
+        return self._change_total
+
     def reset(self) -> None:
         """清空内存投影；记录流由调用方负责清空。"""
         self._submissions = []
         self._submission_total = 0
+        self._changes = []
+        self._change_total = 0
 
     def latest_seq(self) -> int:
         """返回记录流当前最大序号；空流为 0。
@@ -81,8 +119,13 @@ class StudioRecorder:
         records = self._store.read()
         return records[-1].seq if records else 0
 
-    def rebuild(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
-        """重放提交摘要，并按序返回事实揭示供台账应用。"""
+    def rebuild(
+        self,
+    ) -> tuple[
+        tuple[tuple[str, tuple[str, ...]], ...],
+        tuple[ChangeRecord, ...],
+    ]:
+        """重放提交摘要、事实揭示与字段变化。"""
         records = self._store.read()
         completed = {
             str(record.data.get("id")): record.data
@@ -91,6 +134,7 @@ class StudioRecorder:
         }
         submissions: list[SubmissionRecord] = []
         reveals: list[tuple[str, tuple[str, ...]]] = []
+        changes: list[ChangeRecord] = []
         for record in records:
             if record.kind == "submission_started":
                 data = record.data
@@ -115,9 +159,32 @@ class StudioRecorder:
                 if not all(isinstance(holder, str) for holder in holders):
                     continue
                 reveals.append((fact_id, tuple(holders)))
+            elif record.kind == "studio_change":
+                data = record.data
+                role_id = data.get("role_id")
+                field = data.get("field")
+                accepted = data.get("accepted")
+                if (
+                    not isinstance(role_id, str)
+                    or not isinstance(field, str)
+                    or not isinstance(accepted, bool)
+                ):
+                    continue
+                changes.append(
+                    ChangeRecord(
+                        role_id=role_id,
+                        field=field,
+                        value=to_jsonable(data.get("value")),
+                        accepted=accepted,
+                        reason=str(data.get("reason", "")),
+                        created_at=float(data.get("created_at", 0.0)),
+                    )
+                )
         self._submission_total = len(submissions)
         self._submissions = submissions[-SUBMISSION_MEMORY_LIMIT:]
-        return tuple(reveals)
+        self._change_total = len(changes)
+        self._changes = changes[-CHANGE_MEMORY_LIMIT:]
+        return tuple(reveals), tuple(changes)
 
     def submission_started(
         self,
@@ -151,6 +218,23 @@ class StudioRecorder:
             "studio_reveal",
             {"fact_id": fact_id, "holders": list(holders)},
         )
+
+    def change(
+        self,
+        role_id: str,
+        field: str,
+        value: Any,
+        accepted: bool,
+        reason: str,
+        created_at: float,
+    ) -> None:
+        """记录一次角色字段变更，并同步到内存窗口。"""
+        record = ChangeRecord(role_id, field, value, accepted, reason, created_at)
+        self._store.append("studio_change", record.to_dict())
+        self._changes.append(record)
+        self._change_total += 1
+        if len(self._changes) > CHANGE_MEMORY_LIMIT:
+            del self._changes[: -CHANGE_MEMORY_LIMIT]
 
     def events(
         self,

@@ -17,6 +17,7 @@ import logging
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from conversation.role.types import (
     LLMRequest,
@@ -38,6 +39,8 @@ from .strategy import (
 log = logging.getLogger(__name__)
 
 _TOOL_RESULT_MAX_CHARS = 2000
+MIN_NEW_MESSAGES_OPTION = "summary_min_new_messages"
+MIN_NEW_CHARS_OPTION = "summary_min_new_chars"
 _DIALOGUE_MAX_CHARS = 8000
 _MAX_KEEP_RECENT_RATIO = 0.3
 _MAX_CACHE_KEYS = 128
@@ -177,6 +180,8 @@ class LLMSummaryCompactor:
                 if cached is not None
                 else older
             )
+            if not self._due(new_messages, request.options):
+                return self._fallback(request)
             summary = await self._summarize(
                 new_messages,
                 previous,
@@ -196,6 +201,25 @@ class LLMSummaryCompactor:
         ):
             return self._fallback(request)
         return copy.deepcopy(candidate)
+
+    @staticmethod
+    def _due(
+        messages: tuple[Message, ...], options: dict[str, Any]
+    ) -> bool:
+        """判断新增消息是否达到摘要触发阈值；未配置阈值时立即触发。"""
+        min_messages = _non_negative_option(
+            options.get(MIN_NEW_MESSAGES_OPTION)
+        )
+        min_chars = _non_negative_option(
+            options.get(MIN_NEW_CHARS_OPTION)
+        )
+        if min_messages <= 0 and min_chars <= 0:
+            return True
+        if len(messages) < min_messages:
+            return False
+        return (
+            sum(len(message.content) for message in messages) >= min_chars
+        )
 
     async def _summarize(
         self,
@@ -239,7 +263,8 @@ class LLMSummaryCompactor:
             except Exception:
                 log.warning("历史摘要 usage 记录失败", exc_info=True)
         finish = str(
-            response.data.get(
+            response.stop_reason
+            or response.data.get(
                 "finish_reason",
                 response.data.get("stop_reason", ""),
             )
@@ -376,6 +401,13 @@ def _clamp_ratio(value) -> float:
     return min(max(ratio, 0.0), _MAX_KEEP_RECENT_RATIO)
 
 
+def _non_negative_option(value: Any) -> int:
+    """读取非负整数选项；布尔与非法值按 0。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(0, value)
+
+
 def _summary_message(summary: str) -> str:
     """把摘要文本包装成历史头部的 user 背景消息。"""
     return (
@@ -412,4 +444,8 @@ def _render_messages(messages: tuple[Message, ...]) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["LLMSummaryCompactor"]
+__all__ = [
+    "LLMSummaryCompactor",
+    "MIN_NEW_CHARS_OPTION",
+    "MIN_NEW_MESSAGES_OPTION",
+]

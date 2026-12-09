@@ -63,11 +63,29 @@ class StudioRecorderTests(unittest.TestCase):
                 created_at=1.0,
             )
         )
-        reveals = recorder.rebuild()
+        reveals, changes = recorder.rebuild()
         self.assertEqual(reveals, (("f", ("a",)),))
+        self.assertEqual(changes, ())
         self.assertEqual(len(recorder.submissions), 1)
         self.assertEqual(recorder.submissions[0].status, "completed")
         self.assertEqual(recorder.latest_seq(), 3)
+
+    def test_rebuild_restores_change_records(self) -> None:
+        """字段变化与提交、揭示一样可按记录重放。"""
+        store = MemoryRecordStore()
+        recorder = StudioRecorder(store)
+        recorder.change("r1", "card", {"data": {"mood": "calm"}}, True, "", 1.0)
+        recorder.change(
+            "r1", "configs.private", None, False, "write_policy", 2.0
+        )
+        reveals, changes = recorder.rebuild()
+        self.assertEqual(reveals, ())
+        self.assertEqual(len(changes), 2)
+        self.assertEqual(recorder.change_total, 2)
+        self.assertEqual(changes[0].field, "card")
+        self.assertTrue(changes[0].accepted)
+        self.assertFalse(changes[1].accepted)
+        self.assertEqual(changes[1].reason, "write_policy")
 
     def test_events_keep_window_and_report_total(self) -> None:
         """事件投影只保留窗口大小，同时返回窗口前总数。"""

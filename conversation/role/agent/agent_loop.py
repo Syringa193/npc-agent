@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import logging
 import random
 import time
@@ -91,7 +92,11 @@ async def run_agent_loop(
     response_parser: ResponseParser,
     records: StoreProtocol | None = None,
     say_stream: SayDeltaPort | None = None,
-    sanitize_response: Callable[[ParsedResponse], ParsedResponse] | None = None,
+    sanitize_response: (
+        Callable[[ParsedResponse], ParsedResponse]
+        | Callable[[ParsedResponse], Awaitable[ParsedResponse]]
+        | None
+    ) = None,
     tool_executor: Callable[[ToolCall], Awaitable[ToolResult]] | None = None,
     allow_tool: Callable[[str], bool] | None = None,
     max_tool_rounds: int = 0,
@@ -388,6 +393,8 @@ async def run_agent_loop(
             )
         if sanitize_response is not None:
             response = sanitize_response(response)
+            if inspect.isawaitable(response):
+                response = await response
             if not isinstance(response, ParsedResponse):
                 raise TypeError("sanitize_response 必须返回 ParsedResponse")
         response = copy.deepcopy(
@@ -404,6 +411,43 @@ async def run_agent_loop(
             if call.call_id in seen_call_ids:
                 raise ValueError(f"after_parse 产生了重复工具调用 id: {call.call_id}")
             seen_call_ids.add(call.call_id)
+
+        # 截断响应的动作/效果/工具参数都可能不完整，整批不执行，只留台词。
+        stop_reason = resp.stop_reason or str(
+            resp.data.get("finish_reason") or ""
+        )
+        truncated = stop_reason in {"length", "max_tokens"}
+        if truncated:
+            for call in response.tool_calls:
+                await events.emit(
+                    copy.deepcopy(
+                        ToolRejected(
+                            role_id=role_id,
+                            turn_id=turn_id,
+                            call=call,
+                            reason="stop_length",
+                        )
+                    )
+                )
+            if (
+                response.tool_calls
+                or response.actions
+                or response.effects
+                or response.role_updates
+            ):
+                record(
+                    "model_error",
+                    {
+                        "role_id": role_id,
+                        "turn_id": turn_id,
+                        "reason": "stop_length",
+                        "tool_calls": len(response.tool_calls),
+                    },
+                )
+            response.tool_calls = []
+            response.actions = []
+            response.effects = []
+            response.role_updates = []
 
         if on_step is not None:
             decision = await on_step(

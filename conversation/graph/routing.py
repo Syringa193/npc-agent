@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from conversation.effects import effect_turn_id, internal_cancel
@@ -28,6 +28,14 @@ GRAPH_ROUTED = "_graph_routed"
 log = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class _DirectedAudience:
+    """一个回合的定向受众与身份可见性；空集合表示静默扇出。"""
+
+    targets: frozenset[str]
+    visible: bool
+
+
 class ChannelRouting:
     """按通道权限与定向受众修改 speech，不负责传播或增删边。"""
 
@@ -42,10 +50,11 @@ class ChannelRouting:
         self._permissions = permissions if permissions is not None else {}
         self._audience = bool(audience)
         self._enforce_permissions = bool(enforce_permissions)
-        self._directed: dict[str, set[str]] = {}
+        self._directed: dict[str, _DirectedAudience] = {}
         self._api: Any = None
         self._roles: Any = None
         self._route_installed = False
+        self._edge_sync_installed = False
         self._permissions_installed = False
 
     # -- 安装与配置 ------------------------------------------------------
@@ -55,15 +64,17 @@ class ChannelRouting:
             raise RuntimeError("ChannelRouting 已经安装")
         self._api = api
         self._roles = api.views.roles
+        self._install_edge_sync()
         if self._enforce_permissions:
             self._install_permissions()
         self._ensure_route()
 
     def enable_permissions(self) -> None:
-        """在已安装的路由层上开启权限校验；权限表由装配方直接维护。"""
+        """在已安装的路由层上开启权限校验；已有边配置已同步在权限表中。"""
         self._enforce_permissions = True
         if self._api is None:
             return
+        self._install_edge_sync()
         self._install_permissions()
         self._ensure_route()
 
@@ -135,6 +146,11 @@ class ChannelRouting:
         """是否已经向 PluginAPI 安装激活/路由/改边订阅。"""
         return self._api is not None
 
+    @property
+    def audience_enabled(self) -> bool:
+        """是否启用定向受众过滤。"""
+        return self._audience
+
     def _ensure_route(self) -> None:
         """需要受众或权限时安装唯一的路由中间件。"""
         if self._route_installed:
@@ -144,38 +160,50 @@ class ChannelRouting:
         self._api.register_route_middleware(self._route)
         self._route_installed = True
 
+    def _install_edge_sync(self) -> None:
+        """始终把改边配置同步进权限表，启用开关只决定是否拦截。"""
+        if self._edge_sync_installed:
+            return
+        self._api.on_event(EdgeChanged, self._on_edge_changed)
+        self._edge_sync_installed = True
+
     def _install_permissions(self) -> None:
-        """安装通道激活闸门与改边对账。"""
+        """安装通道激活闸门；改边对账已在 routing 安装时常驻。"""
         if self._permissions_installed:
             return
+        self._install_edge_sync()
         self._api.register_activation_policy(self._activation_policy)
-        self._api.on_event(EdgeChanged, self._on_edge_changed)
         self._permissions_installed = True
 
     # -- 路由变换 --------------------------------------------------------
     def _classify(
         self, effect: Effect
     ) -> tuple[bool, bool, EffectDrop | None]:
-        """返回 (visible, directed, drop)；权限按源/目标实时查表。"""
-        directed = (
+        """返回 (visible, directed, drop)；权限按源/目标实时查表。
+
+        directed 命中时默认匿名；显式请求的 visible 仍受通道 visible
+        权限约束，权限关闭时不能借定向发言恢复身份。
+        """
+        entry = (
             self._directed.get(effect_turn_id(effect))
             if self._audience
             else None
         )
-        if directed is not None and effect.target_id not in directed:
+        directed = entry is not None
+        if entry is not None and effect.target_id not in entry.targets:
             return True, True, EffectDrop(effect, "outside_audience")
-        visible = directed is None
+        visible = entry.visible if entry is not None else True
         if self._enforce_permissions:
             permission = permission_for(
                 self._permissions, effect.source_id, effect.target_id
             )
             if permission is None or not permission["can_activate"]:
-                return visible, directed is not None, EffectDrop(
+                return visible, directed, EffectDrop(
                     effect, "channel_denied"
                 )
             if not permission["visible"]:
                 visible = False
-        return visible, directed is not None, None
+        return visible, directed, None
 
     def prepare(self, edge: Edge, effect: Effect) -> Effect | EffectDrop | None:
         """按定向受众、通道权限与边 transform 处理 Graph 生成的效果。"""
@@ -242,9 +270,21 @@ class ChannelRouting:
             return ActivationDecision(True, reason="channel_allowed")
         return ActivationDecision(False, reason="channel_denied")
 
-    def direct(self, turn_id: str, targets: Iterable[str]) -> None:
-        """标记一个回合的话语受众；空集合表示静默扇出。"""
-        self._directed[turn_id] = set(targets)
+    def direct(
+        self,
+        turn_id: str,
+        targets: Iterable[str],
+        *,
+        visible: bool = False,
+    ) -> None:
+        """标记一个回合的话语受众与身份可见性；空集合表示静默扇出。
+
+        visible=False 保持既有的匿名定向语义；显式 True 让目标知道来源，
+        但仍只投递给 targets。
+        """
+        self._directed[turn_id] = _DirectedAudience(
+            frozenset(targets), bool(visible)
+        )
 
     def clear(self, turn_id: str) -> None:
         """清除一个回合的受众标记。"""

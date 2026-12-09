@@ -34,6 +34,7 @@ from conversation.role.types import (
     ParsedResponse,
     ResultRoutingContext,
     RoleHookContext,
+    RoleUpdateRejected,
     RoleWritePolicy,
     StepDecision,
     StepMetrics,
@@ -84,15 +85,30 @@ class RoleAgent:
         self._response_parser = response_parser
         self._result_router = result_router
 
-    def _sanitize_model_response(
-        self, response: ParsedResponse
+    async def _sanitize_model_response(
+        self,
+        response: ParsedResponse,
+        role_id: str,
+        turn_id: str,
     ) -> ParsedResponse:
-        """按模型写入边界过滤 role_updates；越界项不进入 ResultRouter。"""
+        """按模型写入边界过滤 role_updates；越界项不进入 ResultRouter。
+
+        被拒字段以 RoleUpdateRejected 发布，宿主可在回执/观测中看到，而不是
+        只留一条诊断日志；事件发布失败不能把整轮模型响应变成解析失败。
+        """
         accepted, rejected = self._write_policy.filter_model_updates(
             response.role_updates
         )
         if rejected:
             log.warning("模型角色更新越界，已丢弃: %s", ", ".join(rejected))
+            try:
+                await self._events.emit(
+                    RoleUpdateRejected(
+                        role_id, turn_id, tuple(rejected)
+                    )
+                )
+            except Exception:
+                log.exception("[%s] 角色更新拒绝事件发布失败", role_id)
         if accepted != response.role_updates:
             response.role_updates = accepted
         return response
@@ -237,6 +253,14 @@ class RoleAgent:
         refresh_rounds = 0
         refresh_needed = False
 
+        async def sanitize_response(
+            parsed: ParsedResponse,
+        ) -> ParsedResponse:
+            """把模型写入边界过滤绑定到当前回合身份。"""
+            return await self._sanitize_model_response(
+                parsed, role_id, token.turn_id
+            )
+
         async def commit_response(
             parsed: ParsedResponse, step_metrics: StepMetrics
         ) -> StepDecision:
@@ -292,7 +316,7 @@ class RoleAgent:
                 hook_context=hook_context,
                 response_parser=self._response_parser,
                 say_stream=say_stream,
-                sanitize_response=self._sanitize_model_response,
+                sanitize_response=sanitize_response,
                 tool_executor=execute_tool if has_tools else None,
                 allow_tool=lambda name: role.tool_policy.allows(name),
                 max_tool_rounds=loop_policy.max_rounds,

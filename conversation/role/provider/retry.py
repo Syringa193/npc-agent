@@ -20,6 +20,8 @@ from conversation.role.types import (
     ProviderCapabilities,
 )
 
+from .capabilities import shrink_request_for_context_retry
+
 log = logging.getLogger(__name__)
 
 # 不可重试：重试无益（鉴权/权限/请求非法/资源不存在/配额耗尽）
@@ -106,6 +108,24 @@ def is_retryable(exc: Exception) -> bool:
     if any(token in message for token in RETRYABLE_MESSAGE_HINTS):
         return True
     return False
+
+
+CONTEXT_LENGTH_HINTS = (
+    "context length",
+    "context_length",
+    "context window",
+    "maximum context",
+    "too many tokens",
+    "prompt is too long",
+    "reduce the length",
+    "tokens exceed",
+)
+
+
+def is_context_length_error(exc: Exception) -> bool:
+    """判断 provider 失败是否由上下文超长引起；只配一次性请求副本补救。"""
+    message = str(exc).lower()
+    return any(token in message for token in CONTEXT_LENGTH_HINTS)
 
 
 def is_fallback_eligible(exc: Exception) -> bool:
@@ -214,6 +234,7 @@ class RetryingProvider:
             else None
         )
         attempt = 0
+        context_retry_used = False
         while True:
             remaining = (
                 deadline - loop.time() if deadline is not None else None
@@ -226,6 +247,21 @@ class RetryingProvider:
                     return await call
                 return await asyncio.wait_for(call, timeout=remaining)
             except Exception as exc:
+                if (
+                    not context_retry_used
+                    and is_context_length_error(exc)
+                ):
+                    pruned = shrink_request_for_context_retry(
+                        request, self.capabilities
+                    )
+                    if pruned is not None:
+                        context_retry_used = True
+                        request = pruned
+                        log.warning(
+                            "provider 上下文超长（%s），裁剪请求副本后重试",
+                            type(exc).__name__,
+                        )
+                        continue
                 if attempt >= self._max_retries or not is_retryable(exc):
                     raise
                 delay = min(self._max_delay, self._base_delay * (2 ** attempt))
@@ -260,6 +296,7 @@ class RetryingProvider:
             else None
         )
         attempt = 0
+        context_retry_used = False
         while True:
             remaining = (
                 deadline - loop.time() if deadline is not None else None
@@ -291,6 +328,22 @@ class RetryingProvider:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if (
+                    not started
+                    and not context_retry_used
+                    and is_context_length_error(exc)
+                ):
+                    pruned = shrink_request_for_context_retry(
+                        request, self.capabilities
+                    )
+                    if pruned is not None:
+                        context_retry_used = True
+                        request = pruned
+                        log.warning(
+                            "provider 流式上下文超长（%s），裁剪请求副本后重试",
+                            type(exc).__name__,
+                        )
+                        continue
                 if (
                     started
                     or attempt >= self._max_retries
@@ -328,4 +381,9 @@ class RetryingProvider:
             await result
 
 
-__all__ = ["RetryingProvider", "is_fallback_eligible", "is_retryable"]
+__all__ = [
+    "RetryingProvider",
+    "is_context_length_error",
+    "is_fallback_eligible",
+    "is_retryable",
+]

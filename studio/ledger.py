@@ -53,6 +53,36 @@ class FactLedger:
             for fact_id, holders in sorted(self._known.items())
         }
 
+    def put(self, fact: FactSpec, revealed: Iterable[str] = ()) -> None:
+        """新增或替换一条事实，并按项目初始知识 + 已记录揭示重建持有者。"""
+        self._facts[fact.id] = fact
+        self._known[fact.id] = set(fact.known_by) | set(revealed)
+
+    def remove(self, fact_id: str) -> None:
+        """删除一条事实及其持有关系；已记录的旧揭示在重放时静默跳过。"""
+        self._facts.pop(fact_id, None)
+        self._known.pop(fact_id, None)
+
+    def forget_role(self, role_id: str) -> None:
+        """从全部事实持有者中移除一个角色，供角色删除时清理派生知识。"""
+        for holders in self._known.values():
+            holders.discard(role_id)
+
+    def reset(
+        self,
+        facts: Mapping[str, FactSpec],
+        known_by: Mapping[str, Iterable[str]] | None = None,
+    ) -> None:
+        """原地替换事实与持有关系，保持外部 contributor 持有的台账引用不变。"""
+        self._facts = dict(facts)
+        self._known = {
+            fact.id: set(fact.known_by) for fact in self._facts.values()
+        }
+        if known_by is not None:
+            for fact_id, holders in known_by.items():
+                if fact_id in self._facts:
+                    self._known[fact_id] = set(holders)
+
     def reveal(self, fact_id: str) -> tuple[str, ...]:
         """应用一条事实的揭示，返回本次新增的持有者。
 

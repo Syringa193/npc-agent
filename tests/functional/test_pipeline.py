@@ -2,6 +2,7 @@
 
 
 import asyncio
+import json
 import tempfile
 import unittest
 from dataclasses import replace
@@ -71,6 +72,94 @@ class GatedProvider(CountingProvider):
         self.calls += 1
         await self.gate.wait()
         return LLMResponse(text='{"say": "话", "actions": []}')
+
+
+class RoleAwareProvider(CountingProvider):
+    """按系统提示里的角色名记录实际调用顺序。"""
+
+    def __init__(self) -> None:
+        """初始化调用计数与角色顺序。"""
+        super().__init__()
+        self.roles: list[str] = []
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """记录角色后返回固定台词。"""
+        system = "\n".join(
+            message.content
+            for message in request.messages
+            if message.role == "system"
+        )
+        self.roles.append("Alice" if "Alice" in system else "Bob")
+        return await super().complete(request)
+
+
+class RoleUpdateProvider(CountingProvider):
+    """每次响应都带一个可提交与一个越界角色更新。"""
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """返回带 card/configs 更新的合法信封。"""
+        self.calls += 1
+        return LLMResponse(
+            text=json.dumps(
+                {
+                    "say": "话",
+                    "actions": [],
+                    "role_updates": [
+                        {
+                            "field": "card",
+                            "value": {"data": {"mood": "test"}},
+                        },
+                        {
+                            "field": "configs",
+                            "value": {"private": {"x": 1}},
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        )
+
+
+class TriggerCaptureProvider(CountingProvider):
+    """记录模型实际收到的本轮触发文本。"""
+
+    def __init__(self) -> None:
+        """初始化调用计数与触发记录。"""
+        super().__init__()
+        self.triggers: list[str] = []
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """记录触发后返回固定台词。"""
+        trigger = next(
+            (
+                message.content
+                for message in request.messages
+                if message.role == "system"
+                and message.content.startswith("[本轮触发]")
+            ),
+            "",
+        )
+        self.triggers.append(trigger)
+        return await super().complete(request)
+
+
+class BlockingProvider(CountingProvider):
+    """首次调用阻塞，用于制造忙节点与 pending 合并。"""
+
+    def __init__(self) -> None:
+        """初始化调用计数与同步事件。"""
+        super().__init__()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """第一轮等待放行，后续立即返回。"""
+        self.calls += 1
+        if self.calls == 1:
+            self.started.set()
+            await self.release.wait()
+            return LLMResponse(text='{"say": "第一轮", "actions": []}')
+        return LLMResponse(text='{"say": "合并轮", "actions": []}')
 
 
 class BoundaryTest(unittest.IsolatedAsyncioTestCase):
@@ -268,6 +357,278 @@ class DefaultsTest(unittest.IsolatedAsyncioTestCase):
                 )
             await pipeline.close()
 
+
+
+class DeveloperVerbTest(unittest.IsolatedAsyncioTestCase):
+    """开发者级动词：广播、传播控制、角色变更与说话者来源。"""
+
+    async def _build(
+        self,
+        provider,
+        roles=(("a", "Alice"), ("b", "Bob")),
+        configs: dict | None = None,
+    ):
+        """装配双角色标准会话并登记清理。"""
+        builder = ContextBuilder()
+        for contributor in dialogue_sources("测试世界"):
+            builder.register(contributor)
+        session = build_game_session(
+            adapter=HeadlessGameAdapter(),
+            input_adapter=BroadcastAdapter(lambda event: []),
+            llm_provider=provider,
+            context_builder=builder,
+            record_store=MemoryRecordStore(),
+            preset="standard",
+            max_concurrent_turns=2,
+        )
+        self.addAsyncCleanup(session.stop)
+        for role_id, name in roles:
+            await session.open_role(
+                make_card(role_id, name=name),
+                configs=(configs or {}).get(role_id, {}),
+            )
+        return session
+
+    async def test_announce_broadcasts_without_activation(self):
+        """announce 逐角色记录，默认不开回合，空文本明确拒绝。"""
+        provider = CountingProvider()
+        session = await self._build(provider)
+
+        results = await session.announce(
+            "钟声响了", roles=["a", "b"], activation=Activation.NEVER
+        )
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(result.delivered for result in results))
+        self.assertEqual(provider.calls, 0)
+        for role_id in ("a", "b"):
+            history = session.get_role_history(role_id) or ()
+            self.assertTrue(
+                any(
+                    entry.kind == "world_event"
+                    and entry.payload.get("text") == "钟声响了"
+                    for entry in history
+                )
+            )
+
+        empty = await session.announce("", roles=["a"])
+        self.assertFalse(empty[0].delivered)
+        self.assertEqual(empty[0].reason, "empty_text")
+
+    async def test_announce_controls_reply_audience_and_whisper(self):
+        """broadcast 也能约束收件人回应的受众与匿名，并校验抢占搭配。"""
+        provider = CountingProvider()
+        session = await self._build(provider)
+        await session.connect("a", "b", bidirectional=False)
+        with self.assertRaisesRegex(ValueError, "interrupt"):
+            await session.announce("集合", roles=["a"], interrupt=True)
+
+        results = await session.announce(
+            "集合",
+            roles=["a"],
+            activation=Activation.FORCE,
+            audience=["b"],
+            whisper=True,
+            max_depth=1,
+            speech_activation=Activation.NEVER,
+        )
+        await session.wait_idle()
+        self.assertTrue(results[0].delivered)
+        speech = [
+            entry
+            for entry in (session.get_role_history("b") or ())
+            if entry.kind == "speech"
+        ]
+        self.assertTrue(speech)
+        self.assertIsNone(speech[-1].source_id)
+        self.assertIn("有人", speech[-1].payload["text"])
+
+    async def test_announce_reuses_iterable_audience_for_every_recipient(self):
+        """广播的 audience 生成器只能被消费一次，不能只作用于首个收件人。"""
+        provider = CountingProvider()
+        session = await self._build(
+            provider,
+            roles=(("a", "Alice"), ("b", "Bob"), ("c", "Carol")),
+        )
+        await session.connect("a", "b", bidirectional=False)
+        await session.connect("c", "b", bidirectional=False)
+
+        results = await session.announce(
+            "集合",
+            roles=["a", "c"],
+            activation=Activation.FORCE,
+            audience=(role for role in ["b"]),
+            max_depth=1,
+            speech_activation=Activation.NEVER,
+        )
+        await session.wait_idle()
+        self.assertEqual(provider.calls, 2)
+        self.assertTrue(all(result.delivered for result in results))
+        heard = {
+            entry.source_id
+            for entry in (session.get_role_history("b") or ())
+            if entry.kind == "speech" and entry.source_id in {"a", "c"}
+        }
+        self.assertEqual(heard, {"a", "c"})
+
+    async def test_max_depth_and_speech_activation_control_cascade(self):
+        """max_depth 截断传播，speech_activation 决定听众只听/可回/必回。"""
+        provider = RoleAwareProvider()
+        session = await self._build(provider)
+        await session.connect("a", "b", bidirectional=False)
+
+        await session.ask("a", "第一句", max_depth=0)
+        self.assertEqual(provider.roles, ["Alice"])
+
+        await session.ask(
+            "a", "第二句", max_depth=1,
+            speech_activation=Activation.FORCE,
+        )
+        await session.wait_idle()
+        self.assertEqual(provider.roles, ["Alice", "Alice", "Bob"])
+
+        await session.ask(
+            "a", "第三句", max_depth=1,
+            speech_activation=Activation.NEVER,
+        )
+        await session.wait_idle()
+        self.assertEqual(
+            provider.roles, ["Alice", "Alice", "Bob", "Alice"]
+        )
+        b_speech = [
+            entry
+            for entry in (session.get_role_history("b") or ())
+            if entry.kind == "speech" and entry.source_id == "a"
+        ]
+        self.assertEqual(len(b_speech), 2)
+
+    async def test_changes_include_committed_and_rejected_updates(self):
+        """InteractionResult.changes 同时返回已提交与越界字段。"""
+        provider = RoleUpdateProvider()
+        session = await self._build(provider)
+
+        result = await session.ask("a", "你好", max_depth=0)
+        summary = {
+            (change.field, change.accepted, change.reason)
+            for change in result.changes
+        }
+        self.assertEqual(
+            summary,
+            {
+                ("card", True, ""),
+                ("configs.private", False, "write_policy"),
+            },
+        )
+        self.assertEqual(
+            session.get_role_view("a").card.data, {"mood": "test"}
+        )
+
+    async def test_speech_trigger_has_source_and_whisper_stays_anonymous(self):
+        """可见发言的 trigger 带来源；悄悄话不暴露来源。"""
+        provider = TriggerCaptureProvider()
+        session = await self._build(provider)
+        await session.connect("a", "b", bidirectional=False)
+
+        await session.ask("a", "你好", max_depth=1)
+        await session.wait_idle()
+        speech_triggers = [
+            trigger for trigger in provider.triggers if "话" in trigger
+        ]
+        self.assertTrue(speech_triggers)
+        self.assertTrue(
+            all('"source_id": "a"' in trigger for trigger in speech_triggers)
+        )
+
+        await session.say(
+            "a", "b", "secret-marker",
+            activation=Activation.FORCE,
+            whisper=True,
+            max_depth=0,
+        )
+        secret_triggers = [
+            trigger
+            for trigger in provider.triggers
+            if "secret-marker" in trigger
+        ]
+        self.assertTrue(secret_triggers)
+        self.assertTrue(
+            all("source_id" not in trigger for trigger in secret_triggers)
+        )
+
+    async def test_pending_merge_keeps_minimum_depth(self):
+        """软 pending 合批时取最小传播深度，不能把静默请求放大成公开。"""
+        provider = BlockingProvider()
+        session = await self._build(
+            provider,
+            configs={"a": {"context": {"max_refresh_rounds": 0}}},
+        )
+        await session.connect("a", "b", bidirectional=False)
+
+        first = asyncio.create_task(
+            session.ask("a", "第一轮", max_depth=0)
+        )
+        await asyncio.wait_for(provider.started.wait(), 1.0)
+        second = asyncio.create_task(
+            session.notify("a", "第二条", max_depth=0)
+        )
+        third = asyncio.create_task(
+            session.notify("a", "第三条", max_depth=8)
+        )
+        await asyncio.sleep(0.05)
+        provider.release.set()
+        await asyncio.wait_for(first, 2.0)
+        await asyncio.wait_for(second, 2.0)
+        await asyncio.wait_for(third, 2.0)
+        await session.wait_idle()
+
+        self.assertEqual(provider.calls, 2)
+        b_speech = [
+            entry
+            for entry in (session.get_role_history("b") or ())
+            if entry.kind == "speech"
+        ]
+        self.assertEqual(b_speech, [])
+
+    async def test_pending_merge_prefers_never_activation(self):
+        """合批里任一方要求 NEVER 时，听众只记录、不因另一条 FORCE 而开工。"""
+        provider = BlockingProvider()
+        session = await self._build(
+            provider,
+            configs={"a": {"context": {"max_refresh_rounds": 0}}},
+        )
+        await session.connect("a", "b", bidirectional=False)
+
+        first = asyncio.create_task(
+            session.ask("a", "第一轮", max_depth=0)
+        )
+        await asyncio.wait_for(provider.started.wait(), 1.0)
+        second = asyncio.create_task(
+            session.notify(
+                "a", "只听",
+                max_depth=8,
+                speech_activation=Activation.NEVER,
+            )
+        )
+        third = asyncio.create_task(
+            session.notify(
+                "a", "必须回",
+                max_depth=8,
+                speech_activation=Activation.FORCE,
+            )
+        )
+        await asyncio.sleep(0.05)
+        provider.release.set()
+        await asyncio.wait_for(first, 2.0)
+        await asyncio.wait_for(second, 2.0)
+        await asyncio.wait_for(third, 2.0)
+        await session.wait_idle()
+
+        self.assertEqual(provider.calls, 2)
+        b_speech = [
+            entry
+            for entry in (session.get_role_history("b") or ())
+            if entry.kind == "speech" and entry.source_id == "a"
+        ]
+        self.assertEqual(len(b_speech), 1)
 
 
 class GameSessionTest(unittest.IsolatedAsyncioTestCase):

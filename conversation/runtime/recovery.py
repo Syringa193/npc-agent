@@ -281,6 +281,9 @@ def fold_restart_intents(
                         data.get("observation_seq")
                     ),
                     "required": _required(data),
+                    "restart_attempts": _non_negative_int(
+                        data.get("restart_attempts")
+                    ),
                 }
         elif record.kind in {"turn_ticket", "turn_started"}:
             intent = intents.get(role_id)
@@ -479,6 +482,10 @@ def restart_turn_from_intent(
     role_id = data.get("role_id")
     if trigger is None or not isinstance(role_id, str) or not role_id:
         return None
+    attempts = _non_negative_int(data.get("restart_attempts"))
+    meta = dict(data.get("meta") or {})
+    if attempts:
+        meta["restart_attempts"] = attempts
     return IncompleteTurn(
         role_id=role_id,
         turn_id=str(data.get("turn_id", "")),
@@ -486,6 +493,8 @@ def restart_turn_from_intent(
         trigger=trigger,
         observation_seq=_non_negative_int(data.get("observation_seq")),
         required=_required(data),
+        restart_attempts=attempts,
+        ticket_meta=meta,
     )
 
 
@@ -520,6 +529,7 @@ def incomplete_turns(
                     steps_committed=_non_negative_int(
                         data.get("steps_committed")
                     ),
+                    restart_attempts=_restart_attempts(data.get("meta")),
                     ticket_meta=dict(data.get("meta") or {}),
                 )
             )
@@ -535,6 +545,7 @@ def incomplete_turns(
                         data.get("observation_seq")
                     ),
                     required=_required(data),
+                    restart_attempts=_restart_attempts(data.get("meta")),
                     ticket_meta=dict(data.get("meta") or {}),
                 )
             )
@@ -689,6 +700,13 @@ def _decode_activation(data: dict[str, Any]) -> tuple[Activation, bool]:
 def _required(data: dict[str, Any]) -> bool:
     """读取必跑标记；缺失或非布尔值按 False。"""
     return data.get("required") is True
+
+
+def _restart_attempts(meta: Any) -> int:
+    """读取重开票 meta 中已经消费过的重开次数。"""
+    if not isinstance(meta, dict):
+        return 0
+    return _non_negative_int(meta.get("restart_attempts"))
 
 
 __all__ = [
