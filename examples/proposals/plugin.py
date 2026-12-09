@@ -7,17 +7,27 @@ RolePatch；自定义 router 必须保留该字段，否则提议不会被提交
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 from typing import Any, Protocol
 
 from conversation.role.types import (
-    ModelResponse,
+    ParsedResponse,
     RoleHookContext,
+    RoleWritePolicy,
     TurnStarted,
 )
 
 from .buffer import ProposalBuffer
 from .tool import ProposalTool, make_role_update_tool
+
+log = logging.getLogger(__name__)
+
+# 提议来自模型工具：默认只允许卡 data 与非受保护配置，不能借 plugin writer
+# 写入 persona/secrets/context/tool/plugin。
+DEFAULT_PROPOSAL_WRITE_POLICY = RoleWritePolicy(
+    model=frozenset({"card.data", "configs"})
+)
 
 
 class ProposalHost(Protocol):
@@ -41,12 +51,14 @@ class ProposalPlugin:
         tools: Iterable[ProposalTool] | None = None,
         *,
         max_per_turn: int = 8,
+        write_policy: RoleWritePolicy | None = None,
     ) -> None:
         """创建缓冲与工具表，但尚未注册到宿主。"""
         self._buffer = ProposalBuffer(max_per_turn)
         self._tools = tuple(
             tools if tools is not None else (make_role_update_tool(),)
         )
+        self._write_policy = write_policy or DEFAULT_PROPOSAL_WRITE_POLICY
         self._api = host.make_api()
         self._hooks = host.make_role_hooks_api()
         self._installed = False
@@ -84,8 +96,8 @@ class ProposalPlugin:
         self._installed = False
 
     def _after_parse(
-        self, context: RoleHookContext, response: ModelResponse
-    ) -> ModelResponse:
+        self, context: RoleHookContext, response: ParsedResponse
+    ) -> ParsedResponse:
         """最终响应没有工具调用时，把 pending 提议并入 role_updates。"""
         if response.tool_calls:
             return response
@@ -95,7 +107,14 @@ class ProposalPlugin:
         updates = [
             update for patch in patches for update in patch.updates
         ]
-        response.role_updates = updates + list(response.role_updates)
+        accepted, rejected = self._write_policy.filter_model_updates(updates)
+        if rejected:
+            log.warning(
+                "提议更新被写入策略拒绝（role=%s）: %s",
+                context.role_id,
+                ", ".join(rejected),
+            )
+        response.role_updates = accepted + list(response.role_updates)
         return response
 
     def _on_turn_started(self, event: TurnStarted) -> None:

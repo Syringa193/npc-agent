@@ -74,10 +74,27 @@ class SkillRuntime:
         self._pinned.clear()
 
     def active(self, role_id: str) -> tuple[SkillMeta, ...]:
-        """返回当前已激活技能的排序元数据。"""
+        """返回当前已激活技能的排序元数据。
+
+        目录重载后消失的技能名会被清理，不能继续占用 max_active 名额。
+        """
         names = set(self._pinned.get(role_id, set()))
         names.update(self._active.get(role_id, set()))
-        return self._catalog.metadata(names)
+        valid = {
+            name for name in names if self._catalog.get(name) is not None
+        }
+        if valid != names:
+            for bucket in (
+                self._active.get(role_id),
+                self._pinned.get(role_id),
+            ):
+                if bucket is not None:
+                    bucket.intersection_update(valid)
+            if not self._active.get(role_id):
+                self._active.pop(role_id, None)
+            if not self._pinned.get(role_id):
+                self._pinned.pop(role_id, None)
+        return self._catalog.metadata(valid)
 
     def active_names(self, role_id: str) -> tuple[str, ...]:
         """返回当前已激活技能名。"""

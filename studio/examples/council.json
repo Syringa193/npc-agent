@@ -1,0 +1,122 @@
+{
+  "name": "灰烬议会",
+  "mode": "game",
+  "profile": "reactive",
+  "description": "三方议会：广播、多目标剧本台词、匿名提问与逐轮取证。",
+  "provider": {
+    "kind": "scripted",
+    "responses": [
+      "我在铁匠铺，整晚都在修风箱。",
+      "我在旅店结账，账本可以作证。"
+    ]
+  },
+  "lore": "北境的钟楼已经燃烧了三天，议会必须在黎明前给出结论。",
+  "state": {"round": 1, "time": "深夜", "location": "钟楼大厅"},
+  "role_views": {
+    "elder": {"round": 1, "time": "深夜", "location": "钟楼大厅"},
+    "smith": {"round": 1, "time": "深夜", "location": "钟楼大厅"},
+    "envoy": {"round": 1, "time": "深夜", "location": "钟楼大厅"}
+  },
+  "roles": [
+    {
+      "id": "elder",
+      "name": "议长艾尔",
+      "persona": "沉稳、多疑，习惯用问题逼出证词。",
+      "goals": ["在黎明前查明纵火者"],
+      "context": {"history_window": 24}
+    },
+    {
+      "id": "smith",
+      "name": "铁匠罗恩",
+      "persona": "直率、务实，讨厌被怀疑。",
+      "goals": ["证明自己的清白"],
+      "context": {"history_window": 24}
+    },
+    {
+      "id": "envoy",
+      "name": "使节维恩",
+      "persona": "礼貌、谨慎，措辞从不留下把柄。",
+      "goals": ["避免议会把责任推给外邦"],
+      "context": {"history_window": 24}
+    }
+  ],
+  "channels": [
+    {"source": "elder", "target": "smith", "can_activate": true},
+    {"source": "smith", "target": "elder", "can_activate": true},
+    {"source": "elder", "target": "envoy", "can_activate": true},
+    {"source": "envoy", "target": "elder", "can_activate": true},
+    {"source": "smith", "target": "envoy", "can_activate": true},
+    {"source": "envoy", "target": "smith", "can_activate": true}
+  ],
+  "facts": [
+    {
+      "id": "night_watch",
+      "text": "巡夜记录显示钟楼的火是从内部烧起的。",
+      "known_by": ["elder"],
+      "tags": ["evidence"]
+    },
+    {
+      "id": "ledger",
+      "text": "旅店账本记录使节在火起前离开大厅。",
+      "known_by": ["envoy"],
+      "tags": ["evidence"]
+    }
+  ],
+  "scenes": [
+    {
+      "id": "hearing",
+      "name": "深夜听证",
+      "description": "议长在钟楼大厅询问铁匠与使节。",
+      "participants": ["elder", "smith", "envoy"],
+      "event": {"kind": "scene", "salience": 0.7, "max_depth": 0},
+      "reveals": ["night_watch"]
+    }
+  ],
+  "script": [
+    {
+      "verb": "announce",
+      "target": "all",
+      "text": "钟楼的火熄灭了，议会开始。",
+      "activation": "never"
+    },
+    {
+      "verb": "say",
+      "speaker": "elder",
+      "targets": ["smith", "envoy"],
+      "text": "谁昨晚最后一个离开钟楼？",
+      "whisper": true,
+      "activation": "never",
+      "max_depth": 0
+    },
+    {
+      "verb": "ask",
+      "target": "smith",
+      "text": "你昨晚在哪？",
+      "max_depth": 0
+    },
+    {
+      "verb": "say",
+      "speaker": "smith",
+      "targets": ["envoy"],
+      "text": "我看见铁匠铺的灯亮到很晚。",
+      "activation": "never",
+      "max_depth": 0
+    },
+    {
+      "verb": "ask",
+      "target": "envoy",
+      "text": "你怎么解释？",
+      "max_depth": 0
+    },
+    {
+      "verb": "tell",
+      "target": "elder",
+      "text": "史密斯的证词与巡夜记录一致。"
+    },
+    {
+      "verb": "announce",
+      "target": "all",
+      "text": "议会决定天亮后再查。"
+    }
+  ]
+}

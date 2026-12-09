@@ -7,20 +7,133 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from conversation.role.protocols import ProviderProtocol, StoreProtocol
+from conversation.role.context.builder import ContextBuilder
+from conversation.role.context.sources import (
+    DialogueHistory,
+    GameViewContributor,
+    RoleGoals,
+    RolePersona,
+    RoleStateContributor,
+    WorldLore,
+    dialogue_sources,
+)
+from conversation.role.protocols import (
+    ContextContributor,
+    ContextRolePort,
+    ProviderProtocol,
+    StoreProtocol,
+)
+from conversation.role.types import (
+    Message,
+    RoleCard,
+    StabilityTier,
+    TrustLevel,
+)
 from inbound.adapters import BroadcastAdapter
 from pipeline import GameSession, build_game_session
 from pipeline.channels import ChannelPlan, apply_channel_plan
-from studio.context import build_context_builder
 from studio.game import StudioAdapter
 from studio.ledger import FactLedger
 from studio.profiles import ProfileDefinition
 from studio.project import StudioProject
 from studio.providers import build_provider, build_usage_pricer
+
+
+_SPEECH_INSTRUCTIONS = """你是互动叙事或游戏中的角色。根据角色卡、已知事实、对话历史和当前输入，
+保持角色一致，用自然语言回应。你不是旁白，不要替玩家做决定。
+只输出一个 JSON 对象，格式：{"say":"角色说的话","actions":[],"effects":[],"tools":[]}。
+say 可以是字符串或 null；选择沉默时使用 null。actions、effects、tools 始终为空数组。
+当输入以"[本轮触发]"开头时，你可以回应，也可以保持沉默。"""
+
+
+class StudioInstructions:
+    """纯说话模板使用的系统指令来源。"""
+
+    source = "system_instructions"
+    tier = StabilityTier.STATIC
+    trust = TrustLevel.SYSTEM
+    order = 0
+
+    def __init__(self, mode: str) -> None:
+        """保存项目模式，用于调整叙述边界。"""
+        self._mode = mode
+
+    def render(
+        self,
+        role: ContextRolePort,
+        trigger: dict[str, Any],
+    ) -> list[Message]:
+        """渲染纯文本角色的系统指令。"""
+        suffix = (
+            "当前项目是互动叙事，请聚焦人物对话与情节反馈。"
+            if self._mode == "narrative"
+            else ""
+        )
+        return [Message("system", _SPEECH_INSTRUCTIONS + suffix)]
+
+
+class KnowledgeContributor:
+    """只注入事实台账中该角色已经知道的信息。"""
+
+    source = "known_facts"
+    tier = StabilityTier.VOLATILE
+    trust = TrustLevel.GAME
+    order = 10
+
+    def __init__(self, ledger: FactLedger) -> None:
+        """绑定运行时知识台账。"""
+        self._ledger = ledger
+
+    def render(
+        self,
+        role: ContextRolePort,
+        trigger: dict[str, Any],
+    ) -> list[Message]:
+        """渲染当前角色已知事实；未揭示内容不会出现。"""
+        lines = [
+            f"- {fact.text}"
+            for fact in self._ledger.facts()
+            if self._ledger.knows(role.id, fact.id)
+        ]
+        if not lines:
+            return []
+        return [Message("system", "[你已经知道的信息]\n" + "\n".join(lines))]
+
+
+def build_context_builder(
+    project: StudioProject,
+    profile: ProfileDefinition,
+    ledger: FactLedger,
+) -> ContextBuilder:
+    """按策略模板装配全局上下文来源。"""
+    builder = ContextBuilder()
+    if profile.speech_only:
+        contributors: list[ContextContributor] = [
+            StudioInstructions(project.mode)
+        ]
+        if project.lore:
+            contributors.append(WorldLore(project.lore))
+        contributors.extend(
+            [
+                RolePersona(),
+                RoleGoals(),
+                KnowledgeContributor(ledger),
+                DialogueHistory(),
+                GameViewContributor(),
+            ]
+        )
+    else:
+        contributors = list(dialogue_sources(project.lore))
+        contributors.append(KnowledgeContributor(ledger))
+    contributors.append(RoleStateContributor())
+    for contributor in contributors:
+        builder.register(contributor)
+    return builder
 
 
 @dataclass(frozen=True)
@@ -81,6 +194,7 @@ async def build_assembly(
         skills = _install_skills(project, session, base_dir=base_dir)
         for role in project.roles:
             await session.open_role(role.to_card(), **role.to_config())
+            _reconcile_project_role(session, role)
     except Exception:
         try:
             if skills is not None:
@@ -94,6 +208,30 @@ async def build_assembly(
         provider=provider,
         skills=skills,
     )
+
+
+def _reconcile_project_role(session: GameSession, role: Any) -> None:
+    """以项目为权威校正记录重放出的角色内容与项目配置。
+
+    未保存的 Studio 编辑只活在记录流里；重启后项目文件仍是唯一声明来源，
+    实时角色必须与项目一致，避免 UI 与活角色各显示一版。
+    """
+    view = session.get_role_view(role.id)
+    if view is None:
+        return
+    card = role.to_card()
+    updates: dict[str, Any] = {}
+    for field in RoleCard.CONTENT_FIELDS:
+        if getattr(view.card, field) != getattr(card, field):
+            updates[field] = copy.deepcopy(getattr(card, field))
+    config_updates: dict[str, Any] = {}
+    for key, value in role.to_config()["configs"].items():
+        if view.configs.get(key) != value:
+            config_updates[key] = copy.deepcopy(value)
+    if config_updates:
+        updates["configs"] = config_updates
+    if updates:
+        session.update_role_card(role.id, updates)
 
 
 def _install_skills(

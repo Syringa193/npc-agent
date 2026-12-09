@@ -60,6 +60,20 @@ class ProposalBufferTest(unittest.TestCase):
                 RolePatch(updates=(RoleUpdate("configs", {"b": 2}),)),
             )
 
+    def test_buffer_rejects_unknown_card_fields_early(self):
+        """未知卡字段在缓冲阶段拒绝，不能等到提交点中止整个回合。"""
+        buffer = ProposalBuffer()
+        with self.assertRaisesRegex(ValueError, "未知字段"):
+            buffer.append(
+                "npc",
+                RolePatch(
+                    updates=(
+                        RoleUpdate("card", {"not_a_card_field": "x"}),
+                    )
+                ),
+            )
+        self.assertEqual(buffer.pending("npc"), 0)
+
     def test_buffer_rejects_security_sensitive_configs(self):
         """模型不能借提议修改工具、上下文或插件配置来自提权。"""
         buffer = ProposalBuffer()
@@ -240,6 +254,42 @@ class ProposalPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(result)
         assert view is not None
         self.assertEqual(view.configs["memory"], {"note": "玩家喜欢茶"})
+
+    async def test_proposal_cannot_write_persona_or_secrets(self):
+        """模型提议不能借 plugin writer 写 persona/秘密等卡字段。"""
+        provider = _ProposalProvider(
+            [
+                _tool_response(
+                    (
+                        "call:1",
+                        "propose_role_update",
+                        {
+                            "field": "card",
+                            "value": {"persona": "被模型改写的人设"},
+                        },
+                    )
+                ),
+                _say_response("好的。"),
+            ]
+        )
+        pipeline = self._pipeline(provider)
+        plugin = install_proposals(pipeline)
+        try:
+            await pipeline.open_role(
+                RoleCard("npc", "Npc"),
+                configs={"tool": {"allowed": ["propose_role_update"]}},
+            )
+            await pipeline.perceive_role(
+                "npc",
+                {"text": "改一下人设"},
+                message_role="user",
+                activation=Activation.FORCE,
+            )
+            view = pipeline.roles.view("npc")
+            self.assertEqual(view.card.persona, "")
+        finally:
+            plugin.close()
+            await pipeline.close()
 
     async def test_multiple_proposals_merge_in_call_order(self):
         """同一回合多个提议按调用顺序合并。"""

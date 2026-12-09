@@ -1,0 +1,121 @@
+{
+  "name": "灰石镇失踪案",
+  "mode": "game",
+  "profile": "reactive",
+  "description": "三幕调查故事：环境广播、定向剧本台词、受控传播与模型角色状态变化。",
+  "provider": {
+    "kind": "scripted",
+    "responses": [
+      "鞋在磨坊后门……他真的出事了。",
+      "米拉亲眼看到的？那我去磨坊后门查。",
+      "孩子最后出现在磨坊后门，我这就去告诉布兰。",
+      "知道了，我这就去。",
+      "{\"say\":\"……好吧，药是假的，我只想赚够路费。\",\"actions\":[],\"role_updates\":[{\"field\":\"card\",\"value\":{\"data\":{\"mood\":\"guilty\"}}}]}"
+    ]
+  },
+  "lore": "灰石镇靠磨坊和旅店活着。黄昏后，镇上的钟声会传得很远。",
+  "state": {"act": 1, "time": "黄昏", "location": "灰石镇广场"},
+  "role_views": {
+    "mira": {"act": 1, "time": "黄昏", "location": "旅店门口"},
+    "bran": {"act": 1, "time": "黄昏", "location": "广场"},
+    "oren": {"act": 1, "time": "黄昏", "location": "镇口"}
+  },
+  "roles": [
+    {
+      "id": "mira",
+      "name": "米拉",
+      "persona": "务实、护短，把旅店当成最后的安全感。",
+      "goals": ["守住旅店", "找到失踪的孩子"],
+      "context": {"history_window": 20}
+    },
+    {
+      "id": "bran",
+      "name": "布兰",
+      "persona": "谨慎、守规矩的镇卫，只相信亲眼所见。",
+      "goals": ["维持镇上的秩序"],
+      "context": {"history_window": 20}
+    },
+    {
+      "id": "oren",
+      "name": "奥伦",
+      "persona": "圆滑、怕事的外地商人，总想尽快离开。",
+      "goals": ["在天黑前离开灰石镇"],
+      "context": {"history_window": 20}
+    }
+  ],
+  "channels": [
+    {"source": "mira", "target": "bran", "can_activate": true},
+    {"source": "bran", "target": "mira", "can_activate": true},
+    {"source": "bran", "target": "oren", "can_activate": true}
+  ],
+  "facts": [
+    {
+      "id": "small_shoe",
+      "text": "磨坊后门有一只孩子的小鞋。",
+      "known_by": ["mira"],
+      "tags": ["evidence"]
+    },
+    {
+      "id": "fake_medicine",
+      "text": "奥伦箱子里的药只是普通草药。",
+      "known_by": ["oren"],
+      "tags": ["secret"]
+    }
+  ],
+  "scenes": [
+    {
+      "id": "opening",
+      "name": "黄昏的失踪",
+      "description": "铁匠的孩子在磨坊附近失踪，米拉和布兰在广场碰头。",
+      "participants": ["mira", "bran"],
+      "event": {"kind": "scene", "salience": 0.8, "max_depth": 0},
+      "reveals": ["small_shoe"]
+    }
+  ],
+  "script": [
+    {
+      "verb": "announce",
+      "target": "all",
+      "text": "黄昏时，铁匠的孩子托马斯在磨坊附近失踪了。",
+      "activation": "never"
+    },
+    {
+      "verb": "ask",
+      "target": "mira",
+      "text": "你最后一次见到托马斯是什么时候？",
+      "max_depth": 0
+    },
+    {
+      "verb": "say",
+      "speaker": "mira",
+      "targets": ["bran"],
+      "text": "托马斯最后出现在磨坊后门。",
+      "activation": "force",
+      "max_depth": 0
+    },
+    {
+      "verb": "speak",
+      "target": "mira",
+      "note": "把孩子最后出现在磨坊后门的事告诉布兰。",
+      "audience": ["bran"],
+      "max_depth": 1,
+      "speech_activation": "force"
+    },
+    {
+      "verb": "ask",
+      "target": "oren",
+      "text": "你箱子里的药是什么？",
+      "max_depth": 0
+    },
+    {
+      "verb": "tell",
+      "target": "oren",
+      "text": "有人看见你昨晚去过磨坊。"
+    },
+    {
+      "verb": "announce",
+      "target": "all",
+      "text": "深夜，磨坊传来一声钟响。"
+    }
+  ]
+}

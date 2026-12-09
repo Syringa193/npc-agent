@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from conversation.role.types import (
     AssembledContext,
     LLMRequestOptions,
-    ModelResponse,
+    ParsedResponse,
     RoleHookContext,
     ToolCallContext,
     ToolExchange,
@@ -117,14 +117,14 @@ class RoleHooks:
         return self._bus.on_transform("after_parse", self._adapt_transform(fn))
 
     async def after_parse(
-        self, context: RoleHookContext, response: "ModelResponse"
-    ) -> "ModelResponse":
+        self, context: RoleHookContext, response: "ParsedResponse"
+    ) -> "ParsedResponse":
         """依次执行响应变换。"""
         _, response = await self._bus.transform(
             "after_parse", (context, response)
         )
-        if not isinstance(response, ModelResponse):
-            raise TypeError("after_parse 必须返回 ModelResponse")
+        if not isinstance(response, ParsedResponse):
+            raise TypeError("after_parse 必须返回 ParsedResponse")
         return response
 
     # -- 工具 -------------------------------------------------------------

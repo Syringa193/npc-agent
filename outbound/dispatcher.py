@@ -15,7 +15,7 @@ from conversation.role.protocols import StoreProtocol
 from conversation.turn_events import ActionExecuted, ActionRejected
 from conversation.types import ActionDispatchError, EventStream, GameResponse
 from interfaces import ActionContext, BoundaryHooks
-from outbound.output_port import GameOutputPort
+from outbound.output_port import ActionResult, GameOutputPort
 
 log = logging.getLogger(__name__)
 
@@ -127,8 +127,9 @@ class ActionDispatcher:
         allowed = self._stream_gate.get(key)
         action = Say(text)
         if allowed is None:
+            stream_action_id = f"{turn_id}:stream" if turn_id else ""
             allowed = await self._boundary.before_action_dispatch(
-                ActionContext(role_id, action)
+                ActionContext(role_id, action, stream_action_id)
             )
             self._stream_gate[key] = allowed
             if not allowed:
@@ -147,6 +148,9 @@ class ActionDispatcher:
             outcome = await stream(role_id, text, turn_id)
         except Exception:
             log.exception("[%s] 流式台词交付失败", role_id)
+            return False
+        if not isinstance(outcome, ActionResult):
+            log.error("[%s] 流式台词端口必须返回 ActionResult", role_id)
             return False
         if outcome.ok:
             return True
@@ -218,6 +222,8 @@ class ActionDispatcher:
                     outcome = await stream_say(role_id, action.text, turn_id)
                 else:
                     outcome = await self._game_output.execute(role_id, action)
+                if not isinstance(outcome, ActionResult):
+                    raise TypeError("游戏输出端口必须返回 ActionResult")
             except Exception as exc:
                 self._record_action(
                     role_id,

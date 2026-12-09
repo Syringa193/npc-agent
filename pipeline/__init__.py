@@ -11,7 +11,7 @@ from .core import Pipeline
 from .loader import LoadedPlugin, PluginLoader, PluginManifest
 from .presets import PresetStack, install_preset
 from .recovery import ActionRecoveryCoordinator, ActionRecoveryResult
-from .session import GameSession
+from .session import GameSession, InteractionResult, RoleChange
 
 __all__ = [
     "ActionRecoveryCoordinator",
@@ -21,11 +21,13 @@ __all__ = [
     "GameAdapter",
     "GameSession",
     "GameStatePort",
+    "InteractionResult",
     "LoadedPlugin",
     "Pipeline",
     "PluginLoader",
     "PluginManifest",
     "PresetStack",
+    "RoleChange",
     "apply_channel_plan",
     "build_game_session",
     "install_preset",

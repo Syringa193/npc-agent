@@ -107,11 +107,12 @@ class LorebookPlugin:
         return self
 
     def close(self) -> None:
-        """撤销上下文来源、工具、事件订阅与索引分片。"""
+        """撤销上下文来源、工具、事件订阅与 BM25 索引分片。"""
         if self._unregister is not None:
             self._unregister()
             self._unregister = None
         self._api.close()
+        self._index.clear()
         self._installed = False
 
 

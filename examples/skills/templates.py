@@ -38,11 +38,14 @@ class PromptTemplate:
 class TemplateCatalog:
     """扫描一个目录下的 Markdown 模板，提供命令式展开。"""
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(
+        self, root: str | Path, *, max_template_bytes: int = 256 * 1024
+    ) -> None:
         """解析模板目录并立即扫描其中的 .md 直接子文件。"""
         self._root = Path(root).expanduser().resolve()
         if not self._root.is_dir():
             raise ValueError(f"模板目录不存在: {self._root}")
+        self._max_template_bytes = max(1, int(max_template_bytes))
         self._templates: dict[str, PromptTemplate] = {}
         self.reload()
 
@@ -81,10 +84,19 @@ class TemplateCatalog:
         return expand_template(template.body, args)
 
     def _load(self, path: Path) -> PromptTemplate | None:
-        """读取并解析单个模板文件。"""
+        """校验路径与大小后读取并解析单个模板文件。"""
         try:
-            text = path.read_text(encoding="utf-8")
+            resolved = path.resolve()
+            if not resolved.is_relative_to(self._root):
+                return None
+            raw = resolved.read_bytes()
         except OSError:
+            return None
+        if len(raw) > self._max_template_bytes:
+            return None
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
             return None
         metadata, body = parse_frontmatter(text)
         body = body.strip()
@@ -101,7 +113,7 @@ class TemplateCatalog:
             description=description,
             argument_hint=str(metadata.get("argument-hint") or "").strip(),
             body=body,
-            path=path.resolve(),
+            path=resolved,
         )
 
 

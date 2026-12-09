@@ -19,7 +19,7 @@ from conversation.role.types import (
     is_assistant_speech,
     to_jsonable,
 )
-from conversation.turn_events import HistoryCommitted, ResponseParsed
+from conversation.turn_events import RolePatchCommitted, ResponseParsed
 from conversation.types import EventStream
 
 from .meeting_scope import MeetingScope, MeetingSessions
@@ -39,7 +39,7 @@ def action_data(action: Any) -> dict:
 
 def build_act(
     scope: MeetingScope,
-    event: HistoryCommitted,
+    event: RolePatchCommitted,
     actions: tuple[dict[str, Any], ...],
 ) -> MeetingAct:
     """把一次已提交回合投影为当前话轮的 MeetingAct。
@@ -121,7 +121,7 @@ class MeetingRecorder:
         self._events = events
         self._unsubscribers = [
             events.on_event(ResponseParsed, self._on_response_parsed),
-            events.on_event(HistoryCommitted, self._on_history_committed),
+            events.on_event(RolePatchCommitted, self._on_role_patch_committed),
         ]
 
     def close(self) -> None:
@@ -143,7 +143,7 @@ class MeetingRecorder:
         scope.current_has_tools = bool(event.has_tools)
         scope.current_tools_step = event.step_index
 
-    async def _on_history_committed(self, event: HistoryCommitted) -> None:
+    async def _on_role_patch_committed(self, event: RolePatchCommitted) -> None:
         """把当前话轮的提交结果投影为 Act，落记录并发布深拷贝事件。
 
         token、speaker 与 open 状态必须同时匹配，避免迟到提交写入新话轮；
@@ -173,6 +173,13 @@ class MeetingRecorder:
             await self._events.emit(MeetingActCommitted(copy.deepcopy(act)))
 
     # -- 权威记录点 --------------------------------------------------------
+    def _record(self, kind: str, data: dict[str, Any]) -> None:
+        """尽力落一条会议记录；失败只记日志，不阻断会议。"""
+        try:
+            self._records.append(kind, to_jsonable(data))
+        except Exception:
+            log.exception("会议记录失败: %s", kind)
+
     def record_opened(self, scope: MeetingScope) -> None:
         """记录会议创建与初始成员、限制。"""
         self._record(
@@ -267,12 +274,13 @@ class MeetingRecorder:
         closed.discard("")
         return sorted(opened - closed)
 
-    def _record(self, kind: str, data: dict[str, Any]) -> None:
-        """尽力落一条会议记录；失败只记日志，不阻断会议。"""
-        try:
-            self._records.append(kind, to_jsonable(data))
-        except Exception:
-            log.exception("会议记录失败: %s", kind)
+    def has_opened(self, meeting_id: str) -> bool:
+        """记录流中是否已存在该会议 id；用于拒绝跨重启复用。"""
+        return any(
+            isinstance(record.data, dict)
+            and record.data.get("meeting_id") == meeting_id
+            for record in self._records.read(kind="meeting_opened")
+        )
 
     # -- 投影读取与重放 ----------------------------------------------------
     def records(self, meeting_id: str) -> list[Record]:
@@ -383,7 +391,7 @@ def _act_from_data(data: dict[str, Any]) -> MeetingAct:
         say=data.get("say"),
         audience=tuple(data.get("audience", ())),
         visible_to=tuple(data.get("visible_to", ())),
-        actions=tuple(data.get("actions", ())),
+        actions=copy.deepcopy(tuple(data.get("actions", ()))),
         step_index=int(data.get("step_index", 0)),
     )
 

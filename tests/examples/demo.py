@@ -57,7 +57,7 @@ from conversation.role.types import ToolCompleted, ToolResult
 from conversation.types import Activation
 from conversation.turn_events import (
     InboundEventDropped,
-    TurnAdmitted,
+    ActivationDecided,
 )
 
 
@@ -218,9 +218,9 @@ async def main() -> None:
     game = TextGame({card.id: card.name for card in cards}, world.get("initial_state"))
     role_names = {card.id: card.name for card in cards}
 
-    async def on_admitted(event: TurnAdmitted) -> None:
+    async def on_admitted(event: ActivationDecided) -> None:
         """打印触发准入结果。"""
-        mark = "✓" if event.admitted else "×"
+        mark = "✓" if event.activated else "×"
         print(
             f"  [激活 {mark}] "
             f"{role_names.get(event.role_id, event.role_id)}: {event.reason}"
@@ -292,7 +292,7 @@ async def main() -> None:
     )
     await apply_channel_plan(session, channels)
     events = session.events
-    events.on_event(TurnAdmitted, on_admitted)
+    events.on_event(ActivationDecided, on_admitted)
     events.on_event(InboundEventDropped, on_dropped)
     events.on_event(ToolCompleted, on_tool)
 

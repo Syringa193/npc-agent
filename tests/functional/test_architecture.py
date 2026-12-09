@@ -6,9 +6,10 @@ conversation 与适配器共用归 conversation），由上层反向引用。适
 conversation / role 的合同模块以构造和读取数据，但不能 import 实现模块
 （runtime/role 实现/plugins 等）——读写入口仍是 facade。role 不得 import
 conversation 其他模块；conversation 不得 import 适配器或 pipeline。
-执行机制收在 conversation/runtime/ 包，护栏用包前缀守护；extension 可用 graph
-作用域但不得依赖 graph 通信实现或反向被核心依赖；TYPE_CHECKING 下的纯类型导入
-不构成运行时依赖。tests/ 是开发者测试套件，不在本护栏范围内。
+执行机制收在 conversation/runtime/ 包，护栏用包前缀守护；meeting 与 runtime 齐平，
+可用 runtime/scheduler 与 graph 作用域但不得依赖 graph 通信实现，其他核心代码
+不得反向依赖 meeting。TYPE_CHECKING 下的纯类型导入不构成运行时依赖。tests/ 是
+开发者测试套件，不在本护栏范围内。
 """
 
 import ast
@@ -37,14 +38,32 @@ _CONTRACT_FILES = frozenset(
 # 执行机制包：门面、节点外壳、回合执行、输出、视图。
 _RUNTIME_PACKAGE = "conversation.runtime"
 
-# 复杂扩展包：只可依赖合同模块、runtime/scheduler 基类、图作用域与 role 只读类型。
-_EXTENSION_PACKAGE = "conversation.extension"
+# 主体会话包：与 runtime 齐平，只可依赖合同模块、runtime/scheduler 与图作用域。
+_MEETING_PACKAGE = "conversation.meeting"
 _SCHEDULER_PACKAGE = "conversation.scheduler"
 _GRAPH_SCOPE_PACKAGE = "conversation.graph.subgraph"
 
 
+def _relative_module(path: Path, node: ast.ImportFrom) -> str | None:
+    """把相对导入还原成绝对模块名；越界或无法解析时返回 None。"""
+    container = list(path.relative_to(ROOT).with_suffix("").parts[:-1])
+    depth = node.level - 1
+    if depth > len(container):
+        return None
+    if depth:
+        container = container[:-depth]
+    if not container:
+        return None
+    base = ".".join(container)
+    return f"{base}.{node.module}" if node.module else base
+
+
 def _imports(path: Path, include_type_checking: bool = False) -> list[str]:
-    """产出文件里的绝对导入模块名；默认跳过 TYPE_CHECKING 块。"""
+    """产出文件里的绝对导入模块名；默认跳过 TYPE_CHECKING 块。
+
+    相对导入按文件所在包还原为绝对模块名，避免用 `from ..runtime import X`
+    绕过按绝对模块名匹配的边界护栏。
+    """
     tree = ast.parse(path.read_text(encoding="utf-8"))
     found: list[str] = []
 
@@ -62,9 +81,21 @@ def _imports(path: Path, include_type_checking: bool = False) -> list[str]:
             for child in node.orelse:
                 walk(child, in_type_checking)
             return
-        if isinstance(node, ast.ImportFrom) and node.module:
+        if isinstance(node, ast.ImportFrom):
             if include_type_checking or not in_type_checking:
-                found.append(node.module)
+                module = (
+                    _relative_module(path, node)
+                    if node.level
+                    else node.module
+                )
+                if module:
+                    found.append(module)
+                    if node.level and node.module is None:
+                        found.extend(
+                            f"{module}.{alias.name}"
+                            for alias in node.names
+                            if alias.name != "*"
+                        )
         elif isinstance(node, ast.Import):
             if include_type_checking or not in_type_checking:
                 found.extend(alias.name for alias in node.names)
@@ -138,6 +169,12 @@ class ArchitectureTest(unittest.TestCase):
         """断言没有违规导入。"""
         self.assertEqual(_violations(path_filter, module_filter), [])
 
+    def test_relative_imports_are_resolved_to_absolute_modules(self):
+        """相对导入必须还原为绝对名，否则边界匹配会被绕过。"""
+        path = ROOT / "conversation" / "role" / "context" / "builder.py"
+        imports = _imports(path)
+        self.assertIn("conversation.role.context.render", imports)
+
     def test_conversation_layer_boundaries(self):
         """合同模块保持叶子，对话层不依赖适配层或组合根。"""
         self.assertClean(_is_contract_file, _outside(*_CONTRACT_MODULES))
@@ -205,17 +242,12 @@ class ArchitectureTest(unittest.TestCase):
         )
 
     def test_role_subfolders_are_isolated(self):
-        """role 子域只依赖合同、显式允许的 hooks 注册入口与共享 token 工具。"""
+        """role 子域只依赖合同与显式允许的 hooks 注册入口。"""
         areas = {"agent", "context", "provider", "store", "hooks"}
-        # token_counter 是纯估算工具，宿主在 context 但被 agent/provider 共用。
-        shared_token_counter = "conversation.role.context.token_counter"
         allowed = {
-            "agent": {
-                "conversation.role.hooks.api",
-                shared_token_counter,
-            },
+            "agent": {"conversation.role.hooks.api"},
             "context": set(),
-            "provider": {shared_token_counter},
+            "provider": set(),
             "store": {"conversation.role.hooks.api"},
             "hooks": set(),
         }
@@ -367,22 +399,26 @@ class ArchitectureTest(unittest.TestCase):
                     misplaced.append(rel)
         self.assertEqual(misplaced, [])
 
-    def test_core_does_not_import_extension(self):
-        """extension 是外层扩展，runtime/role/plugins 等不能反向依赖它。"""
+    def test_core_does_not_import_meeting(self):
+        """meeting 是主体会话包，runtime/role/plugins/外层装配不得反向依赖它。"""
         self.assertClean(
             lambda rel: (
                 rel.startswith("conversation/")
-                and not rel.startswith("conversation/extension/")
-            ),
-            _under(_EXTENSION_PACKAGE),
+                and not rel.startswith("conversation/meeting/")
+            )
+            or rel.startswith("pipeline/")
+            or rel.startswith("interfaces/")
+            or rel.startswith("inbound/")
+            or rel.startswith("outbound/"),
+            _under(_MEETING_PACKAGE),
         )
 
-    def test_extension_imports_are_restricted(self):
-        """extension 可依赖合同模块、runtime/scheduler 基类与图作用域。"""
+    def test_meeting_imports_are_restricted(self):
+        """meeting 可依赖合同模块、runtime/scheduler 基类与图作用域。"""
         self.assertClean(
-            lambda rel: rel.startswith("conversation/extension/"),
+            lambda rel: rel.startswith("conversation/meeting/"),
             _outside(
-                _EXTENSION_PACKAGE,
+                _MEETING_PACKAGE,
                 _RUNTIME_PACKAGE,
                 _SCHEDULER_PACKAGE,
                 _GRAPH_SCOPE_PACKAGE,

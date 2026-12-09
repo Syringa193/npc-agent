@@ -45,11 +45,11 @@ class MemoryRecord:
             source=str(data.get("source", "witnessed")),
             confidence=float(data.get("confidence", 1.0)),
             importance=int(data.get("importance", 3)),
-            entities=tuple(data.get("entities") or ()),
+            entities=tuple(str(item) for item in (data.get("entities") or ())),
             location=str(data.get("location", "")),
-            audience=tuple(data.get("audience") or ()),
+            audience=tuple(str(item) for item in (data.get("audience") or ())),
             secret=bool(data.get("secret", False)),
-            tags=tuple(data.get("tags") or ()),
+            tags=tuple(str(item) for item in (data.get("tags") or ())),
             valence=float(data.get("valence", 0.0)),
             time_index=float(data.get("time_index", 0.0)),
             decay_per_day=float(data.get("decay_per_day", 0.0)),
@@ -114,11 +114,15 @@ class SecretRecord:
                 else None
             ),
             public_version=str(data.get("public_version", "")),
-            requires_evidence=tuple(data.get("requires_evidence") or ()),
+            requires_evidence=tuple(
+                str(item) for item in (data.get("requires_evidence") or ())
+            ),
             requires_promise=str(data.get("requires_promise", "")),
             revealed=bool(data.get("revealed", False)),
-            revealed_to=tuple(data.get("revealed_to") or ()),
-            tags=tuple(data.get("tags") or ()),
+            revealed_to=tuple(
+                str(item) for item in (data.get("revealed_to") or ())
+            ),
+            tags=tuple(str(item) for item in (data.get("tags") or ())),
         )
 
     @staticmethod

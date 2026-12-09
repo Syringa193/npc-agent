@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from conversation.extension.meeting.meeting_types import (
+from .meeting_types import (
     MeetingDecision,
     MeetingError,
     MeetingSnapshot,

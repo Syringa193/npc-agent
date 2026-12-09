@@ -69,13 +69,13 @@ def _game_template() -> dict[str, Any]:
                 "name": "黄昏集市",
                 "description": "罗恩在集市碰到艾琳，决定说出风车断轴的发现。",
                 "participants": ["blacksmith", "elder"],
-                "event": {"kind": "scene", "salience": 0.8},
+                "event": {"kind": "scene", "salience": 0.8, "max_depth": 0},
                 "reveals": ["broken_axle"],
             }
         ],
         "script": [
-            {"audience": "blacksmith", "text": "你好，听说风车停了？"},
-            {"audience": "all", "text": "钟声响了，你们听见了吗？", "source_id": "world"},
+            {"verb": "ask", "target": "blacksmith", "text": "你好，听说风车停了？", "max_depth": 0},
+            {"verb": "announce", "target": "all", "text": "钟声响了，你们听见了吗？"},
         ],
     }
 
@@ -134,7 +134,7 @@ def _narrative_template() -> dict[str, Any]:
                 "name": "第一章：没有灯的站台",
                 "description": "林夏在旧车站读到一封没有署名的信。",
                 "participants": ["lin"],
-                "event": {"kind": "chapter", "chapter": 1},
+                "event": {"kind": "chapter", "chapter": 1, "max_depth": 0},
                 "reveals": [],
             },
             {
@@ -142,13 +142,19 @@ def _narrative_template() -> dict[str, Any]:
                 "name": "第二章：断开的线路",
                 "description": "周叔说出断线真相，林夏决定与他连夜前往灯塔。",
                 "participants": ["lin", "zhou"],
-                "event": {"kind": "chapter", "chapter": 2},
+                "event": {"kind": "chapter", "chapter": 2, "max_depth": 0},
                 "reveals": ["cut_wire"],
             },
         ],
         "script": [
-            {"audience": "lin", "text": "这封信是谁寄来的？"},
-            {"audience": "zhou", "text": "周叔，灯塔到底发生了什么？", "reveals": ["cut_wire"]},
+            {"verb": "ask", "target": "lin", "text": "这封信是谁寄来的？", "max_depth": 0},
+            {
+                "verb": "ask",
+                "target": "zhou",
+                "text": "周叔，灯塔到底发生了什么？",
+                "reveals": ["cut_wire"],
+                "max_depth": 0,
+            },
         ],
     }
 

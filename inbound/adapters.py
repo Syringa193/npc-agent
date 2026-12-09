@@ -5,6 +5,7 @@ runtime 或 pipeline。广播保留输入顺序且不去重；group_resolver 只
 排序去重。显著度、紧急度等游戏语义进入开放 data，不新增核心字段。
 """
 
+import copy
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -30,6 +31,7 @@ class EngineEvent:
     message_role: str = "system"
     activation: Activation = Activation.NEVER
     preempt: bool = False
+    idempotency_key: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
 
 
@@ -78,12 +80,12 @@ def direct_event(
         "source_kind": "game",
         "trust": "untrusted",
     }
-    history_meta.update(meta or {})
+    history_meta.update(copy.deepcopy(meta or {}))
     return Effect(
         source_id=source_id,
         target_id=role_id,
         kind="perceive",
-        data=dict(payload),
+        data=copy.deepcopy(payload),
         message_role=message_role,
         activation=activation,
         preempt=preempt,
@@ -95,8 +97,9 @@ def direct_event(
 class BroadcastAdapter:
     """按 resolver 顺序展开广播 Effect，可排除发起者。
 
-    这里不做激活判断或去重；重复收件人会产生重复观察，是否合并由游戏输入
-    设计负责。exclude_source 只跳过事件 source_id，不推断真实发言者。
+    这里不做激活判断或收件人去重；没有幂等键时重复收件人会产生重复观察。
+    提供事件幂等键时按收件人展开成独立键，重复提交由 runtime 按目标去重。
+    exclude_source 只跳过事件 source_id，不推断真实发言者。
     """
 
     def __init__(
@@ -110,7 +113,12 @@ class BroadcastAdapter:
         self._exclude_source = exclude_source
 
     def adapt(self, event: EngineEvent) -> list[Effect]:
-        """按解析出的收件人逐个生成 perceive Effect，不做去重。"""
+        """按解析出的收件人逐个生成 perceive Effect，不做收件人去重。
+
+        幂等键标识的是每个节点收到的同一次输入：广播必须按目标展开键，
+        否则 runtime 的全局幂等账本只放行第一个收件人。事件级 trace_id
+        保持原键，同一 EngineEvent 的多个投递仍可关联到同一条因果链。
+        """
         effects: list[Effect] = []
         history_meta = {
             "event_kind": "world_event",
@@ -120,20 +128,25 @@ class BroadcastAdapter:
             "source_kind": "game",
             "trust": "game",
         }
-        history_meta.update(event.meta)
+        history_meta.update(copy.deepcopy(event.meta))
         for role_id in self._resolver(event):
             if self._exclude_source and role_id == event.source_id:
                 continue
+            meta = copy.deepcopy(history_meta)
+            key = event.idempotency_key
+            if key and not str(meta.get("trace_id", "")).strip():
+                meta["trace_id"] = key
             effects.append(
                 Effect(
                     source_id=event.source_id,
                     target_id=role_id,
                     kind="perceive",
-                    data=dict(event.payload),
+                    data=copy.deepcopy(event.payload),
                     activation=event.activation,
                     preempt=event.preempt,
                     message_role=event.message_role,
-                    meta=dict(history_meta),
+                    meta=meta,
+                    idempotency_key=f"{key}:{role_id}" if key else "",
                 )
             )
         return effects

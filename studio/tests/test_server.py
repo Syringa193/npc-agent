@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import threading
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -42,6 +43,21 @@ class ServiceValidationTests(unittest.IsolatedAsyncioTestCase):
         role = next(item for item in saved.roles if item.id == "lin")
         self.assertEqual(role.persona, "服务层保存测试")
 
+    async def test_service_import_round_trip(self) -> None:
+        """服务层导出后可清空并导入，恢复提交与输出投影。"""
+        service = StudioService(EXAMPLES / "story.json")
+        await service.start()
+        try:
+            await service.submit({"audience": "lin", "text": "hello"})
+            payload = await service.export()
+            await service.reset()
+            await service.import_state(payload)
+            snapshot = await service.snapshot()
+        finally:
+            await service.close()
+        self.assertEqual(snapshot["outputs_total"], 1)
+        self.assertEqual(snapshot["submissions_total"], 1)
+
     async def test_submit_rejects_invalid_presentation_fields(self) -> None:
         """message_role 只允许 user/system，source_id 必须非空。"""
         service = StudioService(EXAMPLES / "story.json")
@@ -55,6 +71,10 @@ class ServiceValidationTests(unittest.IsolatedAsyncioTestCase):
                 await service.submit(
                     {"audience": "lin", "text": "hello", "source_id": "  "}
                 )
+            with self.assertRaisesRegex(ValueError, "未知脚本动词"):
+                await service.submit(
+                    {"verb": "dance", "audience": "lin", "text": "hello"}
+                )
         finally:
             await service.close()
 
@@ -64,16 +84,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_http_state_and_submit(self) -> None:
         """服务应返回项目快照并接受一次玩家输入。"""
-        service = StudioService(EXAMPLES / "story.json")
-        await service.start()
-        server = StudioHTTPServer(
-            ("127.0.0.1", 0), service, asyncio.get_running_loop()
-        )
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            host, port = server.server_address[:2]
-            base = f"http://{host}:{port}"
+        async with _serve(EXAMPLES / "story.json") as base:
             snapshot = await asyncio.to_thread(_get_json, base + "/api/state")
             self.assertEqual(snapshot["project"]["name"], "雾港来信")
             self.assertFalse(snapshot["project_dirty"])
@@ -97,24 +108,20 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 with urlopen(request, timeout=10) as response:
                     body = response.read().decode("utf-8")
                     self.assertIn(marker, body)
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
-            await service.close()
+
+    async def test_http_events_streams_revision(self) -> None:
+        """SSE 端点先推送一条带修订号的 data 事件。"""
+        async with _serve(EXAMPLES / "story.json") as base:
+            line = await asyncio.to_thread(
+                _first_sse_line, base + "/api/events"
+            )
+            self.assertTrue(line.startswith("data: "))
+            payload = json.loads(line[len("data: ") :])
+            self.assertEqual(len(payload["revision"]), 12)
 
     async def test_http_rejects_non_json_and_foreign_host(self) -> None:
         """跨站表单与 DNS rebinding 不能借本机工作台执行写操作。"""
-        service = StudioService(EXAMPLES / "story.json")
-        await service.start()
-        server = StudioHTTPServer(
-            ("127.0.0.1", 0), service, asyncio.get_running_loop()
-        )
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            host, port = server.server_address[:2]
-            base = f"http://{host}:{port}"
+        async with _serve(EXAMPLES / "story.json") as base:
             plain = Request(
                 base + "/api/submit",
                 data=json.dumps(
@@ -136,30 +143,13 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPError) as wrong_host:
                 urlopen(foreign, timeout=10)
             self.assertEqual(wrong_host.exception.code, 403)
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
-            await service.close()
 
     async def test_http_project_commands_export_and_guards(self) -> None:
         """项目读取、角色/模板/重置命令、导出、路径与体积防护可用。"""
         with tempfile.TemporaryDirectory() as directory:
             project_path = Path(directory) / "story.json"
             shutil.copy(EXAMPLES / "story.json", project_path)
-            service = StudioService(project_path)
-            await service.start()
-            server = StudioHTTPServer(
-                ("127.0.0.1", 0), service, asyncio.get_running_loop()
-            )
-            thread = threading.Thread(
-                target=server.serve_forever, daemon=True
-            )
-            thread.start()
-            try:
-                host, port = server.server_address[:2]
-                base = f"http://{host}:{port}"
-
+            async with _serve(project_path) as base:
                 project = await asyncio.to_thread(
                     _get_json, base + "/api/project"
                 )
@@ -184,6 +174,31 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(role["persona"], "HTTP 更新")
 
+                created = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/role/create",
+                    {
+                        "role": {
+                            "id": "observer",
+                            "name": "观察者",
+                            "persona": "记录一切。",
+                        }
+                    },
+                )
+                self.assertIn(
+                    "observer",
+                    [item["id"] for item in created["project"]["roles"]],
+                )
+                removed = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/role/delete",
+                    {"role_id": "observer"},
+                )
+                self.assertNotIn(
+                    "observer",
+                    [item["id"] for item in removed["project"]["roles"]],
+                )
+
                 profile = await asyncio.to_thread(
                     _post_json,
                     base + "/api/profile",
@@ -200,6 +215,77 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                     _post_json, base + "/api/script/run", {}
                 )
                 self.assertEqual(len(script), 2)
+                single = await asyncio.to_thread(
+                    _post_json, base + "/api/script/run", {"index": 0}
+                )
+                self.assertEqual(len(single), 1)
+                self.assertEqual(single[0]["submission"]["status"], "completed")
+
+                fact_state = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/fact/save",
+                    {
+                        "fact": {
+                            "id": "temp_fact",
+                            "text": "临时事实",
+                            "known_by": ["lin"],
+                        }
+                    },
+                )
+                self.assertTrue(
+                    any(
+                        item["id"] == "temp_fact"
+                        for item in fact_state["facts"]
+                    )
+                )
+                await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/fact/delete",
+                    {"fact_id": "temp_fact"},
+                )
+                channel_state = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/channel/save",
+                    {
+                        "channel": {
+                            "source": "lin",
+                            "target": "zhou",
+                            "can_activate": False,
+                        }
+                    },
+                )
+                self.assertTrue(channel_state["project"]["channels"])
+                await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/channel/delete",
+                    {"source": "lin", "target": "zhou"},
+                )
+                script_state = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/script/save",
+                    {"step": {"verb": "tell", "target": "lin", "text": "临时"}},
+                )
+                self.assertEqual(len(script_state["project"]["script"]), 3)
+                moved = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/script/move",
+                    {"index": 2, "offset": -1},
+                )
+                self.assertEqual(
+                    moved["project"]["script"][1]["text"], "临时"
+                )
+                await asyncio.to_thread(
+                    _post_json, base + "/api/script/delete", {"index": 1}
+                )
+                scene_state = await asyncio.to_thread(
+                    _post_json,
+                    base + "/api/scene/delete",
+                    {"scene_id": "chapter1"},
+                )
+                self.assertEqual(
+                    [item["id"] for item in scene_state["project"]["scenes"]],
+                    ["chapter2"],
+                )
 
                 reset = await asyncio.to_thread(
                     _post_json, base + "/api/reset", {}
@@ -226,17 +312,38 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                     urlopen(oversized, timeout=20)
                 if isinstance(too_large.exception, HTTPError):
                     self.assertEqual(too_large.exception.code, 400)
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join(timeout=5)
-                await service.close()
+
+
+@asynccontextmanager
+async def _serve(project: Path):
+    """启动项目服务与后台 HTTP 线程，并返回本机 base URL。"""
+    service = StudioService(project)
+    await service.start()
+    server = StudioHTTPServer(
+        ("127.0.0.1", 0), service, asyncio.get_running_loop()
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        yield f"http://{host}:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        await service.close()
 
 
 def _get_json(url: str) -> dict:
     """在线程中读取 JSON 响应。"""
     with urlopen(url, timeout=10) as response:
         return json.load(response)
+
+
+def _first_sse_line(url: str) -> str:
+    """读取 SSE 流的第一条完整事件行。"""
+    with urlopen(url, timeout=10) as response:
+        return response.readline().decode("utf-8").strip()
 
 
 def _post_json(url: str, data: dict) -> dict:

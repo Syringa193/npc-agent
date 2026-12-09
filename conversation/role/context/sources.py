@@ -147,7 +147,7 @@ class RoleSecrets:
         role: ContextRolePort,
         trigger: dict[str, Any],
     ) -> list[Message]:
-        """按开关渲染角色秘密。"""
+        """渲染角色秘密；没有秘密时返回空列表。"""
         return render_role_secrets(role.card.secrets)
 
 
@@ -164,7 +164,7 @@ class RoleGoals:
         role: ContextRolePort,
         trigger: dict[str, Any],
     ) -> list[Message]:
-        """按开关渲染静态目标。"""
+        """渲染角色静态目标；没有目标时返回空列表。"""
         return render_role_goals(role.card.goals)
 
 
@@ -186,14 +186,13 @@ class DialogueHistory:
         trigger: dict[str, Any],
     ) -> list[Message]:
         """把最近的中立历史条目渲染成 LLM 消息。"""
-        limit = max(
-            0,
-            int(
-                role.context_policy.options.get(
-                    HISTORY_WINDOW_OPTION, 20
-                )
-            ),
+        raw_limit = role.context_policy.options.get(
+            HISTORY_WINDOW_OPTION, 20
         )
+        try:
+            limit = max(0, int(raw_limit))
+        except (TypeError, ValueError):
+            limit = 20
         if limit <= 0:
             return []
         return render_dialogue_history(role.history_snapshot(limit), limit)

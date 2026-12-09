@@ -1,9 +1,9 @@
 """记忆来源：检索注入与秘密门控。
 
 渲染前同步尚未处理的历史和事件，再按信任、证据、承诺决定秘密是否透露。
-普通记忆排除 secret，并按有效重要度、新近度、实体重合、置信度和 audience
-排序；摘要由 retrieval 生成，contributor 只负责检索结果与秘密的上下文渲染，
-角色状态渲染由 context.render 负责。
+普通记忆排除 secret，并按有效重要度、新近度、实体重合、置信度打分，同时按
+audience 过滤；摘要由 retrieval 生成，contributor 只负责检索结果与秘密的上下文
+渲染，角色状态渲染由 context.render 负责。
 """
 
 from __future__ import annotations
@@ -15,15 +15,13 @@ from conversation.role.protocols import (
     ContextContributor,
     ContextRolePort,
 )
-from conversation.role.context.token_counter import (
-    HeuristicTokenCounter,
-    truncate_text_to_tokens,
-)
 from conversation.role.types import (
+    HeuristicTokenCounter,
     Message,
     StabilityTier,
     TrustLevel,
     trigger_text,
+    truncate_text_to_tokens,
 )
 
 from .index import LorebookIndex

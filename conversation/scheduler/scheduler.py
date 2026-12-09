@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from conversation.role.types import TurnAbortedError, TurnPhase
 from conversation.turn_events import TicketQueued, TurnAborted
@@ -51,7 +51,7 @@ class _QueuedTicket:
     ticket: AdmissionTicket
     executor: TicketExecutor
     future: asyncio.Future
-    cancelled: bool = field(default=False)
+    cancelled: bool = False
 
 
 class Scheduler:
@@ -88,6 +88,8 @@ class Scheduler:
             max(0, int(max_queued)) if max_queued is not None else None
         )
         self._queue_policy = queue_policy
+        if self._queue_policy == "stall" and self._max_queued == 0:
+            raise ValueError("queue_policy=stall 要求 max_queued 大于 0")
         self._queue_timeout = (
             max(0.0, float(queue_timeout_seconds))
             if queue_timeout_seconds is not None
@@ -185,8 +187,13 @@ class Scheduler:
         ticket: AdmissionTicket,
         *,
         executor: TicketExecutor,
+        cancel_check: Callable[[str], bool] | None = None,
     ) -> TurnResult | None:
-        """入队并等待叫号结果（被撤销则返回 None）。"""
+        """入队并等待叫号结果（被撤销则返回 None）。
+
+        cancel_check 在容量等待前后各复查一次；它覆盖调用方发票与调度器
+        入队之间的取消窗口，调度器仍不解释取消原因。
+        """
         if self._closed:
             raise RuntimeError("Scheduler 已关闭")
         ticket_id = ticket.ticket_id
@@ -194,7 +201,11 @@ class Scheduler:
             entry.ticket.ticket_id == ticket_id for entry in self._queue
         ):
             raise ValueError(f"取餐票已在调度器中: {ticket_id}")
+        if cancel_check is not None and cancel_check(ticket_id):
+            return None
         await self._ensure_capacity()
+        if cancel_check is not None and cancel_check(ticket_id):
+            return None
         loop = asyncio.get_running_loop()
         entry = _QueuedTicket(
             ticket=ticket,
@@ -216,6 +227,15 @@ class Scheduler:
                 entry.cancelled = True
             self._refresh_capacity()
             self._notify_state()
+            if not entry.future.done():
+                entry.future.set_result(None)
+            raise
+        except Exception:
+            if entry in self._queue:
+                self._queue.remove(entry)
+                entry.cancelled = True
+                self._refresh_capacity()
+                self._notify_state()
             if not entry.future.done():
                 entry.future.set_result(None)
             raise
@@ -349,21 +369,6 @@ class Scheduler:
         )
 
     # -- 取消与查询 ------------------------------------------------------
-    def wake(self) -> None:
-        """就绪条件可能变化：重扫队列。排序/就绪插件调用。"""
-        self._try_dispatch()
-
-    def _cancel_entries(self, entries: list[_QueuedTicket]) -> None:
-        """撤销给定排队项并落定等待中的 schedule 调用。"""
-        for entry in entries:
-            self._queue.remove(entry)
-            entry.cancelled = True
-            if not entry.future.done():
-                entry.future.set_result(None)
-        if entries:
-            self._refresh_capacity()
-            self._notify_state()
-
     def cancel_queued(self, role_id: str) -> list[str]:
         """撤回角色全部排队票（不涉及活跃 Turn）；返回被撤销票号。"""
         removed = [
@@ -377,6 +382,21 @@ class Scheduler:
     def cancel_queued_all(self) -> None:
         """撤回全部排队票（关闭时用）。"""
         self._cancel_entries(list(self._queue))
+
+    def _cancel_entries(self, entries: list[_QueuedTicket]) -> None:
+        """撤销给定排队项并落定等待中的 schedule 调用。"""
+        for entry in entries:
+            self._queue.remove(entry)
+            entry.cancelled = True
+            if not entry.future.done():
+                entry.future.set_result(None)
+        if entries:
+            self._refresh_capacity()
+            self._notify_state()
+
+    def wake(self) -> None:
+        """就绪条件可能变化：重扫队列。排序/就绪插件调用。"""
+        self._try_dispatch()
 
     def queued_tickets(self, role_id: str) -> list[AdmissionTicket]:
         """返回角色当前排队票。"""

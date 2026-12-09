@@ -38,6 +38,12 @@ SCENARIOS = [
 
 async def main() -> int:
     """逐个运行场景并汇总通过数。"""
+    if not __debug__:
+        print(
+            "场景验收依赖 assert，不能用 python -O 运行",
+            file=sys.stderr,
+        )
+        return 1
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:

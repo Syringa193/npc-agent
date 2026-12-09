@@ -1,0 +1,107 @@
+{
+  "name": "雾港的耳语",
+  "mode": "narrative",
+  "profile": "reactive",
+  "description": "两章互动短篇：事实只被部分角色知道，关键台词以悄悄话投递。",
+  "provider": {
+    "kind": "scripted",
+    "responses": [
+      "信里说，灯塔不是被风吹灭的。有人先切断了底层的线路。",
+      "我检查过配电箱，切口很新，是有人故意做的。",
+      "那我们今晚就去灯塔。你带路，我带上工具箱。"
+    ]
+  },
+  "lore": "雾港的灯塔已经三十年没有熄灭，今晚却突然陷入黑暗。",
+  "state": {"chapter": 1, "trust": 0.4},
+  "role_views": {
+    "lin": {"location": "旧车站", "chapter": 1},
+    "zhou": {"location": "维修铺", "chapter": 1}
+  },
+  "roles": [
+    {
+      "id": "lin",
+      "name": "林夏",
+      "persona": "记者，观察敏锐，说话直接，对未经验实的消息保持怀疑。",
+      "goals": ["查清灯塔熄灭的真相"],
+      "context": {"history_window": 30}
+    },
+    {
+      "id": "zhou",
+      "name": "周叔",
+      "persona": "灯塔维修员，沉稳克制，熟悉港口的每一条旧线路。",
+      "goals": ["在风暴来临前恢复灯塔"],
+      "context": {"history_window": 30}
+    }
+  ],
+  "channels": [
+    {"source": "lin", "target": "zhou", "can_activate": true},
+    {"source": "zhou", "target": "lin", "can_activate": true}
+  ],
+  "facts": [
+    {
+      "id": "cut_wire",
+      "text": "灯塔底层的主线路被人为切断，切口很新。",
+      "known_by": ["zhou"],
+      "reveal_to": ["lin"],
+      "tags": ["lighthouse", "truth"]
+    }
+  ],
+  "scenes": [
+    {
+      "id": "chapter1",
+      "name": "第一章：没有灯的站台",
+      "description": "林夏在旧车站读到一封没有署名的信。",
+      "participants": ["lin"],
+      "event": {"kind": "chapter", "chapter": 1, "max_depth": 0},
+      "reveals": []
+    },
+    {
+      "id": "chapter2",
+      "name": "第二章：断开的线路",
+      "description": "周叔说出断线真相，林夏决定与他连夜前往灯塔。",
+      "participants": ["lin", "zhou"],
+      "event": {"kind": "chapter", "chapter": 2, "max_depth": 0},
+      "reveals": ["cut_wire"]
+    }
+  ],
+  "script": [
+    {
+      "verb": "tell",
+      "target": "zhou",
+      "text": "巡夜人发现灯塔底层的门锁被撬过。"
+    },
+    {
+      "verb": "ask",
+      "target": "lin",
+      "text": "这封信是谁寄来的？",
+      "max_depth": 0
+    },
+    {
+      "verb": "say",
+      "speaker": "zhou",
+      "targets": ["lin"],
+      "text": "别告诉别人，线路是被人剪断的。",
+      "whisper": true,
+      "activation": "never",
+      "max_depth": 0
+    },
+    {
+      "verb": "ask",
+      "target": "zhou",
+      "text": "灯塔到底发生了什么？",
+      "reveals": ["cut_wire"],
+      "max_depth": 0
+    },
+    {
+      "verb": "ask",
+      "target": "lin",
+      "text": "你打算怎么办？",
+      "max_depth": 0
+    },
+    {
+      "verb": "announce",
+      "target": "all",
+      "text": "风暴在午夜抵达雾港。"
+    }
+  ]
+}

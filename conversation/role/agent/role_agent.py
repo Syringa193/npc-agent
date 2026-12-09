@@ -1,8 +1,8 @@
-"""角色 agent：组装上下文、调用模型与只读工具，产出跨层回合产物。
+"""角色 agent：组装上下文、调用模型与只读工具，产出跨层 step 产物。
 
 RoleAgent 负责 context、provider、agent loop 与指标，返回 AgentTurnOutcome。
 模型格式由 ResponseParser 解析，结果由 ResultRouter 分成 RolePatch 与
-RuntimeCommands；排队、generation、提交和交付仍由外层 Runtime 控制。
+StepCommands；排队、generation、提交和交付仍由外层 Runtime 控制。
 """
 
 from __future__ import annotations
@@ -31,22 +31,24 @@ from conversation.role.types import (
     ContextBuilt,
     LLMRequest,
     Message,
-    ModelResponse,
-    ResultRouteContext,
+    ParsedResponse,
+    ResultRoutingContext,
     RoleHookContext,
+    RoleUpdateRejected,
     RoleWritePolicy,
+    StepDecision,
     StepMetrics,
+    StepProduct,
     ToolCall,
     ToolResult,
     TurnAbortedError,
     TurnPhase,
-    TurnProduct,
     TurnStarted,
     TurnToken,
     trigger_text,
 )
 
-from .agent_loop import StepDecision, merge_usage, run_agent_loop
+from .agent_loop import merge_usage, run_agent_loop
 
 if TYPE_CHECKING:
     from conversation.role.role import Role
@@ -83,15 +85,30 @@ class RoleAgent:
         self._response_parser = response_parser
         self._result_router = result_router
 
-    def _sanitize_model_response(
-        self, response: ModelResponse
-    ) -> ModelResponse:
-        """按模型写入边界过滤 role_updates；越界项不进入 ResultRouter。"""
+    async def _sanitize_model_response(
+        self,
+        response: ParsedResponse,
+        role_id: str,
+        turn_id: str,
+    ) -> ParsedResponse:
+        """按模型写入边界过滤 role_updates；越界项不进入 ResultRouter。
+
+        被拒字段以 RoleUpdateRejected 发布，宿主可在回执/观测中看到，而不是
+        只留一条诊断日志；事件发布失败不能把整轮模型响应变成解析失败。
+        """
         accepted, rejected = self._write_policy.filter_model_updates(
             response.role_updates
         )
         if rejected:
             log.warning("模型角色更新越界，已丢弃: %s", ", ".join(rejected))
+            try:
+                await self._events.emit(
+                    RoleUpdateRejected(
+                        role_id, turn_id, tuple(rejected)
+                    )
+                )
+            except Exception:
+                log.exception("[%s] 角色更新拒绝事件发布失败", role_id)
         if accepted != response.role_updates:
             response.role_updates = accepted
         return response
@@ -193,6 +210,7 @@ class RoleAgent:
                     blocks=copy.deepcopy(tuple(assembled.blocks)),
                     message_count=len(assembled.messages),
                     char_count=sum(b.char_count for b in assembled.blocks),
+                    plan=copy.deepcopy(assembled.plan),
                 )
             )
             role_runtime.raise_if_token_invalid(token)
@@ -236,15 +254,23 @@ class RoleAgent:
         refresh_rounds = 0
         refresh_needed = False
 
+        async def sanitize_response(
+            parsed: ParsedResponse,
+        ) -> ParsedResponse:
+            """把模型写入边界过滤绑定到当前回合身份。"""
+            return await self._sanitize_model_response(
+                parsed, role_id, token.turn_id
+            )
+
         async def commit_response(
-            parsed: ModelResponse, step_metrics: StepMetrics
+            parsed: ParsedResponse, step_metrics: StepMetrics
         ) -> StepDecision:
             """路由一个模型响应并交给宿主提交；返回本 Turn 是否继续。"""
             nonlocal refresh_needed
             assembled = build_state["assembled"]
             if assembled is None:
                 raise RuntimeError("AgentLoop 响应前缺少上下文")
-            route_context = ResultRouteContext(
+            route_context = ResultRoutingContext(
                 token=token,
                 trigger=build_state["trigger"],
                 role_view=role.view(),
@@ -253,8 +279,8 @@ class RoleAgent:
             product = self._result_router.route(route_context, parsed)
             if inspect.isawaitable(product):
                 product = await product
-            if not isinstance(product, TurnProduct):
-                raise TypeError("ResultRouter 必须返回 TurnProduct")
+            if not isinstance(product, StepProduct):
+                raise TypeError("ResultRouter 必须返回 StepProduct")
             if tuple(host_version()) != tuple(build_state["version"]):
                 refresh_needed = True
             accepted = await role_runtime.commit_step(
@@ -291,7 +317,7 @@ class RoleAgent:
                 hook_context=hook_context,
                 response_parser=self._response_parser,
                 say_stream=say_stream,
-                sanitize_response=self._sanitize_model_response,
+                sanitize_response=sanitize_response,
                 tool_executor=execute_tool if has_tools else None,
                 allow_tool=lambda name: role.tool_policy.allows(name),
                 max_tool_rounds=loop_policy.max_rounds,

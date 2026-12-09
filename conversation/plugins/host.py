@@ -96,6 +96,8 @@ class PluginHost:
         self._cancel_unsubscribers: dict[str, Callable[[], None]] = {}
         self._registration_claims: dict[tuple[str, str], object] = {}
         self._registration_conflicts = 0
+        self._apis: set[PluginAPI] = set()
+        self._closed = False
 
     # -- 注册 ------------------------------------------------------------
     def register_route_middleware(
@@ -110,27 +112,6 @@ class PluginHost:
                 self._route_middlewares.remove(middleware)
 
         return remove
-
-    def _rebuild_scheduler_rule(self) -> None:
-        """按当前策略链重建组合规则；空链恢复原规则。"""
-        if not self._scheduler_orders and not self._scheduler_readiness:
-            if self._scheduler_restore is not None:
-                restore = self._scheduler_restore
-                self._scheduler_restore = None
-                restore()
-            return
-        if self._scheduler_restore is None:
-            self._scheduler_restore = (
-                self.runtime.set_scheduler_plugin_components(
-                    orders=self._scheduler_orders,
-                    readiness=self._scheduler_readiness,
-                )
-            )
-        else:
-            self.runtime.set_scheduler_plugin_components(
-                orders=self._scheduler_orders,
-                readiness=self._scheduler_readiness,
-            )
 
     def register_scheduler_order(self, order: Callable) -> Callable[[], None]:
         """注册一个稳定排序策略，返回撤销函数。"""
@@ -160,10 +141,31 @@ class PluginHost:
 
         return remove
 
+    def _rebuild_scheduler_rule(self) -> None:
+        """按当前策略链重建组合规则；空链恢复原规则。"""
+        if not self._scheduler_orders and not self._scheduler_readiness:
+            if self._scheduler_restore is not None:
+                restore = self._scheduler_restore
+                self._scheduler_restore = None
+                restore()
+            return
+        if self._scheduler_restore is None:
+            self._scheduler_restore = (
+                self.runtime.set_scheduler_plugin_components(
+                    orders=self._scheduler_orders,
+                    readiness=self._scheduler_readiness,
+                )
+            )
+        else:
+            self.runtime.set_scheduler_plugin_components(
+                orders=self._scheduler_orders,
+                readiness=self._scheduler_readiness,
+            )
+
     # -- API -------------------------------------------------------------
     def api(self) -> PluginAPI:
         """创建一个绑定本宿主的独立插件 API。"""
-        return PluginAPI(
+        api = PluginAPI(
             events=self.events,
             views=self.runtime.plugin_views,
             tool_registry=self.tool_registry,
@@ -179,6 +181,8 @@ class PluginHost:
             spawn_group=self.spawn_group,
             claim_registration=self._claim_registration,
         )
+        self._apis.add(api)
+        return api
 
     def _claim_registration(
         self, kind: str, name: str, owner: object
@@ -202,6 +206,83 @@ class PluginHost:
         return release
 
     # -- runtime 相位调用 ------------------------------------------------
+    def spawn(
+        self,
+        awaitable: Awaitable[Any],
+        *,
+        spec: WorkSpec | None = None,
+        owner: str = "",
+        needs: Iterable[asyncio.Future] = (),
+        blocks_next_turn: bool = False,
+        cancel_on: str = "",
+        background: bool = False,
+        trace_id: str = "",
+    ) -> asyncio.Future:
+        """跟踪一个派生任务；可声明依赖、下一轮屏障与取消事件。"""
+        if self._closed:
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            elif isinstance(awaitable, asyncio.Future):
+                awaitable.cancel()
+            future = asyncio.get_running_loop().create_future()
+            future.cancel()
+            return future
+        if spec is None:
+            spec = WorkSpec(
+                owner=owner,
+                needs=tuple(needs),
+                blocks_next_turn=blocks_next_turn,
+                cancel_on=cancel_on,
+                background=background,
+                trace_id=trace_id,
+            )
+        if spec.cancel_on:
+            self._bind_cancel_event(spec.cancel_on)
+        task_id = f"work:{next(self._work_seq)}"
+        item = _WorkItem(task_id=task_id, spec=spec)
+        task = asyncio.ensure_future(self._run_work(item, awaitable))
+        item.task = task
+        self._work[task_id] = item
+        task.add_done_callback(self._background_done)
+        return task
+
+    async def _run_work(
+        self, item: _WorkItem, awaitable: Awaitable[Any]
+    ) -> Any:
+        """等待 needs 后执行任务；依赖失败时不再执行正文。"""
+        needs = item.spec.needs
+        if needs:
+            item.status = "waiting"
+            await asyncio.gather(*needs, return_exceptions=True)
+            failed = next(
+                (
+                    need.exception()
+                    for need in needs
+                    if need.done()
+                    and not need.cancelled()
+                    and need.exception() is not None
+                ),
+                None,
+            )
+            if any(need.cancelled() for need in needs):
+                raise WorkDependencyError("依赖任务已取消")
+            if failed is not None:
+                raise WorkDependencyError(
+                    f"依赖任务失败: {failed}"
+                ) from failed
+        item.status = "running"
+        return await awaitable
+
+    def _bind_cancel_event(self, name: str) -> None:
+        """按事件名绑定一次取消监听。"""
+        if name in self._cancel_unsubscribers:
+            return
+        unsubscribe = self.events.on_observe(
+            name,
+            lambda event: self.cancel_on_event(name),
+        )
+        self._cancel_unsubscribers[name] = unsubscribe
+
     def _background_done(self, task: asyncio.Future) -> None:
         """记录任务终态，并隔离未被等待的异常。"""
         item = self._find_work(task)
@@ -239,75 +320,6 @@ class PluginHost:
         for item in sorted(done, key=lambda entry: entry.finished_at)[:-100]:
             self._work.pop(item.task_id, None)
 
-    async def _run_work(
-        self, item: _WorkItem, awaitable: Awaitable[Any]
-    ) -> Any:
-        """等待 needs 后执行任务；依赖失败时不再执行正文。"""
-        needs = item.spec.needs
-        if needs:
-            item.status = "waiting"
-            await asyncio.gather(*needs, return_exceptions=True)
-            failed = next(
-                (
-                    need.exception()
-                    for need in needs
-                    if need.done()
-                    and not need.cancelled()
-                    and need.exception() is not None
-                ),
-                None,
-            )
-            if any(need.cancelled() for need in needs):
-                raise WorkDependencyError("依赖任务已取消")
-            if failed is not None:
-                raise WorkDependencyError(
-                    f"依赖任务失败: {failed}"
-                ) from failed
-        item.status = "running"
-        return await awaitable
-
-    def spawn(
-        self,
-        awaitable: Awaitable[Any],
-        *,
-        spec: WorkSpec | None = None,
-        owner: str = "",
-        needs: Iterable[asyncio.Future] = (),
-        blocks_next_turn: bool = False,
-        cancel_on: str = "",
-        background: bool = False,
-        trace_id: str = "",
-    ) -> asyncio.Future:
-        """跟踪一个派生任务；可声明依赖、下一轮屏障与取消事件。"""
-        if spec is None:
-            spec = WorkSpec(
-                owner=owner,
-                needs=tuple(needs),
-                blocks_next_turn=blocks_next_turn,
-                cancel_on=cancel_on,
-                background=background,
-                trace_id=trace_id,
-            )
-        if spec.cancel_on:
-            self._bind_cancel_event(spec.cancel_on)
-        task_id = f"work:{next(self._work_seq)}"
-        item = _WorkItem(task_id=task_id, spec=spec)
-        task = asyncio.ensure_future(self._run_work(item, awaitable))
-        item.task = task
-        self._work[task_id] = item
-        task.add_done_callback(self._background_done)
-        return task
-
-    def _bind_cancel_event(self, name: str) -> None:
-        """按事件名绑定一次取消监听。"""
-        if name in self._cancel_unsubscribers:
-            return
-        unsubscribe = self.events.on_observe(
-            name,
-            lambda event: self.cancel_on_event(name),
-        )
-        self._cancel_unsubscribers[name] = unsubscribe
-
     def cancel_on_event(self, name: str) -> list[str]:
         """取消所有声明了该 cancel_on 事件的未完成任务。"""
         canceled: list[str] = []
@@ -332,7 +344,17 @@ class PluginHost:
         """把一组任务作为一个可跟踪工作；all_settled 或 fail_fast。"""
         if strategy not in {"all_settled", "fail_fast"}:
             raise ValueError("strategy 必须是 all_settled/fail_fast")
-        tasks = [asyncio.ensure_future(item) for item in awaitables]
+        items = list(awaitables)
+        if self._closed:
+            for item in items:
+                if inspect.iscoroutine(item):
+                    item.close()
+                elif isinstance(item, asyncio.Future):
+                    item.cancel()
+            future = asyncio.get_running_loop().create_future()
+            future.cancel()
+            return future
+        tasks = [asyncio.ensure_future(item) for item in items]
 
         async def run_group() -> list[Any]:
             """执行组内任务；fail_fast 在首个失败时取消其余任务。"""
@@ -483,6 +505,9 @@ class PluginHost:
 
     async def close(self) -> None:
         """取消并等待所有派生任务与取消监听，避免 Runtime 关闭后继续投递。"""
+        if self._closed:
+            return
+        self._closed = True
         tasks = [
             item.task
             for item in self._work.values()
@@ -495,4 +520,7 @@ class PluginHost:
         for unsubscribe in self._cancel_unsubscribers.values():
             unsubscribe()
         self._cancel_unsubscribers.clear()
+        for api in list(self._apis):
+            api.close()
+        self._apis.clear()
         self._work.clear()

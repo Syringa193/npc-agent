@@ -82,16 +82,23 @@ def validate_preset(
 ) -> None:
     """在装配任何资源前校验预设名、组件覆盖与权限前置条件。
 
-    preset=None 只校验覆盖键拼写；否则解析组件开关，并要求权限组件显式
-    提供 channel_permissions。便捷装配必须在创建 Pipeline 前调用，避免
-    配置错误在 install_preset 阶段才失败、留下无人关闭的半装配资源。
+    preset=None 表示完全显式装配，不接受组件覆盖；否则解析组件开关，并要求
+    权限组件显式提供 channel_permissions。便捷装配必须在创建 Pipeline 前调用，
+    避免配置错误在 install_preset 阶段才失败、留下无人关闭的半装配资源。
     """
     if preset is None:
         validate_preset_overrides(overrides)
+        supplied = [
+            name for name, value in overrides.items() if value is not None
+        ]
+        if supplied:
+            raise ValueError(
+                f"preset=None 时不接受组件覆盖: {supplied[0]}"
+            )
         return
     config = _resolve(preset, **overrides)
     needs_permissions = config["edge_permissions"] or config["effect_guard"]
-    if needs_permissions and channel_permissions is None:
+    if needs_permissions and not isinstance(channel_permissions, dict):
         raise ValueError("启用权限组件时必须显式提供 channel_permissions")
 
 
@@ -143,50 +150,57 @@ def install_preset(
         effect_guard=effect_guard,
     )
     needs_permissions = config["edge_permissions"] or config["effect_guard"]
-    if needs_permissions and channel_permissions is None:
+    if needs_permissions and not isinstance(channel_permissions, dict):
         raise ValueError("启用权限组件时必须显式提供 channel_permissions")
 
     api = pipeline.make_api()
     components: list[str] = []
+    try:
+        if config["actions"]:
+            install_actions(api)
+            components.append("actions")
+        if config["card_updates"]:
+            install_card_updates(api)
+            components.append("card_updates")
+        if config["activation"]:
+            pipeline.runtime.install_activation(api)
+            components.append("activation")
 
-    if config["actions"]:
-        install_actions(api)
-        components.append("actions")
-    if config["card_updates"]:
-        install_card_updates(api)
-        components.append("card_updates")
-    if config["activation"]:
-        pipeline.runtime.install_activation(api)
-        components.append("activation")
+        if (
+            config["audience"]
+            or config["edge_permissions"]
+            or config["propagation"]
+        ):
+            pipeline.runtime.install_graph(
+                api,
+                permissions=(
+                    channel_permissions if config["edge_permissions"] else None
+                ),
+                audience=config["audience"],
+                enforce_permissions=config["edge_permissions"],
+                propagation=config["propagation"],
+            )
+        if config["propagation"]:
+            components.append("propagation")
+        if config["causal"]:
+            pipeline.runtime.install_causal(api)
+            components.append("causal")
+        if config["priority"]:
+            pipeline.runtime.install_priority(api)
+            components.append("priority")
+        if config["audience"]:
+            components.append("audience")
+        if config["edge_permissions"]:
+            components.append("edge_permissions")
 
-    if config["audience"] or config["edge_permissions"] or config["propagation"]:
-        pipeline.runtime.install_graph(
-            api,
-            permissions=(
-                channel_permissions if config["edge_permissions"] else None
-            ),
-            audience=config["audience"],
-            enforce_permissions=config["edge_permissions"],
-            propagation=config["propagation"],
-        )
-    if config["propagation"]:
-        components.append("propagation")
-    if config["causal"]:
-        pipeline.runtime.install_causal(api)
-        components.append("causal")
-    if config["priority"]:
-        pipeline.runtime.install_priority(api)
-        components.append("priority")
-    if config["audience"]:
-        components.append("audience")
-    if config["edge_permissions"]:
-        components.append("edge_permissions")
+        if config["effect_guard"]:
+            EffectGuardPlugin(permissions=channel_permissions).install(api)
+            components.append("effect_guard")
 
-    if config["effect_guard"]:
-        EffectGuardPlugin(permissions=channel_permissions).install(api)
-        components.append("effect_guard")
-
-    role_api = pipeline.make_role_hooks_api()
+        role_api = pipeline.make_role_hooks_api()
+    except Exception:
+        api.close()
+        raise
     return PresetStack(
         api=api,
         role_api=role_api,

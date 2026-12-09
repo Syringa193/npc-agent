@@ -11,11 +11,12 @@ import time
 
 from conversation.actions import ActionRegistry, DataclassActionCodec
 from conversation.activation import ActivationScore, threshold_activation
-from conversation.effects import EffectRegistry
-from conversation.extension.meeting.meeting_record import action_data, act_payload, build_act
-from conversation.extension.meeting.meeting_scope import MeetingScope
-from conversation.extension.meeting.meeting_types import MeetingAct, MeetingLimits
-from conversation.extension.meeting.meeting_policy import MeetingPolicy
+from conversation.activation.chain import merge_activation_decision
+from conversation.effects import EffectRegistry, GenericEffectCodec
+from conversation.meeting.meeting_record import action_data, act_payload, build_act
+from conversation.meeting.meeting_scope import MeetingScope
+from conversation.meeting.meeting_types import MeetingAct, MeetingLimits
+from conversation.meeting.meeting_policy import MeetingPolicy
 from conversation.graph import GraphScope
 from conversation.graph.edges import Edge, EdgeSet
 from conversation.graph.topology import GraphTopology
@@ -23,7 +24,6 @@ from conversation.role.store.record_contract import (
     AUDIT_KINDS,
     RECORD_KINDS,
 )
-from conversation.redaction import REDACTED, Redactor
 from conversation.role.hooks.hook_bus import HookBus
 from conversation.response_parse import DefaultResponseParser
 from conversation.role.types import (
@@ -41,14 +41,13 @@ from conversation.runtime.recovery import (
     outbox_effects,
     project_turn_ledger,
 )
-from conversation.turn_events import HistoryCommitted
+from conversation.turn_events import RolePatchCommitted
 from conversation.types import (
     Activation,
     ActivationContext,
     ActivationDecision,
     Effect,
     EffectResult,
-    merge_activation_decision,
 )
 from inbound import BroadcastAdapter, EngineEvent, GroupRouter, direct_event, group_resolver
 from tests.support.roles import make_card
@@ -263,6 +262,11 @@ class EffectContractTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 registry.parse_declarable("speech", response.effects[0])
 
+        with self.assertRaises(ValueError):
+            GenericEffectCodec().parse(
+                {"kind": "speech", "target": "b", "data": []}
+            )
+
     def test_action_and_effect_codecs_own_field_shapes(self):
         """动作可解析非字符串字段，效果可使用专属 codec。"""
 
@@ -326,10 +330,10 @@ class ActivationDecisionTest(unittest.IsolatedAsyncioTestCase):
     def _context() -> ActivationContext:
         """构造一个带最小角色视图的激活上下文。"""
         return ActivationContext(
-            role_id="x",
-            turn_id="",
             trigger=Effect("game", "x", "perceive"),
-            role=RoleView(make_card("x"), {}, 0),
+            role=RoleView(
+                card=make_card("x"), configs={}, speech_count=0
+            ),
         )
 
     def test_decision_is_typed(self):
@@ -497,14 +501,14 @@ class MeetingActProjectionTest(unittest.TestCase):
         scope.current_act_id = "act:1"
         scope.current_audience = scope.members
         scope.current_visible_to = scope.members
-        event = HistoryCommitted(
+        event = RolePatchCommitted(
             role_id="blacksmith",
             turn_id="turn:1",
             patch=RolePatch(
                 updates=(
                     RoleUpdate(
                         "history",
-                        (HistoryEntry("dialogue", {"text": None}),),
+                        (HistoryEntry("speech", {"text": None}, relation="self"),),
                     ),
                 )
             ),
@@ -551,23 +555,6 @@ class HookBusTest(unittest.IsolatedAsyncioTestCase):
         calls.clear()
         await bus.observe("event", None)
         self.assertEqual(calls, ["first", "late"])
-
-class RedactionTest(unittest.TestCase):
-    """敏感字段与已知秘密值的递归脱敏。"""
-
-    def test_redacts_sensitive_fields_and_known_secret_values(self):
-        """secrets 字段整段替换，同一负载中出现的秘密文本也替换。"""
-        payload = {
-            "card": {"secrets": ["塔钥匙"]},
-            "events": [{"text": "塔钥匙在钟楼"}],
-            "auth": {"authorization": "Bearer secret"},
-        }
-        result = Redactor().redact(payload)
-        self.assertEqual(result["card"]["secrets"], REDACTED)
-        self.assertEqual(result["auth"]["authorization"], REDACTED)
-        self.assertNotIn("塔钥匙", json.dumps(result, ensure_ascii=False))
-        self.assertEqual(payload["card"]["secrets"], ["塔钥匙"])
-
 
 def _written_kinds() -> set[str]:
     """静态扫描生产代码，收集所有写入记录流的 kind 字面量。"""
@@ -713,7 +700,7 @@ class RecordContractTest(unittest.TestCase):
         self.assertEqual(turns[0].status, "started_postcommit")
         self.assertEqual(turns[0].steps_committed, 1)
         terminal = Record(3, "turn_completed", {
-            "role_id": "a", "turn_id": "t1", "result": {},
+            "role_id": "a", "turn_id": "t1", "steps_committed": 1,
         })
         states = project_turn_ledger([*records, terminal])
         self.assertEqual(incomplete_turns(states), [])

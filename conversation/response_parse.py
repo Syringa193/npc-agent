@@ -10,20 +10,32 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from conversation.role.protocols import ResponseParser, ResultRouter
+from conversation.role.protocols import ResponseParser, ResultRouter, SayProjector
 from conversation.role.types import (
     HistoryEntry,
-    ModelResponse,
+    ParsedResponse,
     ResponseParseError,
-    ResultRouteContext,
+    ResultRoutingContext,
     RolePatch,
     RoleUpdate,
-    RuntimeCommands,
+    StepCommands,
     ToolCall,
     TrustLevel,
-    TurnProduct,
-    strip_code_fence,
+    StepProduct,
 )
+
+
+def _strip_code_fence(raw: str) -> str:
+    """剥掉 markdown 代码围栏，容忍本地模型常见的 JSON 包裹。"""
+    text = raw.strip()
+    if text.startswith("```"):
+        if "\n" in text:
+            text = text.split("\n", 1)[-1]
+        else:
+            text = text[3:]
+        if text.rstrip().endswith("```"):
+            text = text.rstrip()[:-3]
+    return text.strip()
 
 
 class DefaultResponseParser(ResponseParser):
@@ -72,20 +84,20 @@ class DefaultResponseParser(ResponseParser):
 
     def parse(
         self, raw: str, native_calls: tuple[ToolCall, ...] = ()
-    ) -> ModelResponse:
+    ) -> ParsedResponse:
         """解析 JSON 信封或纯文本，并合并原生工具调用。
 
         纯文本默认作为 say；JSON 只包含已声明顶层字段。文本工具与 native calls
         按 call_id 合并，同 id 内容冲突则拒绝。
         """
         if native_calls and not raw.strip():
-            return ModelResponse(say=None, tool_calls=_unique_calls(native_calls))
+            return ParsedResponse(say=None, tool_calls=_unique_calls(native_calls))
         try:
-            data = json.loads(strip_code_fence(raw))
+            data = json.loads(_strip_code_fence(raw))
         except json.JSONDecodeError as exc:
             stripped = raw.strip()
             if stripped and not stripped.startswith(("{", "[", "```")):
-                return ModelResponse(say=raw, tool_calls=_unique_calls(native_calls))
+                return ParsedResponse(say=raw, tool_calls=_unique_calls(native_calls))
             raise ResponseParseError(f"输出不是 JSON: {exc}") from exc
         if not isinstance(data, dict):
             raise ResponseParseError("输出顶层必须是 JSON 对象")
@@ -119,7 +131,7 @@ class DefaultResponseParser(ResponseParser):
             if previous is None:
                 tool_calls.append(call)
                 known_calls[call.call_id] = call
-        return ModelResponse(
+        return ParsedResponse(
             say=say,
             actions=actions,
             effects=effects,
@@ -127,9 +139,9 @@ class DefaultResponseParser(ResponseParser):
             tool_calls=tool_calls,
         )
 
-    def stream_projection(self) -> "SayStreamProjector":
+    def stream_projection(self) -> SayProjector:
         """返回默认 JSON/纯文本增量投影器；完整提交仍由 parse 决定。"""
-        return SayStreamProjector()
+        return _SayStreamProjector()
 
     @staticmethod
     def _tool_item(tool: dict) -> dict:
@@ -222,12 +234,12 @@ class DefaultResponseParser(ResponseParser):
 
 
 class DefaultResultRouter(ResultRouter):
-    """框架默认结果路由：say→history RoleUpdate + Runtime 输出。"""
+    """框架默认结果路由：say→history RoleUpdate + StepCommands。"""
 
     def route(
-        self, context: ResultRouteContext, response: ModelResponse
-    ) -> TurnProduct:
-        """把模型中间响应路由为 RolePatch 与 RuntimeCommands。"""
+        self, context: ResultRoutingContext, response: ParsedResponse
+    ) -> StepProduct:
+        """把模型中间响应路由为 RolePatch 与 StepCommands。"""
         updates = list(response.role_updates)
         if response.say:
             updates.append(
@@ -239,19 +251,14 @@ class DefaultResultRouter(ResultRouter):
                         source_id=context.role_id,
                         turn_id=context.token.turn_id,
                         lane="assistant",
-                        source_kind="role",
                         trust=TrustLevel.SYSTEM,
                         relation="self",
-                        identified=True,
-                        modality="auditory",
-                        renderer="self_speech",
-                        render_version=1,
                     ),
                 )
             )
-        return TurnProduct(
+        return StepProduct(
             role_patch=RolePatch(updates=tuple(updates)),
-            runtime=RuntimeCommands(
+            commands=StepCommands(
                 say=response.say,
                 actions=tuple(response.actions),
                 effects=tuple(response.effects),
@@ -262,7 +269,7 @@ class DefaultResultRouter(ResultRouter):
 _INCOMPLETE = object()
 
 
-class SayStreamProjector:
+class _SayStreamProjector:
     """从增量模型输出中投影可立即显示的顶层 say。
 
     纯文本响应直接输出增量；JSON 信封只在顶层 "say" 字符串值时输出。解析器
@@ -490,5 +497,4 @@ def _unique_calls(calls: tuple[ToolCall, ...] | list[ToolCall]) -> list[ToolCall
 __all__ = [
     "DefaultResponseParser",
     "DefaultResultRouter",
-    "SayStreamProjector",
 ]

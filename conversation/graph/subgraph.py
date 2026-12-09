@@ -64,4 +64,5 @@ class GraphScope:
             if self.allows(source, target)
         )
 
+
 __all__ = ["GraphScope"]

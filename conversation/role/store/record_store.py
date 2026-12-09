@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from conversation.role.store.json_file import atomic_write_text
+from conversation.role.store.json_file import atomic_write_text, reject_constant
 from conversation.role.types import Record
 
 log = logging.getLogger(__name__)
@@ -64,6 +64,20 @@ class MemoryRecordStore:
         """返回缓存中的末端序号。"""
         return self._records[-1].seq if self._records else 0
 
+    def replace_records(self, records: Sequence[Record]) -> None:
+        """用给定序号与内容整体替换记录流，供宿主导入存档。"""
+        normalized: list[Record] = []
+        previous = 0
+        for record in records:
+            if not isinstance(record, Record):
+                raise TypeError("replace_records 只接受 Record")
+            if record.seq <= previous:
+                raise ValueError("导入记录序号必须严格递增")
+            kind, value, _ = _validate_item(record.kind, record.data)
+            normalized.append(Record(record.seq, kind, value))
+            previous = record.seq
+        self._records = normalized
+
     def clear(self) -> None:
         """清空内存记录流。"""
         self._records.clear()
@@ -92,13 +106,6 @@ class JsonRecordStore:
         self._commit_signature: tuple[int, int] | None = None
         self._commit_valid_bytes = 0
         self._lock = threading.RLock()
-
-    @property
-    def latest_seq(self) -> int:
-        """返回记录流末端序号；空流为 0。"""
-        with self._lock:
-            offsets = self._ensure_offsets()
-            return offsets[-1][0] if offsets else 0
 
     def append(self, kind: str, data: Any) -> Record:
         """追加一条记录。"""
@@ -149,6 +156,13 @@ class JsonRecordStore:
                 return copy.deepcopy(records)
             return self._read_tail(after_seq, limit, kind)
 
+    @property
+    def latest_seq(self) -> int:
+        """返回记录流末端序号；空流为 0。"""
+        with self._lock:
+            offsets = self._ensure_offsets()
+            return offsets[-1][0] if offsets else 0
+
     def clear(self) -> None:
         """删除记录文件、提交标记、索引与缓存；不存在时跳过。"""
         with self._lock:
@@ -164,9 +178,11 @@ class JsonRecordStore:
                     path.unlink()
 
     def _ensure_committed_tail(self) -> None:
-        """按提交标记回卷未确认的尾部批次；标记缺失表示旧文件全部有效。"""
+        """按提交标记回卷未确认的尾部批次；非空文件缺少标记即视为损坏。"""
         committed = self._read_commit_size()
         if committed is None:
+            if self._path.exists() and self._path.stat().st_size:
+                raise ValueError(f"记录文件缺少提交标记: {self._path}")
             return
         size = self._path.stat().st_size if self._path.exists() else 0
         if size < committed:
@@ -213,7 +229,7 @@ class JsonRecordStore:
                 try:
                     raw = json.loads(
                         raw_line.decode("utf-8"),
-                        parse_constant=_reject_constant,
+                        parse_constant=reject_constant,
                     )
                 except (
                     UnicodeDecodeError,
@@ -287,9 +303,11 @@ class JsonRecordStore:
         return (stat.st_mtime_ns, stat.st_size)
 
     def _ensure_commit_marker(self, size: int) -> None:
-        """为旧文件或首次追加建立提交标记，之后批次才具备回卷边界。"""
+        """首次追加时建立提交标记；非空文件没有标记视为损坏。"""
         committed = self._read_commit_size()
         if committed is None:
+            if size:
+                raise ValueError(f"记录文件缺少提交标记: {self._path}")
             atomic_write_text(
                 self._commit_path,
                 json.dumps({"bytes": size}, ensure_ascii=False) + "\n",
@@ -417,7 +435,7 @@ class JsonRecordStore:
                 )
             try:
                 line = raw_line.decode("utf-8")
-                raw = json.loads(line, parse_constant=_reject_constant)
+                raw = json.loads(line, parse_constant=reject_constant)
                 record = _record_from_raw(
                     raw, len(records), line_number
                 )
@@ -465,7 +483,7 @@ class JsonRecordStore:
                 try:
                     raw = json.loads(
                         raw_line.decode("utf-8"),
-                        parse_constant=_reject_constant,
+                        parse_constant=reject_constant,
                     )
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise ValueError("记录尾部损坏") from exc
@@ -502,7 +520,7 @@ class JsonRecordStore:
                 try:
                     raw = json.loads(
                         raw_line.decode("utf-8"),
-                        parse_constant=_reject_constant,
+                        parse_constant=reject_constant,
                     )
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise ValueError("记录种类读取损坏") from exc
@@ -683,16 +701,6 @@ class SqliteRecordStore:
             self._connection.execute("PRAGMA busy_timeout=30000")
             self._connection.executescript(self._SCHEMA)
 
-    @property
-    def latest_seq(self) -> int:
-        """返回记录流末端序号；空库为 0。"""
-        with self._lock:
-            connection = self._ensure_open()
-            row = connection.execute(
-                "SELECT COALESCE(MAX(seq), 0) FROM records"
-            ).fetchone()
-            return int(row[0])
-
     def append(self, kind: str, data: Any) -> Record:
         """追加一条记录。"""
         return self.append_many([(kind, data)])[0]
@@ -758,6 +766,45 @@ class SqliteRecordStore:
             rows = connection.execute(sql, parameters).fetchall()
         return [self._decode_row(row) for row in rows]
 
+    @property
+    def latest_seq(self) -> int:
+        """返回记录流末端序号；空库为 0。"""
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM records"
+            ).fetchone()
+            return int(row[0])
+
+    def replace_records(self, records: Sequence[Record]) -> None:
+        """在单事务中用给定序号与内容整体替换记录流。"""
+        rows: list[tuple[int, str, str]] = []
+        previous = 0
+        for record in records:
+            if not isinstance(record, Record):
+                raise TypeError("replace_records 只接受 Record")
+            if record.seq <= previous:
+                raise ValueError("导入记录序号必须严格递增")
+            kind, _, encoded = _validate_item(record.kind, record.data)
+            rows.append((record.seq, kind, encoded))
+            previous = record.seq
+        with self._lock:
+            connection = self._ensure_open()
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute("DELETE FROM records")
+                connection.executemany(
+                    "INSERT INTO records(seq, kind, data) VALUES(?, ?, ?)",
+                    rows,
+                )
+                connection.execute("COMMIT")
+            except Exception:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    log.exception("SQLite 导入回滚失败: %s", self._path)
+                raise
+
     def clear(self) -> None:
         """清空全部记录，下一次追加重新从序号 1 开始。"""
         with self._lock:
@@ -791,7 +838,7 @@ class SqliteRecordStore:
         ):
             raise ValueError("SQLite 记录行形状错误")
         try:
-            data = json.loads(encoded, parse_constant=_reject_constant)
+            data = json.loads(encoded, parse_constant=reject_constant)
         except json.JSONDecodeError as exc:
             raise ValueError("SQLite 记录数据损坏") from exc
         return Record(seq, record_kind, data)
@@ -834,15 +881,10 @@ def _validate_item(kind: str, data: Any) -> tuple[str, Any, str]:
         raise ValueError("记录 kind 必须是非空字符串")
     try:
         encoded = json.dumps(data, ensure_ascii=False, allow_nan=False)
-        value = json.loads(encoded, parse_constant=_reject_constant)
+        value = json.loads(encoded, parse_constant=reject_constant)
     except (TypeError, ValueError) as exc:
         raise ValueError("记录 data 必须可 JSON 序列化") from exc
     return kind, value, encoded
-
-
-def _reject_constant(value: str) -> None:
-    """拒绝 JSON 非有限数字字面量。"""
-    raise ValueError(f"记录包含非有限 JSON 数字: {value}")
 
 
 __all__ = [

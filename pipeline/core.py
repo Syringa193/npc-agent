@@ -13,6 +13,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import Any
 
 from conversation.actions import ActionRegistry
 from conversation.effects import EffectRegistry
@@ -81,6 +82,7 @@ class Pipeline:
         stream_say: bool = False,
         tool_gateway: ToolGateway | None = None,
         runtime_cls: type[SingleRuntime] = SingleRuntime,
+        runtime_kwargs: dict[str, Any] | None = None,
         response_parser: ResponseParser | None = None,
         result_router: ResultRouter | None = None,
         role_write_policy: RoleWritePolicy | None = None,
@@ -99,6 +101,7 @@ class Pipeline:
         role_factory 构造直接持有依赖的 Role。response_parser/result_router 由
         装配期注入；自定义 tool gateway 必须同时提供执行与 schema。stream_say
         只开启提交前的台词增量投影，是否真正流出仍由 provider/输出端口能力决定。
+        runtime_kwargs 只承载 runtime_cls 的额外构造参数，不能覆盖本组合根的固定接缝。
         """
         self.events = EventStream()
         self.records = record_store
@@ -152,27 +155,32 @@ class Pipeline:
             ),
         )
 
-        self.runtime = runtime_cls(
-            output_sink=self._dispatcher,
-            events=self.events,
-            records=record_store,
-            roles=self.roles,
-            effects=self._effects,
-            action_registry=self._actions,
-            tool_registry=self._tools,
-            game_input=game_input,
-            max_concurrent_turns=max_concurrent_turns,
-            stream_say=stream_say,
-            inbound_gate=self._boundary.event_received,
-            inbound_middleware=self._boundary.inbound,
-            recovery_policy=recovery_policy,
-            recovery_cache_path=recovery_cache_path,
-            processing_timeout_seconds=processing_timeout_seconds,
-            usage_pricer=usage_pricer,
-            max_queued_turns=max_queued_turns,
-            queue_policy=queue_policy,
-            queue_timeout_seconds=queue_timeout_seconds,
-        )
+        try:
+            self.runtime = runtime_cls(
+                output_sink=self._dispatcher,
+                events=self.events,
+                records=record_store,
+                roles=self.roles,
+                effects=self._effects,
+                action_registry=self._actions,
+                tool_registry=self._tools,
+                game_input=game_input,
+                max_concurrent_turns=max_concurrent_turns,
+                stream_say=stream_say,
+                inbound_gate=self._boundary.event_received,
+                inbound_middleware=self._boundary.inbound,
+                recovery_policy=recovery_policy,
+                recovery_cache_path=recovery_cache_path,
+                processing_timeout_seconds=processing_timeout_seconds,
+                usage_pricer=usage_pricer,
+                max_queued_turns=max_queued_turns,
+                queue_policy=queue_policy,
+                queue_timeout_seconds=queue_timeout_seconds,
+                **(runtime_kwargs or {}),
+            )
+        except Exception:
+            role_store.close_checkpoints()
+            raise
 
     @property
     def recovery_report(self) -> RecoveryReport:
@@ -199,9 +207,9 @@ class Pipeline:
         *,
         ok: bool,
         reason: str = "resolved",
-    ) -> None:
-        """标记启动对账发现的未落地动作已处理。"""
-        self.runtime.resolve_action(
+    ) -> bool:
+        """标记启动对账发现的未落地动作已处理，返回事实是否落账。"""
+        return self.runtime.resolve_action(
             role_id, turn_id, action_id, ok=ok, reason=reason
         )
 
@@ -271,6 +279,12 @@ class Pipeline:
     async def submit(self, event: object) -> TurnResult | None:
         """提交一个外部信号；节点操作必须是 Effect，扩展事件走注册处理器。"""
         return await self.runtime.submit(event)
+
+    async def submit_effect(
+        self, effect: Effect, *, wait: bool = True
+    ) -> EffectReceipt:
+        """提交单条 effect，返回完整受理回执与可选回合结果。"""
+        return await self.runtime.submit_effect(effect, wait=wait)
 
     async def submit_batch(self, events: list[object]) -> list[TurnResult | None]:
         """按输入顺序提交外部信号，但不串行化角色执行。
@@ -357,9 +371,15 @@ class Pipeline:
         """在已安装的通道路由上启用或替换整张权限表。"""
         self.runtime.enable_channel_permissions(permissions)
 
-    def direct_speech(self, turn_id: str, targets: Iterable[str]) -> None:
-        """标记一个回合的定向受众。"""
-        self.runtime.direct_speech(turn_id, targets)
+    def direct_speech(
+        self,
+        turn_id: str,
+        targets: Iterable[str],
+        *,
+        visible: bool = False,
+    ) -> None:
+        """标记一个回合的定向受众与身份可见性。"""
+        self.runtime.direct_speech(turn_id, targets, visible=visible)
 
     def clear_direct_speech(self, turn_id: str) -> None:
         """清除一个回合的定向受众。"""

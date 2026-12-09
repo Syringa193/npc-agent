@@ -20,13 +20,15 @@ from typing import Any
 from conversation.role.hooks.api import RoleHookAPI
 from conversation.role.protocols import ToolGateway
 from conversation.role.types import (
+    HeuristicTokenCounter,
     Message,
-    ModelResponse,
+    ParsedResponse,
     RoleHookContext,
     ToolCall,
     ToolExchange,
     ToolResult,
     to_jsonable,
+    truncate_text_to_tokens,
 )
 
 
@@ -189,7 +191,7 @@ def _matches_type(value: Any, expected: str) -> bool:
     return False
 
 
-def tool_call_envelope(response: ModelResponse) -> str:
+def tool_call_envelope(response: ParsedResponse) -> str:
     """只序列化工具调用，作为 transcript 的 assistant 声明。
 
     step 的 say/actions/effects/role_updates 已经作为真实输出提交到历史，
@@ -317,11 +319,6 @@ def limit_tool_exchange(
             text = str(result.content)
 
     if spill_dir is not None and spill_threshold_tokens > 0:
-        from conversation.role.context.token_counter import (
-            HeuristicTokenCounter,
-            truncate_text_to_tokens,
-        )
-
         counter = HeuristicTokenCounter()
         if counter.estimate(text) > spill_threshold_tokens:
             path = _spill_text(text, spill_dir, exchange)

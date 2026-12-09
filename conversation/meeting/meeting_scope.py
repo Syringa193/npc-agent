@@ -47,6 +47,7 @@ class MeetingScope:
     status: str = "open"
     reason: str = ""
     cancel_reason: str = ""
+    closing: bool = False
     round_no: int = 1
     acts: list[MeetingAct] = field(default_factory=list)
     attempted: list[str] = field(default_factory=list)
@@ -117,12 +118,13 @@ class MeetingScope:
         return len(self.attempted) >= len(self.members)
 
     def advance_round(self) -> None:
-        """进入下一轮并清空本轮尝试记录。"""
+        """进入下一轮并清空本轮尝试与点名候选。"""
         self.round_no += 1
         self.attempted.clear()
+        self.requested.clear()
 
     def begin_act(self, turn: MeetingTurn, act_id: str) -> None:
-        """记录当前话轮，供 ResponseParsed 与 HistoryCommitted 关联。
+        """记录当前话轮，供 ResponseParsed 与 RolePatchCommitted 关联。
 
         begin_act 必须与 end_act 成对；动作列表在开始时清空，取消路径也要清理，
         防止上一轮动作泄漏到下一轮。
@@ -251,12 +253,13 @@ class SessionBoundary:
         """绑定会话索引。"""
         self._sessions = sessions
 
-    def route(self, effect: Effect) -> Effect | EffectDrop:
+    def route(self, effect: Effect, *, commit: bool = True) -> Effect | EffectDrop:
         """执行会话边界、私有边与私有任务静音规则。
 
         同一会话角色不能跨会或越边；当前话轮同时受 audience 与 visible_to 约束。
         请求激活只登记候选并降为 NEVER，实际开工由 floor 决定；外部输入仅允许
-        perceive/speech/cancel，且一律静音。
+        perceive/speech/cancel，且一律静音。commit=False 只做拒绝/盖章，不写入
+        候选，供 middleware 与因果校验前的预检使用。
         """
         source_scope = self._sessions.for_role(effect.source_id)
         target_scope = self._sessions.for_role(effect.target_id)
@@ -282,6 +285,8 @@ class SessionBoundary:
                 if effect.target_id not in source_scope.current_visible_to:
                     return EffectDrop(effect, "not_visible")
             if effect.activation in (Activation.AUTO, Activation.FORCE):
+                if not commit:
+                    return stamped
                 source_scope.request_candidate(effect.target_id)
                 return replace(stamped, activation=Activation.NEVER)
             return stamped

@@ -13,7 +13,7 @@ from pathlib import Path
 from conversation.role.context.builder import ContextBuilder
 from conversation.role.store.record_store import JsonRecordStore
 from conversation.role.types import LLMResponse
-from conversation.extension.meeting import MeetingRequest, MeetingRuntime
+from conversation.meeting import MeetingRequest, MeetingRuntime
 from conversation.runtime import SingleRuntime
 from conversation.runtime.role_runtime import RoleRuntime
 from conversation.turn_events import TurnRecovered
@@ -108,7 +108,7 @@ async def _run(mode: str, directory: str, marker: Path) -> None:
             return EffectResult(True, "blocked")
 
         pipeline.runtime.effects.register(
-            "block", block_effect, "阻塞效果", declarable=True
+            "block", block_effect, declarable=True
         )
     if mode == "recover":
         async def hold_recovered(event):

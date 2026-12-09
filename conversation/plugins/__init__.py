@@ -9,8 +9,8 @@
 角色/运行时只读投影在 runtime/views.py，工具注册与执行在 role/agent/tools.py。
 当前项目的默认实现已按功能归位（runtime/graph/scheduler/actions/effects），本包
 不再存放 defaults 实例；外界插件通过 setup(api) 注册自己的实现。接口插件在
-interfaces（Pipeline 管），角色钩子在 role/hooks（role 域管）；需要替换流程的
-复杂扩展放 conversation/extension/，纯输入侧工具（组索引等）放 inbound/。
+interfaces（Pipeline 管），角色钩子在 role/hooks（role 域管）；多角色会议协议在
+conversation/meeting/，纯输入侧工具（组索引等）放 inbound/。
 """
 
 from .api import PluginAPI

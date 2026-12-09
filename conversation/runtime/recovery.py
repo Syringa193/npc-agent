@@ -32,9 +32,12 @@ from conversation.types import (
 
 TERMINAL_KINDS = frozenset({"turn_completed", "turn_aborted", "turn_recovered"})
 TURN_LEDGER_SNAPSHOT = "turn_ledger_snapshot"
-RECOVERY_CACHE_VERSION = 6
+RECOVERY_CACHE_VERSION = 7
 
 log = logging.getLogger(__name__)
+
+
+# -- 账本与缓存类型 --------------------------------------------------------
 
 
 @dataclass
@@ -66,6 +69,9 @@ class RecoveryCache:
     restart_intents: dict[str, dict[str, Any]]
     usage_turns: dict[str, dict[str, Any]] = field(default_factory=dict)
     anchor: dict[str, str] | None = None
+
+
+# -- 启动缓存 --------------------------------------------------------------
 
 
 def record_fingerprint(record: Record | None) -> dict[str, str] | None:
@@ -191,6 +197,9 @@ def settle_recovered_states(
     return settled
 
 
+# -- 记录折叠 --------------------------------------------------------------
+
+
 def fold_action_outbox(
     records: Iterable[Record],
     *,
@@ -272,6 +281,9 @@ def fold_restart_intents(
                         data.get("observation_seq")
                     ),
                     "required": _required(data),
+                    "restart_attempts": _non_negative_int(
+                        data.get("restart_attempts")
+                    ),
                 }
         elif record.kind in {"turn_ticket", "turn_started"}:
             intent = intents.get(role_id)
@@ -284,66 +296,6 @@ def fold_restart_intents(
             if origin == intent.get("turn_id"):
                 intents.pop(role_id, None)
     return intents
-
-
-def effect_payload(effect: Effect) -> dict[str, Any]:
-    """把 Effect 编码为记录中可持久化、可重建的完整载荷。"""
-    return {
-        "source_id": effect.source_id,
-        "target_id": effect.target_id,
-        "kind": effect.kind,
-        "data": copy.deepcopy(effect.data),
-        "message_role": effect.message_role,
-        "activation": effect.activation.value,
-        "preempt": effect.preempt,
-        "reason": effect.reason,
-        "meta": copy.deepcopy(effect.meta),
-        "idempotency_key": effect.idempotency_key,
-    }
-
-
-def effect_from_data(data: Any) -> Effect | None:
-    """从记录中的 JSON 投影重建 Effect；非法数据返回 None。
-
-    记录直接带 activation/preempt；缺失字段按默认值处理。重启时没有活跃
-    Turn，preempt 只作为审计事实保留。
-    """
-    if not isinstance(data, dict):
-        return None
-    try:
-        activation, preempt = _decode_activation(data)
-        return Effect(
-            source_id=str(data.get("source_id", "")),
-            target_id=str(data.get("target_id", "")),
-            kind=str(data.get("kind", "")),
-            data=dict(data.get("data") or {}),
-            message_role=str(data.get("message_role", "system")),
-            activation=activation,
-            preempt=preempt,
-            reason=str(data.get("reason", "")),
-            meta=dict(data.get("meta") or {}),
-            idempotency_key=str(data.get("idempotency_key", "")),
-        )
-    except (TypeError, ValueError):
-        return None
-
-
-def restart_turn_from_intent(
-    data: dict[str, Any],
-) -> IncompleteTurn | None:
-    """把持久化的重开意图还原为可再次发票的未完成回合。"""
-    trigger = effect_from_data(data.get("trigger"))
-    role_id = data.get("role_id")
-    if trigger is None or not isinstance(role_id, str) or not role_id:
-        return None
-    return IncompleteTurn(
-        role_id=role_id,
-        turn_id=str(data.get("turn_id", "")),
-        status="started_precommit",
-        trigger=trigger,
-        observation_seq=_non_negative_int(data.get("observation_seq")),
-        required=_required(data),
-    )
 
 
 def latest_snapshots(records: Iterable[Record]) -> dict[str, Record]:
@@ -391,6 +343,7 @@ def project_turn_ledger(
     states: dict[str, LedgerState] = copy.deepcopy(initial or {})
 
     def state_for(role_id: str) -> LedgerState:
+        """取或创建角色账本状态。"""
         state = states.get(role_id)
         if state is None:
             state = LedgerState(role_id)
@@ -476,6 +429,78 @@ def _apply_snapshot(state: LedgerState, data: dict[str, Any]) -> None:
     state.pending = dict(pending) if isinstance(pending, dict) else None
 
 
+# -- Effect 编解码 ---------------------------------------------------------
+
+
+def effect_payload(effect: Effect) -> dict[str, Any]:
+    """把 Effect 编码为记录中可持久化、可重建的完整载荷。"""
+    return {
+        "source_id": effect.source_id,
+        "target_id": effect.target_id,
+        "kind": effect.kind,
+        "data": copy.deepcopy(effect.data),
+        "message_role": effect.message_role,
+        "activation": effect.activation.value,
+        "preempt": effect.preempt,
+        "reason": effect.reason,
+        "meta": copy.deepcopy(effect.meta),
+        "idempotency_key": effect.idempotency_key,
+    }
+
+
+def effect_from_data(data: Any) -> Effect | None:
+    """从记录中的 JSON 投影重建 Effect；非法数据返回 None。
+
+    记录直接带 activation/preempt；缺失字段按默认值处理。重启时没有活跃
+    Turn，preempt 只作为审计事实保留。
+    """
+    if not isinstance(data, dict):
+        return None
+    try:
+        activation, preempt = _decode_activation(data)
+        return Effect(
+            source_id=str(data.get("source_id", "")),
+            target_id=str(data.get("target_id", "")),
+            kind=str(data.get("kind", "")),
+            data=dict(data.get("data") or {}),
+            message_role=str(data.get("message_role", "system")),
+            activation=activation,
+            preempt=preempt,
+            reason=str(data.get("reason", "")),
+            meta=dict(data.get("meta") or {}),
+            idempotency_key=str(data.get("idempotency_key", "")),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def restart_turn_from_intent(
+    data: dict[str, Any],
+) -> IncompleteTurn | None:
+    """把持久化的重开意图还原为可再次发票的未完成回合。"""
+    trigger = effect_from_data(data.get("trigger"))
+    role_id = data.get("role_id")
+    if trigger is None or not isinstance(role_id, str) or not role_id:
+        return None
+    attempts = _non_negative_int(data.get("restart_attempts"))
+    meta = dict(data.get("meta") or {})
+    if attempts:
+        meta["restart_attempts"] = attempts
+    return IncompleteTurn(
+        role_id=role_id,
+        turn_id=str(data.get("turn_id", "")),
+        status="started_precommit",
+        trigger=trigger,
+        observation_seq=_non_negative_int(data.get("observation_seq")),
+        required=_required(data),
+        restart_attempts=attempts,
+        ticket_meta=meta,
+    )
+
+
+# -- 对账报告 --------------------------------------------------------------
+
+
 def incomplete_turns(
     states: dict[str, LedgerState],
 ) -> list[IncompleteTurn]:
@@ -495,7 +520,6 @@ def incomplete_turns(
                         if committed
                         else "started_precommit"
                     ),
-                    phase=str(data.get("phase", "started")),
                     trigger=trigger,
                     observation_seq=_non_negative_int(
                         data.get("observation_seq")
@@ -505,6 +529,7 @@ def incomplete_turns(
                     steps_committed=_non_negative_int(
                         data.get("steps_committed")
                     ),
+                    restart_attempts=_restart_attempts(data.get("meta")),
                     ticket_meta=dict(data.get("meta") or {}),
                 )
             )
@@ -520,6 +545,7 @@ def incomplete_turns(
                         data.get("observation_seq")
                     ),
                     required=_required(data),
+                    restart_attempts=_restart_attempts(data.get("meta")),
                     ticket_meta=dict(data.get("meta") or {}),
                 )
             )
@@ -624,6 +650,9 @@ def ledger_snapshot_data(state: LedgerState) -> dict[str, Any]:
     }
 
 
+# -- 私有解析 --------------------------------------------------------------
+
+
 def _load_state(state: LedgerState, raw: dict[str, Any]) -> bool:
     """从缓存数据恢复单角色账本；形状错误返回 False。"""
     for name in ("open_turn", "admitted", "pending", "last_terminal"):
@@ -671,6 +700,13 @@ def _decode_activation(data: dict[str, Any]) -> tuple[Activation, bool]:
 def _required(data: dict[str, Any]) -> bool:
     """读取必跑标记；缺失或非布尔值按 False。"""
     return data.get("required") is True
+
+
+def _restart_attempts(meta: Any) -> int:
+    """读取重开票 meta 中已经消费过的重开次数。"""
+    if not isinstance(meta, dict):
+        return 0
+    return _non_negative_int(meta.get("restart_attempts"))
 
 
 __all__ = [

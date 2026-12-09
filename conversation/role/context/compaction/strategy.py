@@ -23,16 +23,19 @@ def _round_chars(round_messages: list[Message]) -> int:
 def _split_rounds(history: CompactedHistory) -> list[list[Message]]:
     """按 user 边界切轮，assistant/tool 消息跟随当前轮。
 
-    工具调用与结果必须留在同一轮，避免裁剪拆散原生工具协议；轮首之前的
-    system/assistant 消息归入第一轮。
+    工具调用与结果必须留在同一轮，避免裁剪拆散原生工具协议；第一个 user
+    之前的 system/assistant 消息归入第一轮，而不是单独成为一轮。
     """
     rounds: list[list[Message]] = []
     current: list[Message] = []
+    started = False
     for message in history:
-        if message.role == "user" and current:
+        if message.role == "user" and started:
             rounds.append(current)
             current = []
         current.append(message)
+        if message.role == "user":
+            started = True
     if current:
         rounds.append(current)
     return rounds

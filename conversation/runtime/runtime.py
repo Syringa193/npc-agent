@@ -19,7 +19,7 @@ import itertools
 import json
 import logging
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -29,7 +29,11 @@ from conversation.activation import (
     ActivationBindings,
     install_activation as install_default_activation,
 )
-from conversation.effects import EffectRegistry
+from conversation.effects import (
+    EffectRegistry,
+    effect_turn_id,
+    internal_cancel,
+)
 from conversation.graph import Graph
 from conversation.plugins.host import PluginHost
 from conversation.plugins.precommit import PrecommitChain
@@ -45,7 +49,7 @@ from conversation.role.types import (
     RoleViewOptions,
     RoleWriter,
     TrustLevel,
-    TurnProduct,
+    StepProduct,
     TurnToken,
     to_jsonable,
 )
@@ -67,6 +71,7 @@ from conversation.turn_events import (
     InboundEventDropped,
     RoleClosed,
     RoleOpened,
+    TicketCanceled,
     TurnAborted,
     TurnCompleted,
     TurnRecovered,
@@ -75,6 +80,7 @@ from conversation.turn_events import (
 from conversation.types import (
     Activation,
     ActivationStrategy,
+    AdmissionTicket,
     Effect,
     EffectDrop,
     EffectReceipt,
@@ -88,11 +94,8 @@ from conversation.types import (
     RecoveryAction,
     RecoveryPolicy,
     RecoveryReport,
-    RuntimeResolution,
     TurnAbortOutcome,
     TurnResult,
-    effect_turn_id,
-    internal_cancel,
 )
 
 from .output import OutputGateway
@@ -118,13 +121,13 @@ from .recovery import (
     settle_recovered_states,
 )
 from .role_runtime import RoleRuntime
-from .usage import UsagePricer
+from .turn import ResolvedStep
 from .views import (
     PluginGameView,
     PluginRecords,
     PluginViews,
-    RoleRuntimeViews,
-    RoleViews,
+    RoleRuntimeViewSet,
+    RoleViewSet,
     SchedulerView,
     TopologyView,
     read_role_game_view,
@@ -137,7 +140,8 @@ class SingleRuntime:
     """单角色对话门面，装配角色、调度、拓扑与插件并协调回合。
 
     只通过 RoleManager 访问角色，所有跨角色影响都走 deliver_effect；本类拥有
-    结构事件与节点事件门面，extension 可继承替换骨架而不修改核心实现。
+    结构事件与节点事件门面，MeetingRuntime 等主体会话运行时继承并替换骨架，
+    不修改单角色执行机制。
     """
 
     _role_runtime_class: type[RoleRuntime] = RoleRuntime
@@ -158,10 +162,11 @@ class SingleRuntime:
         inbound_gate: Callable | None = None,
         inbound_middleware: Callable | None = None,
         recovery_policy: RecoveryPolicy | None = None,
+        recovery_restart_limit: int = 3,
         dedup_window: int = 10000,
         recovery_cache_path: str | Path | None = None,
         processing_timeout_seconds: float | None = None,
-        usage_pricer: UsagePricer | None = None,
+        usage_pricer: Callable[[str, Mapping[str, Any]], float] | None = None,
         max_queued_turns: int | None = None,
         queue_policy: str = "discard",
         queue_timeout_seconds: float | None = None,
@@ -181,6 +186,7 @@ class SingleRuntime:
             events.on_event(TurnCompleted, self._on_turn_completed),
             events.on_event(TurnAborted, self._on_turn_aborted),
             events.on_event(TurnSettled, self._on_turn_settled),
+            events.on_event(TicketCanceled, self._on_ticket_canceled),
         ]
         self._max_concurrent_turns = max(1, int(max_concurrent_turns))
         self._max_queued_turns = max_queued_turns
@@ -191,10 +197,12 @@ class SingleRuntime:
         self._precommit_policy = PrecommitChain()
         self._output_gateway = self._create_output_gateway(output_sink)
         self._runtimes: dict[str, RoleRuntime] = {}
-        self._seq = itertools.count(1)
+        # 以记录水位为起点，避免重启后复用旧 turn_id。
+        self._seq = itertools.count(self._record_watermark() + 1)
         self._inbound_handlers: dict[type, Callable] = {}
         self._closed = False
         self._recovery_policy = recovery_policy
+        self._recovery_restart_limit = max(0, int(recovery_restart_limit))
         self._recovered = False
         self._recovery_lock = asyncio.Lock()
         self._recovery_restarts: dict[str, IncompleteTurn] = {}
@@ -219,9 +227,9 @@ class SingleRuntime:
         self.recovery_report = RecoveryReport()
 
         self.plugin_views = PluginViews(
-            roles=RoleViews(self.roles),
+            roles=RoleViewSet(self.roles),
             topology=TopologyView(self._graph),
-            runtimes=RoleRuntimeViews(self),
+            runtimes=RoleRuntimeViewSet(self),
             scheduler=SchedulerView(self._scheduler),
             game=PluginGameView(self._game_input),
             records=PluginRecords(records),
@@ -256,17 +264,12 @@ class SingleRuntime:
             records=self.records,
         )
 
-    @property
-    def processing_timeout_seconds(self) -> float | None:
-        """回合内系统处理预算（不含模型等待）；None 表示不额外限制。"""
-        return self._processing_timeout_seconds
-
     # -- 回合协调（供 Turn 调用） ------------------------------------------
-    def resolve_turn_product(self, product: TurnProduct) -> RuntimeResolution:
+    def resolve_step_product(self, product: StepProduct) -> ResolvedStep:
         """在提交前解析 Runtime 命令规格，失败则不写 Role。"""
-        commands = product.runtime
+        commands = product.commands
         if commands.say is not None and not isinstance(commands.say, str):
-            raise TypeError("RuntimeCommands.say 必须是字符串或 None")
+            raise TypeError("StepCommands.say 必须是字符串或 None")
         actions = tuple(
             self._action_registry.parse(item) for item in commands.actions
         )
@@ -275,7 +278,7 @@ class SingleRuntime:
             if not isinstance(item, dict) or not isinstance(item.get("kind"), str):
                 raise TypeError("效果规格必须是带 kind 的对象")
             effects.append(self.effects.parse_declarable(item["kind"], item))
-        return RuntimeResolution(
+        return ResolvedStep(
             product=product,
             response=GameResponse(say=commands.say, actions=list(actions)),
             effects=tuple(effects),
@@ -298,10 +301,8 @@ class SingleRuntime:
     # -- 核心内置 effect handler -----------------------------------------
     def _install_core_effects(self) -> None:
         """注册核心内置 kind：perceive / cancel。"""
-        self.effects.register(
-            "perceive", self._effect_perceive, "记录感知观察（先记录后排队）"
-        )
-        self.effects.register("cancel", self._effect_cancel, "取消节点当前工作")
+        self.effects.register("perceive", self._effect_perceive)
+        self.effects.register("cancel", self._effect_cancel)
 
     @staticmethod
     def _effect_perceive(node: EffectTarget, effect: Effect) -> EffectResult:
@@ -385,6 +386,7 @@ class SingleRuntime:
                 restart.observation_seq,
                 required=restart.required,
                 origin_turn_id=restart.turn_id,
+                meta=restart.ticket_meta,
             )
         pending_restore = self._recovery_pending.pop(role_id, None)
         if pending_restore is not None and pending_restore.trigger is not None:
@@ -394,9 +396,94 @@ class SingleRuntime:
                 pending_restore.trigger,
                 pending_restore.observation_seq,
                 required=pending_restore.required,
+                meta=pending_restore.ticket_meta,
             )
         return view
 
+    async def close_role(
+        self,
+        role_id: str,
+        reason: str = "",
+        *,
+        drain: bool = True,
+        drain_timeout: float | None = 30.0,
+    ) -> None:
+        """先禁止新输入并收尾工作，归档成功后才拆除节点与拓扑。
+
+        默认 drain：让活跃 Turn 完成提交/交付，超时后才强制取消。全局 runtime
+        关闭可以显式 `drain=False`，避免单个模型请求拖慢整体退出。
+        """
+        role_runtime = self.get_role_runtime(role_id)
+        committed_turn = None
+        if role_runtime is not None:
+            previous_last = role_runtime.last_turn
+            active = role_runtime.active_turn
+            if drain:
+                await role_runtime.drain("role_closed", drain_timeout)
+                await role_runtime.wait_idle()
+            else:
+                role_runtime.enabled = False
+                await self._cancel_node(role_id, "role_closed")
+            settled = role_runtime.last_turn
+            if active is not None and active.committed:
+                committed_turn = active
+            elif (
+                settled is not None
+                and settled is not previous_last
+                and settled.committed
+            ):
+                committed_turn = settled
+        try:
+            closed = self.roles.close(role_id)
+        except Exception:
+            if role_runtime is not None:
+                role_runtime.enabled = True
+            raise
+        self._graph.remove_member(role_id)
+        self._runtimes.pop(role_id, None)
+        if role_runtime is not None or closed:
+            self._activation.clear_role_strategy(role_id)
+        if committed_turn is not None:
+            await self.events.emit(
+                CompensationNeeded(
+                    role_id=role_id,
+                    turn_id=committed_turn.token.turn_id,
+                    kind="close_postcommit",
+                    reason=reason,
+                )
+            )
+        if role_runtime is not None or closed:
+            await self.events.emit(RoleClosed(role_id, reason))
+
+    async def close(self, reason: str = "runtime_closed") -> None:
+        """关闭全部角色与调度器；单个角色归档失败不阻止其余清理。"""
+        if self._closed:
+            return
+        self._closed = True
+        for unsubscribe in self._turn_unsubscribers:
+            unsubscribe()
+        self._turn_unsubscribers.clear()
+        try:
+            await self.plugins.close()
+            for role_id in list(self._runtimes):
+                try:
+                    await self.close_role(role_id, reason, drain=False)
+                except Exception:
+                    log.exception("[%s] 关闭角色失败", role_id)
+        finally:
+            self._activation.close()
+            await self._scheduler.close()
+            self._flush_recovery_cache()
+
+    async def _cancel_node(self, role_id: str, reason: str) -> None:
+        """生命周期取消：走节点 effect 入口并等待静默；不经过路由中间件。"""
+        role_runtime = self.get_role_runtime(role_id)
+        if role_runtime is None:
+            return
+        await role_runtime.receive_effect(internal_cancel(role_id, reason))
+        await role_runtime.wait_idle()
+
+    # -- 启动对账与恢复 --------------------------------------------------
     async def _ensure_recovered(self) -> None:
         """启动对账的唯一入口；并发首次 open_role 共享同一次对账。"""
         if self._recovered:
@@ -431,7 +518,7 @@ class SingleRuntime:
         turns = self._upgrade_phantom_commits(turns)
         actions = tuple(outbox_actions(self._action_intents))
         effects = tuple(outbox_effects(self._effect_intents))
-        self.recovery_report = RecoveryReport(turns, actions, effects)
+        reported_turns: list[IncompleteTurn] = []
         for action in actions:
             await self.events.emit(
                 ActionRecoveryNeeded(
@@ -454,14 +541,23 @@ class SingleRuntime:
         pending_candidates: dict[str, IncompleteTurn] = {}
 
         def stash_restart(turn: IncompleteTurn) -> None:
-            """登记重开意图与持久化重开事实。"""
-            self._recovery_restarts[turn.role_id] = turn
+            """登记下一次重开意图，并把已消费次数带入新票。"""
+            attempts = turn.restart_attempts + 1
+            meta = dict(turn.ticket_meta)
+            meta["restart_attempts"] = attempts
+            self._recovery_restarts[turn.role_id] = replace(
+                turn,
+                restart_attempts=attempts,
+                ticket_meta=meta,
+            )
             self._restart_intents[turn.role_id] = {
                 "role_id": turn.role_id,
                 "turn_id": turn.turn_id,
                 "trigger": to_jsonable(turn.trigger),
                 "observation_seq": turn.observation_seq,
                 "required": turn.required,
+                "restart_attempts": attempts,
+                "meta": to_jsonable(meta),
             }
 
         for turn in turns:
@@ -471,6 +567,21 @@ class SingleRuntime:
                 if meeting_id
                 else self._recovery_action(turn)
             )
+            restart_exhausted = (
+                action is RecoveryAction.REPAIR_AND_RESTART
+                and turn.status != "pending"
+                and turn.restart_attempts >= self._recovery_restart_limit
+            )
+            if restart_exhausted:
+                action = RecoveryAction.REPAIR
+                turn = replace(turn, restart_exhausted=True)
+                log.warning(
+                    "[%s] 重开次数已达上限 %d，回合只修复不重开: %s",
+                    turn.role_id,
+                    self._recovery_restart_limit,
+                    turn.turn_id,
+                )
+            reported_turns.append(turn)
             self._append_record(
                 "turn_recovered",
                 {
@@ -480,6 +591,8 @@ class SingleRuntime:
                     "status": turn.status,
                     "committed": turn.committed,
                     "steps_committed": turn.steps_committed,
+                    "restart_attempts": turn.restart_attempts,
+                    "restart_exhausted": turn.restart_exhausted,
                     "trigger": turn.trigger,
                     "observation_seq": turn.observation_seq,
                     "required": turn.required,
@@ -494,6 +607,8 @@ class SingleRuntime:
                     status=turn.status,
                     committed=turn.committed,
                     steps_committed=turn.steps_committed,
+                    restart_attempts=turn.restart_attempts,
+                    restart_exhausted=turn.restart_exhausted,
                     reason="startup_reconcile",
                 )
             )
@@ -532,12 +647,69 @@ class SingleRuntime:
             # 等下一条输入或宿主显式处理。有重开票的角色也先登记 pending，
             # 由重开回合 settle 后按正常路径放行。
             self._recovery_pending[role_id] = turn
+
+        def attempts_of(intent: dict[str, Any]) -> int:
+            """读取重开意图中已消费的次数；非法值按 0。"""
+            value = intent.get("restart_attempts")
+            if isinstance(value, bool) or not isinstance(value, int):
+                return 0
+            return max(0, value)
+
+        for role_id, intent in list(self._restart_intents.items()):
+            if role_id in self._recovery_restarts:
+                continue
+            attempts = attempts_of(intent)
+            if attempts < self._recovery_restart_limit:
+                continue
+            turn = restart_turn_from_intent(intent)
+            self._restart_intents.pop(role_id, None)
+            if turn is None:
+                continue
+            parked = replace(turn, restart_exhausted=True)
+            reported_turns.append(parked)
+            log.warning(
+                "[%s] 持久化重开意图已达上限 %d，不再自动重开: %s",
+                role_id,
+                self._recovery_restart_limit,
+                turn.turn_id,
+            )
+            self._append_record(
+                "turn_recovered",
+                {
+                    "role_id": role_id,
+                    "turn_id": turn.turn_id,
+                    "action": RecoveryAction.REPAIR.value,
+                    "status": turn.status,
+                    "committed": False,
+                    "steps_committed": 0,
+                    "restart_attempts": attempts,
+                    "restart_exhausted": True,
+                    "trigger": turn.trigger,
+                    "observation_seq": turn.observation_seq,
+                    "required": turn.required,
+                    "reason": "restart_limit",
+                },
+            )
+            await self.events.emit(
+                TurnRecovered(
+                    role_id=role_id,
+                    turn_id=turn.turn_id,
+                    action=RecoveryAction.REPAIR.value,
+                    status=turn.status,
+                    restart_attempts=attempts,
+                    restart_exhausted=True,
+                    reason="restart_limit",
+                )
+            )
         for role_id, intent in self._restart_intents.items():
             if role_id in self._recovery_restarts:
                 continue
             turn = restart_turn_from_intent(intent)
             if turn is not None:
                 self._recovery_restarts[role_id] = turn
+        self.recovery_report = RecoveryReport(
+            tuple(reported_turns), actions, effects
+        )
         for state in states.values():
             self._append_record(
                 TURN_LEDGER_SNAPSHOT, ledger_snapshot_data(state)
@@ -679,6 +851,53 @@ class SingleRuntime:
         except Exception:
             log.exception("启动缓存刷新失败")
 
+    def _upgrade_phantom_commits(
+        self, turns: tuple[IncompleteTurn, ...]
+    ) -> tuple[IncompleteTurn, ...]:
+        """把历史已落盘但缺提交标记的悬空回合识别为已提交，只修复不重开。
+
+        关闭 RoleStore.save 与 role_patch_committed 之间的掉电窗口：历史条目
+        带 turn_id/step 戳，检测到即说明提交事实已持久化，重开会产生重复台词。
+        """
+        if not any(turn.status == "started_precommit" for turn in turns):
+            return turns
+        history_records = self.records.read(kind="msg_append")
+        upgraded = []
+        for turn in turns:
+            if turn.status == "started_precommit" and turn.turn_id:
+                detected = detect_committed_steps(
+                    history_records,
+                    role_id=turn.role_id,
+                    turn_id=turn.turn_id,
+                )
+                if detected > turn.steps_committed:
+                    turn = replace(
+                        turn,
+                        status="started_postcommit",
+                        committed=True,
+                        steps_committed=detected,
+                    )
+            upgraded.append(turn)
+        return tuple(upgraded)
+
+    def _recovery_action(self, turn: IncompleteTurn) -> RecoveryAction:
+        """默认修复并重开提交前 Turn；提交后只修复，不能重放输出。"""
+        if turn.status == "started_postcommit":
+            return RecoveryAction.REPAIR
+        if self._recovery_policy is not None:
+            action = self._recovery_policy(turn)
+            if isinstance(action, RecoveryAction):
+                return action
+        return RecoveryAction.REPAIR_AND_RESTART
+
+    def _record_watermark(self) -> int:
+        """读取当前记录流末端序号；存储实现保证连续序号。"""
+        latest = getattr(self.records, "latest_seq", None)
+        if isinstance(latest, int) and not isinstance(latest, bool):
+            return latest
+        records = self.records.read()
+        return records[-1].seq if records else 0
+
     def resolve_action(
         self,
         role_id: str,
@@ -687,8 +906,8 @@ class SingleRuntime:
         *,
         ok: bool,
         reason: str = "resolved",
-    ) -> None:
-        """把启动对账发现的未落地动作标记为已处理，供下次启动对账。"""
+    ) -> bool:
+        """把启动对账发现的未落地动作标记为已处理，返回事实是否落账。"""
         record = self._append_record(
             "action_result",
             {
@@ -704,13 +923,14 @@ class SingleRuntime:
             },
         )
         if record is None:
-            return
+            return False
         self._action_intents.pop(action_id, None)
         self.recovery_report = RecoveryReport(
             self.recovery_report.turns,
             tuple(outbox_actions(self._action_intents)),
             self.recovery_report.effects,
         )
+        return True
 
     def resolve_effect(
         self,
@@ -754,53 +974,7 @@ class SingleRuntime:
         )
         return True
 
-    def _upgrade_phantom_commits(
-        self, turns: tuple[IncompleteTurn, ...]
-    ) -> tuple[IncompleteTurn, ...]:
-        """把历史已落盘但缺提交标记的悬空回合识别为已提交，只修复不重开。
-
-        关闭 RoleStore.save 与 role_patch_committed 之间的掉电窗口：历史条目
-        带 turn_id/step 戳，检测到即说明提交事实已持久化，重开会产生重复台词。
-        """
-        if not any(turn.status == "started_precommit" for turn in turns):
-            return turns
-        history_records = self.records.read(kind="msg_append")
-        upgraded = []
-        for turn in turns:
-            if turn.status == "started_precommit" and turn.turn_id:
-                detected = detect_committed_steps(
-                    history_records,
-                    role_id=turn.role_id,
-                    turn_id=turn.turn_id,
-                )
-                if detected > turn.steps_committed:
-                    turn = replace(
-                        turn,
-                        status="started_postcommit",
-                        committed=True,
-                        steps_committed=detected,
-                        phase="committing",
-                    )
-            upgraded.append(turn)
-        return tuple(upgraded)
-
-    def _recovery_action(self, turn: IncompleteTurn) -> RecoveryAction:
-        """默认修复并重开提交前 Turn；提交后只修复，不能重放输出。"""
-        if turn.status == "started_postcommit":
-            return RecoveryAction.REPAIR
-        if self._recovery_policy is not None:
-            action = self._recovery_policy(turn)
-            if isinstance(action, RecoveryAction):
-                return action
-        return RecoveryAction.REPAIR_AND_RESTART
-
-    def _record_watermark(self) -> int:
-        """读取当前记录流末端序号；存储实现保证连续序号。"""
-        latest = getattr(self.records, "latest_seq", None)
-        if isinstance(latest, int) and not isinstance(latest, bool):
-            return latest
-        records = self.records.read()
-        return records[-1].seq if records else 0
+    # -- 幂等与投递账本 --------------------------------------------------
 
     def _load_delivery_ledger(
         self,
@@ -835,6 +1009,17 @@ class SingleRuntime:
             for key in list(ledger)[: len(ledger) - self._dedup_window]:
                 ledger.pop(key, None)
         self._delivery_ledger = ledger
+
+    def _remember_delivery(self, key: str, value: dict[str, Any]) -> None:
+        """写入去重窗口；超出上限时淘汰最旧键，记录流仍保留审计。"""
+        self._delivery_ledger[key] = value
+        if self._dedup_window and len(self._delivery_ledger) > self._dedup_window:
+            for oldest in list(self._delivery_ledger)[
+                : len(self._delivery_ledger) - self._dedup_window
+            ]:
+                self._delivery_ledger.pop(oldest, None)
+
+    # -- 用量账本 --------------------------------------------------------
 
     def _load_usage_ledger(
         self,
@@ -1026,133 +1211,6 @@ class SingleRuntime:
             round(cache_read / prompt, 4) if prompt > 0 else 0.0
         )
 
-    def trace_records(self, trace_id: str) -> list[Record]:
-        """返回同一 trace 的输入、回合、动作、效果与用量记录。"""
-        if not trace_id:
-            return []
-        selected: list[Record] = []
-        for record in self.records.read():
-            data = record.data
-            if not isinstance(data, dict):
-                continue
-            if data.get("trace_id") == trace_id:
-                selected.append(record)
-                continue
-            meta = data.get("meta")
-            if isinstance(meta, dict) and meta.get("trace_id") == trace_id:
-                selected.append(record)
-                continue
-            effect = data.get("effect")
-            if isinstance(effect, dict):
-                effect_meta = effect.get("meta")
-                if (
-                    isinstance(effect_meta, dict)
-                    and effect_meta.get("trace_id") == trace_id
-                ):
-                    selected.append(record)
-                    continue
-            result = data.get("result")
-            if isinstance(result, dict):
-                metrics = result.get("metrics")
-                if (
-                    isinstance(metrics, dict)
-                    and metrics.get("trace_id") == trace_id
-                ):
-                    selected.append(record)
-        return selected
-
-    def _remember_delivery(self, key: str, value: dict[str, Any]) -> None:
-        """写入去重窗口；超出上限时淘汰最旧键，记录流仍保留审计。"""
-        self._delivery_ledger[key] = value
-        if self._dedup_window and len(self._delivery_ledger) > self._dedup_window:
-            for oldest in list(self._delivery_ledger)[
-                : len(self._delivery_ledger) - self._dedup_window
-            ]:
-                self._delivery_ledger.pop(oldest, None)
-
-    async def close_role(
-        self,
-        role_id: str,
-        reason: str = "",
-        *,
-        drain: bool = True,
-        drain_timeout: float | None = 30.0,
-    ) -> None:
-        """先禁止新输入并收尾工作，归档成功后才拆除节点与拓扑。
-
-        默认 drain：让活跃 Turn 完成提交/交付，超时后才强制取消。全局 runtime
-        关闭可以显式 `drain=False`，避免单个模型请求拖慢整体退出。
-        """
-        role_runtime = self.get_role_runtime(role_id)
-        committed_turn = None
-        if role_runtime is not None:
-            previous_last = role_runtime.last_turn
-            active = role_runtime.active_turn
-            if drain:
-                await role_runtime.drain("role_closed", drain_timeout)
-                await role_runtime.wait_idle()
-            else:
-                role_runtime.enabled = False
-                await self._cancel_node(role_id, "role_closed")
-            settled = role_runtime.last_turn
-            if active is not None and active.committed:
-                committed_turn = active
-            elif (
-                settled is not None
-                and settled is not previous_last
-                and settled.committed
-            ):
-                committed_turn = settled
-        try:
-            closed = self.roles.close(role_id)
-        except Exception:
-            if role_runtime is not None:
-                role_runtime.enabled = True
-            raise
-        self._graph.remove_member(role_id)
-        self._runtimes.pop(role_id, None)
-        if role_runtime is not None or closed:
-            self._activation.clear_role_strategy(role_id)
-        if committed_turn is not None:
-            await self.events.emit(
-                CompensationNeeded(
-                    role_id=role_id,
-                    turn_id=committed_turn.token.turn_id,
-                    kind="close_postcommit",
-                    reason=reason,
-                )
-            )
-        if role_runtime is not None or closed:
-            await self.events.emit(RoleClosed(role_id, reason))
-
-    async def close(self, reason: str = "runtime_closed") -> None:
-        """关闭全部角色与调度器；单个角色归档失败不阻止其余清理。"""
-        if self._closed:
-            return
-        self._closed = True
-        for unsubscribe in self._turn_unsubscribers:
-            unsubscribe()
-        self._turn_unsubscribers.clear()
-        try:
-            await self.plugins.close()
-            for role_id in list(self._runtimes):
-                try:
-                    await self.close_role(role_id, reason, drain=False)
-                except Exception:
-                    log.exception("[%s] 关闭角色失败", role_id)
-        finally:
-            self._activation.close()
-            await self._scheduler.close()
-            self._flush_recovery_cache()
-
-    async def _cancel_node(self, role_id: str, reason: str) -> None:
-        """生命周期取消：走节点 effect 入口并等待静默；不经过路由中间件。"""
-        role_runtime = self.get_role_runtime(role_id)
-        if role_runtime is None:
-            return
-        await role_runtime.receive_effect(internal_cancel(role_id, reason))
-        await role_runtime.wait_idle()
-
     # -- 结构类 event：直接改 runtime 自身 --------------------------------
     async def update_edge(
         self,
@@ -1163,6 +1221,31 @@ class SingleRuntime:
     ) -> None:
         """增删一条纯通道边；config=None 表示删除，否则交给插件解释。"""
         await self._graph.update_edge(source_id, target_id, config, reason)
+
+    def apply_turn_audience(self, ticket: AdmissionTicket) -> None:
+        """在叫号后的 Turn 执行前绑定该票的定向受众。
+
+        受众来自 AdmissionTicket.meta 的 audience/audience_visible；投递阶段
+        已校验路由能力，这里只做兜底转换，避免恢复出的旧票据因缺少能力崩溃。
+        """
+        raw = ticket.meta.get("audience")
+        if raw is None:
+            return
+        targets = self._normalize_audience(raw)
+        if targets is None or not self._graph.audience_enabled:
+            log.warning(
+                "[%s] 无法应用定向受众: %r", ticket.role_id, raw
+            )
+            return
+        self._graph.direct(
+            ticket.ticket_id,
+            targets,
+            visible=ticket.meta.get("audience_visible") is True,
+        )
+
+    def clear_turn_audience(self, turn_id: str) -> None:
+        """清理未走正常传播收尾的定向受众标记。"""
+        self._graph.finish_turn(turn_id)
 
     def _on_turn_completed(self, event: TurnCompleted) -> None:
         """把已提交回合交给 Graph 做逐边传播。"""
@@ -1175,6 +1258,10 @@ class SingleRuntime:
     def _on_turn_settled(self, event: TurnSettled) -> None:
         """无待传播任务时清理该回合的定向受众。"""
         self._graph.finish_turn(event.turn_id)
+
+    def _on_ticket_canceled(self, event: TicketCanceled) -> None:
+        """未叫号的票被撤销时释放可能的定向受众标记。"""
+        self._graph.finish_turn(event.ticket_id)
 
     def install_graph(
         self,
@@ -1200,9 +1287,11 @@ class SingleRuntime:
         """在已安装的通道路由上启用或替换权限表。"""
         self._graph.enable_permissions(permissions)
 
-    def direct_speech(self, turn_id: str, targets: Any) -> None:
-        """标记一个回合的定向受众。"""
-        self._graph.direct(turn_id, targets)
+    def direct_speech(
+        self, turn_id: str, targets: Any, *, visible: bool = False
+    ) -> None:
+        """标记一个回合的定向受众与身份可见性。"""
+        self._graph.direct(turn_id, targets, visible=visible)
 
     def clear_direct_speech(self, turn_id: str) -> None:
         """清除一个回合的定向受众。"""
@@ -1302,6 +1391,29 @@ class SingleRuntime:
         """投递前路由；默认走插件中间件，丢弃决定终止本次投递。"""
         return await self.plugins.route(effect)
 
+    @staticmethod
+    def _normalize_audience(raw: Any) -> tuple[str, ...] | None:
+        """把开放受众声明收敛为去重角色 id 元组；非法类型返回 None。
+
+        字符串按单个角色处理，可迭代对象按顺序去重；空字符串与空元素被跳过，
+        空集合是合法的静默受众。该键在 meta 中稳定存在，属于工作元数据而不
+        进入角色历史语义。
+        """
+        if isinstance(raw, str):
+            return (raw,) if raw else None
+        if isinstance(raw, Mapping):
+            raw = list(raw)
+        try:
+            items = list(raw)
+        except TypeError:
+            return None
+        targets: list[str] = []
+        for item in items:
+            text = str(item).strip() if item is not None else ""
+            if text:
+                targets.append(text)
+        return tuple(dict.fromkeys(targets))
+
     def _ensure_trace(self, effect: Effect) -> Effect:
         """为缺少 trace_id 的入站效果补齐稳定关联键。
 
@@ -1394,6 +1506,15 @@ class SingleRuntime:
                 "unknown_target" if target is None else "target_disabled"
             )
             return await self._drop_effect(routed, reason)
+        if routed.meta.get("audience") is not None:
+            targets = self._normalize_audience(routed.meta.get("audience"))
+            if targets is None:
+                return await self._drop_effect(routed, "audience_invalid")
+            if not self._graph.audience_enabled:
+                return await self._drop_effect(routed, "audience_unsupported")
+            routed = replace(
+                routed, meta={**routed.meta, "audience": targets}
+            )
         if key:
             self._remember_delivery(key, {"stage": "intent"})
             intent_data = {
@@ -1491,12 +1612,13 @@ class SingleRuntime:
         *,
         inbound_checked: bool = False,
         claimed: bool = False,
+        wait: bool = True,
     ) -> EffectReceipt:
         """记录外部效果，按需过入站边界闸门，再投递到目标节点。
 
         幂等键在写输入与过闸门之前检查；同一键在投递期间只允许一个请求，
         重复请求不再产生第二条 input_received。claimed 表示调用方已经预留键，
-        由调用方负责释放。
+        由调用方负责释放。wait=False 只取受理回执，不等待目标回合结果。
         """
         effect = self._ensure_trace(effect)
         key = effect.idempotency_key
@@ -1521,6 +1643,8 @@ class SingleRuntime:
                     "meta": effect.meta,
                 },
             )
+            if key:
+                self._remember_delivery(key, {"stage": "received"})
             if (
                 not inbound_checked
                 and self._inbound_gate is not None
@@ -1529,11 +1653,24 @@ class SingleRuntime:
                 await self._drop_inbound(effect, "inbound_gate_rejected")
                 return EffectReceipt(False, "inbound_gate_rejected")
             return await self.deliver_effect(
-                effect, _reserved=bool(key)
+                effect, wait=wait, _reserved=bool(key)
             )
         finally:
             if owns_key:
                 self._inflight_keys.discard(key)
+
+    async def submit_effect(
+        self, effect: Effect, *, wait: bool = True
+    ) -> EffectReceipt:
+        """外部作用域提交单条 effect，返回完整受理回执。
+
+        与 perceive_role 共用记录、闸门与投递路径，只是保留 accepted/reason/
+        turn_result；wait=False 只等待受理，不等待目标回合。节点内部发送仍走
+        send_effect/deliver_effect。
+        """
+        if not isinstance(effect, Effect):
+            raise TypeError("submit_effect 需要 Effect")
+        return await self._submit_effect(effect, wait=wait)
 
     async def perceive_role(
         self,
@@ -1561,11 +1698,6 @@ class SingleRuntime:
         )
         receipt = await self._submit_effect(effect)
         return receipt.turn_result
-
-    def game_view_revision(self, role_id: str) -> int:
-        """读取游戏视图版本；未提供 GameInputPort 或版本时返回 0。"""
-        view = read_role_game_view(self._game_input, role_id)
-        return view.revision if view is not None else 0
 
     async def abort_turn(
         self,
@@ -1700,6 +1832,11 @@ class SingleRuntime:
                 self._inflight_keys.discard(key)
 
     # -- 只读查询 --------------------------------------------------------
+    @property
+    def processing_timeout_seconds(self) -> float | None:
+        """回合内系统处理预算（不含模型等待）；None 表示不额外限制。"""
+        return self._processing_timeout_seconds
+
     def get_role_runtime(self, role_id: str) -> RoleRuntime | None:
         """按 id 取角色运行时。"""
         return self._runtimes.get(role_id)
@@ -1729,6 +1866,38 @@ class SingleRuntime:
     def get_role_records(self, role_id: str) -> list[Record]:
         """读取角色权威记录流。"""
         return self.roles.records(role_id)
+
+    def game_view_revision(self, role_id: str) -> int:
+        """读取游戏视图版本；未提供 GameInputPort 或版本时返回 0。"""
+        view = read_role_game_view(self._game_input, role_id)
+        return view.revision if view is not None else 0
+
+    def trace_records(self, trace_id: str) -> list[Record]:
+        """返回同一 trace 的输入、回合、动作、效果与用量记录。"""
+        if not trace_id:
+            return []
+        selected: list[Record] = []
+        for record in self.records.read():
+            data = record.data
+            if not isinstance(data, dict):
+                continue
+            if data.get("trace_id") == trace_id:
+                selected.append(record)
+                continue
+            meta = data.get("meta")
+            if isinstance(meta, dict) and meta.get("trace_id") == trace_id:
+                selected.append(record)
+                continue
+            effect = data.get("effect")
+            if isinstance(effect, dict):
+                effect_meta = effect.get("meta")
+                if (
+                    isinstance(effect_meta, dict)
+                    and effect_meta.get("trace_id") == trace_id
+                ):
+                    selected.append(record)
+                    continue
+        return selected
 
     # -- 令牌与序号 ------------------------------------------------------
     def _next_seq(self) -> int:

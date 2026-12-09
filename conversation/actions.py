@@ -36,63 +36,6 @@ class ActionCodec(Protocol):
         ...
 
 
-def _annotation_schema(annotation: Any) -> dict[str, Any]:
-    """把常见 Python 类型注解映射为 JSON schema 片段。"""
-    if annotation is str:
-        return {"type": "string"}
-    if annotation is bool:
-        return {"type": "boolean"}
-    if annotation is int:
-        return {"type": "integer"}
-    if annotation is float:
-        return {"type": "number"}
-    if annotation is dict:
-        return {"type": "object"}
-    if annotation in (list, tuple, set):
-        return {"type": "array"}
-    origin = get_origin(annotation)
-    args = get_args(annotation)
-    if origin in (Union, types.UnionType):
-        return {"anyOf": [_annotation_schema(arg) for arg in args]}
-    if origin is dict:
-        return {"type": "object"}
-    if origin in (list, tuple, set):
-        item_schema = _annotation_schema(args[0]) if args else {}
-        return {"type": "array", "items": item_schema}
-    return {}
-
-
-@dataclass(frozen=True)
-class DataclassActionCodec:
-    """数据类动作的默认 codec；字段类型由数据类注解决定。"""
-
-    action_cls: type
-
-    def parse(self, data: dict[str, Any]) -> Action:
-        """用数据类构造函数解析动作字段。"""
-        if not isinstance(data, dict):
-            raise TypeError("动作字段必须是对象")
-        return self.action_cls(**data)
-
-    def schema(self) -> dict[str, Any]:
-        """从数据类字段生成对象 schema。"""
-        action_fields = fields(self.action_cls)
-        hints = get_type_hints(self.action_cls)
-        return {
-            "type": "object",
-            "properties": {
-                field.name: _annotation_schema(hints.get(field.name, field.type))
-                for field in action_fields
-            },
-            "required": [
-                field.name
-                for field in action_fields
-                if field.default is MISSING
-                and field.default_factory is MISSING
-            ],
-        }
-
-
 class ActionRegistry:
     """可注册动作 codec 的表：解析器、提示词与插件共用。"""
 
@@ -136,6 +79,63 @@ class ActionRegistry:
         return {
             name: codec.schema() for name, codec in self._codecs.items()
         }
+
+
+@dataclass(frozen=True)
+class DataclassActionCodec:
+    """数据类动作的默认 codec；字段类型由数据类注解决定。"""
+
+    action_cls: type
+
+    def parse(self, data: dict[str, Any]) -> Action:
+        """用数据类构造函数解析动作字段。"""
+        if not isinstance(data, dict):
+            raise TypeError("动作字段必须是对象")
+        return self.action_cls(**data)
+
+    def schema(self) -> dict[str, Any]:
+        """从数据类字段生成对象 schema。"""
+        action_fields = fields(self.action_cls)
+        hints = get_type_hints(self.action_cls)
+        return {
+            "type": "object",
+            "properties": {
+                field.name: _annotation_schema(hints.get(field.name, field.type))
+                for field in action_fields
+            },
+            "required": [
+                field.name
+                for field in action_fields
+                if field.default is MISSING
+                and field.default_factory is MISSING
+            ],
+        }
+
+
+def _annotation_schema(annotation: Any) -> dict[str, Any]:
+    """把常见 Python 类型注解映射为 JSON schema 片段。"""
+    if annotation is str:
+        return {"type": "string"}
+    if annotation is bool:
+        return {"type": "boolean"}
+    if annotation is int:
+        return {"type": "integer"}
+    if annotation is float:
+        return {"type": "number"}
+    if annotation is dict:
+        return {"type": "object"}
+    if annotation in (list, tuple, set):
+        return {"type": "array"}
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin in (Union, types.UnionType):
+        return {"anyOf": [_annotation_schema(arg) for arg in args]}
+    if origin is dict:
+        return {"type": "object"}
+    if origin in (list, tuple, set):
+        item_schema = _annotation_schema(args[0]) if args else {}
+        return {"type": "array", "items": item_schema}
+    return {}
 
 
 # -- 默认动作内容 ----------------------------------------------------------

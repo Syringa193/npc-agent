@@ -129,7 +129,7 @@ class Role:
         return ToolPolicy.from_dict(self._configs.get("tool", {}))
 
     @property
-    def turn_count(self) -> int:
+    def speech_count(self) -> int:
         """已提交的自己发言条目数；观察与旁听条目不计入。"""
         return sum(
             1 for entry in self._history if is_assistant_speech(entry)
@@ -197,15 +197,6 @@ class Role:
         """
         return services.apply_patch(self, patch, writer=writer)
 
-    def restore_history(
-        self,
-        entries: tuple[HistoryEntry, ...] | list[HistoryEntry],
-        *,
-        last_seq: int | None = None,
-    ) -> tuple[HistoryEntry, ...]:
-        """按 RoleStore 重放结果重建历史投影；只允许抬高水位，不写 Store。"""
-        return services.restore_history(self, entries, last_seq=last_seq)
-
     def history_snapshot(
         self, limit: int | None = None
     ) -> tuple[HistoryEntry, ...]:
@@ -217,6 +208,15 @@ class Role:
         return RoleView(
             card=self.card,
             configs=self.configs,
-            turn_count=self.turn_count,
+            speech_count=self.speech_count,
             last_seq=self.last_seq,
         )
+
+    def restore_history(
+        self,
+        entries: tuple[HistoryEntry, ...] | list[HistoryEntry],
+        *,
+        last_seq: int | None = None,
+    ) -> tuple[HistoryEntry, ...]:
+        """按 RoleStore 重放结果重建历史投影；只允许抬高水位，不写 Store。"""
+        return services.restore_history(self, entries, last_seq=last_seq)

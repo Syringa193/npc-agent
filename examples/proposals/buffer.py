@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from conversation.role.types import RolePatch
+from conversation.role.types import RoleCard, RolePatch
 
 _WRITABLE_FIELDS = frozenset({"card", "configs"})
 _PROTECTED_CONFIG_KEYS = frozenset({"context", "plugin", "tool"})
@@ -23,6 +23,16 @@ class ProposalBuffer:
         for update in patch.updates:
             if update.field not in _WRITABLE_FIELDS:
                 raise ValueError(f"proposal 不允许写入字段: {update.field}")
+            if update.field == "card":
+                if isinstance(update.value, dict):
+                    unknown = set(update.value) - set(RoleCard.CONTENT_FIELDS)
+                    if unknown:
+                        raise ValueError(
+                            "proposal 的 card 含未知字段: "
+                            + ", ".join(sorted(unknown))
+                        )
+                elif not isinstance(update.value, RoleCard):
+                    raise ValueError("proposal 的 card 必须是对象")
             if update.field == "configs":
                 if not isinstance(update.value, dict):
                     raise ValueError("proposal 的 configs 必须是对象")

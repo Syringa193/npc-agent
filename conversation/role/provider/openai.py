@@ -113,6 +113,11 @@ class OpenAICompatProvider:
         return LLMResponse(
             text=message.content or "",
             model=resp.model or model,
+            stop_reason=(
+                str(finish_reason)
+                if finish_reason is not None
+                else ""
+            ),
             usage=usage,
             tool_calls=self._parse_tool_calls(message),
             data=(
@@ -181,6 +186,11 @@ class OpenAICompatProvider:
             response=LLMResponse(
                 text="".join(text_parts),
                 model=response_model,
+                stop_reason=(
+                    str(finish_reason)
+                    if finish_reason is not None
+                    else ""
+                ),
                 usage=usage,
                 tool_calls=self._parse_tool_buffers(tool_buffers),
                 data=(

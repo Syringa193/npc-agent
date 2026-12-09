@@ -1,6 +1,6 @@
-"""会议扩展机制测试：会话、路由、可见性、成员与生命周期回归。
+"""会议机制测试：会话、路由、可见性、成员与生命周期回归。
 
-MeetingRuntime 是与 SingleRuntime 同级的扩展实现；本文件只覆盖会议机制，
+MeetingRuntime 是与 SingleRuntime 同级的主体会话运行时；本文件只覆盖会议机制，
 单角色准入/调度/提交围栏回归在 test_runtime.py，业务故事在 scenarios/meeting*。
 """
 
@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from conversation.actions import Say
-from conversation.extension.meeting import (
+from conversation.meeting import (
     MeetingActCommitted,
     MeetingError,
     MeetingFinished,
@@ -31,7 +31,7 @@ from conversation.role.types import LLMRequest, LLMResponse
 from conversation.turn_events import (
     CancelRequested,
     CompensationNeeded,
-    HistoryCommitted,
+    RolePatchCommitted,
 )
 from conversation.types import Activation, Effect, SlotState
 from outbound.output_port import ActionResult
@@ -79,8 +79,8 @@ class BlockingProvider:
         return LLMResponse(text='{"say": "blocked", "actions": []}')
 
 
-class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
-    """多角色会议扩展的会话、路由、可见性与生命周期回归。"""
+class MeetingRuntimeTest(unittest.IsolatedAsyncioTestCase):
+    """多角色会议的会话、路由、可见性与生命周期回归。"""
 
     async def _build(self, directory, provider=None, *, content_dir=None):
         """装配启用原生多角色调度的会议运行时。"""
@@ -129,6 +129,53 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(second_result.acts), 2)
 
 
+    async def test_concurrent_recovery_reports_unfinished_meetings_once(self):
+        """并发首次对账不能重复写 meeting_recovered 或补偿同一会议。"""
+        with tempfile.TemporaryDirectory() as directory:
+            h = await self._build(directory)
+            runtime = h.pipeline.runtime
+            store = h.pipeline.records
+            for meeting_id in ("meeting:stale-1", "meeting:stale-2"):
+                store.append(
+                    "meeting_opened",
+                    {"meeting_id": meeting_id, "topic": "stale"},
+                )
+            runtime._meetings_reconciled = False
+            started = asyncio.Event()
+            release = asyncio.Event()
+            seen = []
+
+            async def observe(event):
+                """首个补偿事件阻塞，制造两个对账任务的交错窗口。"""
+                seen.append(event.payload["meeting_id"])
+                if len(seen) == 1:
+                    started.set()
+                    await release.wait()
+
+            unsubscribe = h.pipeline.events.on_event(
+                CompensationNeeded, observe
+            )
+            first = asyncio.create_task(runtime._ensure_recovered())
+            await asyncio.wait_for(started.wait(), 1)
+            second = asyncio.create_task(runtime._ensure_recovered())
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.gather(first, second)
+            unsubscribe()
+
+            recovered = [
+                record.data["meeting_id"]
+                for record in store.read(kind="meeting_recovered")
+            ]
+            self.assertEqual(
+                sorted(recovered),
+                ["meeting:stale-1", "meeting:stale-2"],
+            )
+            self.assertEqual(
+                sorted(seen),
+                ["meeting:stale-1", "meeting:stale-2"],
+            )
+
     async def test_cut_session_edge_blocks_only_that_direction(self):
         """外界剪断会话边后，该方向的行为不会进入目标历史。"""
         with tempfile.TemporaryDirectory() as directory:
@@ -152,6 +199,31 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
                 if entry.lane == "user"
             ]
             self.assertFalse(any("blocked" in text for text in elder_texts))
+
+    async def test_auto_meeting_ids_do_not_collide_after_restart(self):
+        """重启后自动会议 id 从记录水位继续，历史 id 不能再被复用。"""
+        with tempfile.TemporaryDirectory() as directory:
+            first = await self._build(directory, NumberedProvider())
+            first_result = await first.pipeline.submit(
+                MeetingRequest(("blacksmith", "elder"), "第一场")
+            )
+            self.assertEqual(first_result.meeting_id, "meeting:1")
+            await first.pipeline.close()
+
+            second = await self._build(directory, NumberedProvider())
+            second_result = await second.pipeline.submit(
+                MeetingRequest(("blacksmith", "elder"), "第二场")
+            )
+            self.assertEqual(second_result.meeting_id, "meeting:2")
+            with self.assertRaises(MeetingError) as reused:
+                await second.pipeline.submit(
+                    MeetingRequest(
+                        ("blacksmith", "elder"), "重复", "meeting:1"
+                    )
+                )
+            self.assertEqual(reused.exception.reason, "meeting_exists")
+            replay = second.pipeline.runtime.meeting_record_snapshot("meeting:1")
+            self.assertEqual(replay.topic, "第一场")
 
     async def test_cancel_finished_meeting_returns_isolated_snapshot(self):
         """对已终态会议幂等取消返回深拷贝，调用方修改不污染终态缓存。"""
@@ -610,6 +682,12 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(("thomas", "aldric"), snapshot.edges)
             self.assertIn(("eileen", "thomas"), snapshot.edges)
             self.assertEqual(len(joined), 1)
+            thomas_texts = [
+                entry.payload.get("text", "")
+                for entry in h.pipeline.get_role_history("thomas")
+                if entry.lane == "user"
+            ]
+            self.assertIn("会议开始：加入测试", thomas_texts)
             provider.release.set()
             result = await meeting
             self.assertEqual(
@@ -1003,7 +1081,7 @@ class MeetingExtensionTest(unittest.IsolatedAsyncioTestCase):
             h.pipeline.events.on_event(MeetingStarted, record)
             h.pipeline.events.on_event(MeetingActCommitted, record)
             h.pipeline.events.on_event(MeetingFinished, record)
-            h.pipeline.events.on_event(HistoryCommitted, record_commit)
+            h.pipeline.events.on_event(RolePatchCommitted, record_commit)
             result = await h.pipeline.submit(
                 MeetingRequest(("blacksmith", "elder"), "观测测试")
             )

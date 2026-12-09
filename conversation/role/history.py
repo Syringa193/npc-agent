@@ -14,7 +14,6 @@ from typing import Any
 
 from .types import HistoryEntry, HistoryObservation
 
-RENDER_VERSION = 1
 HistoryRenderer = Callable[[HistoryObservation], HistoryEntry]
 
 
@@ -51,7 +50,6 @@ def _entry(
     *,
     lane: str,
     text: str,
-    renderer: str,
     include_content: bool = True,
 ) -> HistoryEntry:
     """构造一条已渲染历史条目；payload 是唯一保存的内容副本。"""
@@ -77,16 +75,11 @@ def _entry(
         source_id=(
             observation.source_id if observation.identified else None
         ),
-        source_kind=observation.source_kind,
         trust=observation.trust,
         relation=observation.relation,
-        identified=observation.identified,
-        modality=observation.modality,
         turn_id=observation.turn_id,
         step=observation.step,
         event_id=observation.event_id,
-        renderer=renderer,
-        render_version=RENDER_VERSION,
         meta={
             key: value
             for key, value in observation.meta.items()
@@ -102,9 +95,9 @@ def _render_message(observation: HistoryObservation) -> HistoryEntry:
         if not observation.identified:
             text = f"有人给你留言：{text}"
         return _entry(
-            observation, lane="user", text=text, renderer="message"
+            observation, lane="user", text=text
         )
-    return _entry(observation, lane="system", text=text, renderer="message")
+    return _entry(observation, lane="system", text=text)
 
 
 def _render_speech(observation: HistoryObservation) -> HistoryEntry:
@@ -113,7 +106,7 @@ def _render_speech(observation: HistoryObservation) -> HistoryEntry:
     source = _source(observation)
     if observation.relation == "self":
         return _entry(
-            observation, lane="assistant", text=text, renderer="speech"
+            observation, lane="assistant", text=text
         )
     if observation.relation == "direct":
         prefix = f"{source}对你说" if observation.identified else "有人对你说"
@@ -123,7 +116,6 @@ def _render_speech(observation: HistoryObservation) -> HistoryEntry:
         observation,
         lane="user",
         text=f"{prefix}：{text}",
-        renderer="speech",
     )
 
 
@@ -163,7 +155,7 @@ def _render_action_with(
     direct_verb, observer_lead, observer_verb = _ACTION_WORDING[wording]
     if observation.relation == "self":
         return _entry(
-            observation, lane="assistant", text=f"你做了：{text}", renderer="action"
+            observation, lane="assistant", text=f"你做了：{text}"
         )
     if observation.relation == "direct":
         prefix = (
@@ -172,7 +164,7 @@ def _render_action_with(
             else f"有人{direct_verb}"
         )
         return _entry(
-            observation, lane="user", text=f"{prefix}：{text}", renderer="action"
+            observation, lane="user", text=f"{prefix}：{text}"
         )
     prefix = (
         f"{observer_lead}{source}{observer_verb}"
@@ -180,21 +172,21 @@ def _render_action_with(
         else f"{observer_lead}有人{observer_verb}"
     )
     return _entry(
-        observation, lane="system", text=f"{prefix}：{text}", renderer="action"
+        observation, lane="system", text=f"{prefix}：{text}"
     )
 
 
 def _render_world_event(observation: HistoryObservation) -> HistoryEntry:
     """渲染世界事件；它进入 system 事实侧，不进入对话侧。"""
     text = _text_of(observation.content, prefer_say=False)
-    return _entry(observation, lane="system", text=text, renderer="world_event")
+    return _entry(observation, lane="system", text=text)
 
 
 def _render_silence(observation: HistoryObservation) -> HistoryEntry:
     """渲染沉默事件；保留说话者/匿名信息。"""
     source = _source(observation)
     text = f"{source}沉默" if observation.identified else "有人沉默"
-    return _entry(observation, lane="system", text=text, renderer="silence")
+    return _entry(observation, lane="system", text=text)
 
 
 def _render_tool(observation: HistoryObservation) -> HistoryEntry:
@@ -203,7 +195,6 @@ def _render_tool(observation: HistoryObservation) -> HistoryEntry:
         observation,
         lane="tool",
         text=_text_of(observation.content, prefer_say=False),
-        renderer="tool_result",
     )
 
 
@@ -213,7 +204,6 @@ def _render_summary(observation: HistoryObservation) -> HistoryEntry:
         observation,
         lane="system",
         text=_text_of(observation.content, prefer_say=False),
-        renderer="summary",
     )
 
 
@@ -228,7 +218,7 @@ def _render_fallback(observation: HistoryObservation) -> HistoryEntry:
         f"relation={observation.relation}\n{payload}"
     )
     return _entry(
-        observation, lane="system", text=text, renderer="fallback"
+        observation, lane="system", text=text
     )
 
 
@@ -311,7 +301,6 @@ class HistoryRenderers:
             observation,
             lane="system",
             text="[历史渲染失败]",
-            renderer="fallback",
             include_content=False,
         )
 
@@ -329,4 +318,4 @@ class HistoryRenderers:
         self.register("*", _render_action_tactile, modality="tactile")
 
 
-__all__ = ["HistoryRenderers", "RENDER_VERSION"]
+__all__ = ["HistoryRenderers"]

@@ -21,6 +21,8 @@
       <span id="dirty-badge" class="badge subtle" hidden>未保存修改</span>
       <button id="refresh-button" class="button ghost" type="button">刷新</button>
       <button id="save-button" class="button ghost" type="button">保存项目</button>
+      <input id="import-file" type="file" accept="application/json,.json" hidden>
+      <button id="import-button" class="button ghost" type="button">导入状态</button>
       <button id="reset-button" class="button danger" type="button">重置运行</button>
       <button id="export-button" class="button primary" type="button">导出状态</button>
     </div>
@@ -53,6 +55,14 @@
 
       <section class="panel">
         <div class="section-heading">
+          <h2>通道</h2>
+          <span id="channel-count" class="counter">0</span>
+        </div>
+        <div id="channel-list" class="stack"></div>
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">
           <h2>事实台账</h2>
           <span id="fact-count" class="counter">0</span>
         </div>
@@ -62,9 +72,19 @@
       <section class="panel">
         <div class="section-heading">
           <h2>场景</h2>
-          <button id="run-script-button" class="button small ghost" type="button">回放脚本</button>
         </div>
         <div id="scene-list" class="stack"></div>
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">STORY</div>
+            <h2>故事脚本</h2>
+          </div>
+          <button id="run-script-button" class="button small ghost" type="button">全部回放</button>
+        </div>
+        <div id="script-list" class="stack"></div>
       </section>
     </aside>
 
@@ -80,8 +100,28 @@
         <form id="submit-form">
           <div class="form-grid">
             <label class="field">
-              <span>受众</span>
+              <span>动词</span>
+              <select id="verb-select" name="verb">
+                <option value="receive">receive · 通用输入</option>
+                <option value="ask">ask · 直接对话</option>
+                <option value="notify">notify · 消息通知</option>
+                <option value="tell">tell · 只记录</option>
+                <option value="speak">speak · 主动发言</option>
+                <option value="say">say · 剧本台词</option>
+                <option value="announce">announce · 环境广播</option>
+              </select>
+            </label>
+            <label class="field" id="audience-field">
+              <span>目标</span>
               <select id="audience-select" name="audience"></select>
+            </label>
+            <label class="field" id="speaker-field" hidden>
+              <span>说话者</span>
+              <select id="speaker-select" name="speaker"></select>
+            </label>
+            <label class="field" id="targets-field" hidden>
+              <span>剧本听众（可多选）</span>
+              <select id="targets-select" class="multi-select" multiple size="3"></select>
             </label>
             <label class="field">
               <span>来源</span>
@@ -102,9 +142,36 @@
                 <option value="never">NEVER · 只记录</option>
               </select>
             </label>
+            <label class="field" id="reply-audience-field">
+              <span>回应受众（可多选，空=不限）</span>
+              <select id="reply-audience-select" class="multi-select" multiple size="2"></select>
+            </label>
+            <label class="field" id="max-depth-field">
+              <span>最大传播深度</span>
+              <input id="max-depth-input" type="number" min="0" placeholder="留空=全局上限">
+            </label>
+            <label class="field" id="speech-activation-field">
+              <span>听众反应</span>
+              <select id="speech-activation-select">
+                <option value="auto">AUTO · 由听众策略裁决</option>
+                <option value="force">FORCE · 听众必须回应</option>
+                <option value="never">NEVER · 听众只听</option>
+              </select>
+            </label>
           </div>
+          <div class="check-grid option-row">
+            <label class="check-item">
+              <input id="interrupt-input" type="checkbox">
+              <span>抢占当前回合（仅 FORCE）</span>
+            </label>
+            <label class="check-item">
+              <input id="whisper-input" type="checkbox">
+              <span>匿名（say 隐藏说话者，其他动词隐藏回应者）</span>
+            </label>
+          </div>
+          <p id="verb-hint" class="hint"></p>
           <label class="field">
-            <span>输入内容</span>
+            <span id="text-label">输入内容</span>
             <textarea id="text-input" name="text" rows="4" placeholder="输入玩家台词或世界事件……" required></textarea>
           </label>
           <fieldset class="reveal-fieldset">
@@ -113,7 +180,11 @@
           </fieldset>
           <div class="form-actions">
             <span class="hint">提交顺序有保证，角色之间仍可并行执行。</span>
-            <button class="button primary" type="submit">提交并等待</button>
+            <div class="button-row">
+              <button id="script-new-button" class="button ghost" type="button">新建步骤</button>
+              <button id="save-script-step-button" class="button ghost" type="button">保存为脚本步骤</button>
+              <button class="button primary" type="submit">提交并等待</button>
+            </div>
           </div>
         </form>
       </section>
@@ -138,9 +209,13 @@
             </div>
           </div>
           <form id="role-form">
-            <label class="field">
+            <label class="field" id="role-select-field">
               <span>角色</span>
               <select id="role-select"></select>
+            </label>
+            <label class="field" id="role-id-field" hidden>
+              <span>新角色 ID</span>
+              <input id="role-id-input" placeholder="new_role" autocomplete="off">
             </label>
             <label class="field">
               <span>名称</span>
@@ -154,7 +229,11 @@
               <span>目标（每行一个）</span>
               <textarea id="role-goals" rows="3"></textarea>
             </label>
-            <button class="button primary" type="submit">应用角色修改</button>
+            <div class="button-row">
+              <button id="role-new-button" class="button ghost" type="button">新建角色</button>
+              <button id="role-delete-button" class="button danger" type="button">删除角色</button>
+              <button class="button primary" type="submit">应用角色修改</button>
+            </div>
           </form>
         </section>
 
@@ -188,11 +267,141 @@
               <span>事件文本</span>
               <input id="scene-text" placeholder="钟声响了">
             </label>
+            <div class="form-grid">
+              <label class="field">
+                <span>来源</span>
+                <input id="scene-source" value="world" autocomplete="off">
+              </label>
+              <label class="field">
+                <span>激活</span>
+                <select id="scene-activation">
+                  <option value="auto">AUTO · 闸门裁决</option>
+                  <option value="never">NEVER · 只记录</option>
+                  <option value="force">FORCE · 强制回应</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span>呈现方式</span>
+                <select id="scene-message-role">
+                  <option value="system">环境信息</option>
+                  <option value="user">直接对话</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>最大传播深度（留空=全局）</span>
+                <input id="scene-depth" type="number" min="0" value="0">
+              </label>
+            </div>
+            <label class="field">
+              <span>听众反应</span>
+              <select id="scene-speech-activation">
+                <option value="auto">AUTO · 由听众策略裁决</option>
+                <option value="never">NEVER · 听众只听</option>
+                <option value="force">FORCE · 听众必须回应</option>
+              </select>
+            </label>
             <label class="field">
               <span>揭示事实（逗号分隔）</span>
               <input id="scene-reveals" placeholder="broken_axle">
             </label>
-            <button class="button primary" type="submit">保存场景</button>
+            <div class="button-row">
+              <button id="scene-new-button" class="button ghost" type="button">新建场景</button>
+              <button class="button primary" type="submit">保存场景</button>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <div class="editor-grid">
+        <section class="panel">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">FACT</div>
+              <h2>事实编辑</h2>
+            </div>
+          </div>
+          <form id="fact-form">
+            <div class="form-grid">
+              <label class="field">
+                <span>事实 ID</span>
+                <input id="fact-id" placeholder="new_fact" required>
+              </label>
+              <label class="field">
+                <span>标签（逗号分隔）</span>
+                <input id="fact-tags" placeholder="evidence, secret">
+              </label>
+            </div>
+            <label class="field">
+              <span>事实内容</span>
+              <textarea id="fact-text" rows="3" required></textarea>
+            </label>
+            <div class="form-grid">
+              <label class="field">
+                <span>初始知情角色（逗号分隔）</span>
+                <input id="fact-known-by" placeholder="mira, bran">
+              </label>
+              <label class="field">
+                <span>揭示对象（逗号分隔）</span>
+                <input id="fact-reveal-to" placeholder="mira">
+              </label>
+            </div>
+            <label class="field">
+              <span>公开版本（可空）</span>
+              <input id="fact-public-version">
+            </label>
+            <p class="hint">编辑事实会立即刷新运行中的知识台账；删除仍被场景或脚本引用的事实会被拒绝。</p>
+            <div class="button-row">
+              <button id="fact-new-button" class="button ghost" type="button">新建事实</button>
+              <button class="button primary" type="submit">保存事实</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="panel">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">CHANNEL</div>
+              <h2>通道编辑</h2>
+            </div>
+          </div>
+          <form id="channel-form">
+            <div class="form-grid">
+              <label class="field">
+                <span>来源</span>
+                <select id="channel-source"></select>
+              </label>
+              <label class="field">
+                <span>目标</span>
+                <select id="channel-target"></select>
+              </label>
+            </div>
+            <div class="check-grid">
+              <label class="check-item">
+                <input id="channel-can-activate" type="checkbox" checked>
+                <span>允许激活目标</span>
+              </label>
+              <label class="check-item">
+                <input id="channel-visible" type="checkbox" checked>
+                <span>身份可见</span>
+              </label>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span>允许写入的效果（逗号分隔）</span>
+                <input id="channel-writes" placeholder="update_card">
+              </label>
+              <label class="field">
+                <span>每回合效果上限</span>
+                <input id="channel-max-effects" type="number" min="0" value="2">
+              </label>
+            </div>
+            <p class="hint">通道会立即写入活动会话；删除通道会触发运行时撤权与取消对账。</p>
+            <div class="button-row">
+              <button id="channel-new-button" class="button ghost" type="button">新建通道</button>
+              <button class="button primary" type="submit">保存通道</button>
+            </div>
           </form>
         </section>
       </div>
@@ -229,6 +438,16 @@
         </div>
         <div id="usage-summary" class="usage-summary"></div>
         <div id="usage-list" class="stack"></div>
+      </section>
+      <section class="panel">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">CHANGES</div>
+            <h2>角色变化</h2>
+          </div>
+          <span id="change-count" class="counter">0</span>
+        </div>
+        <div id="change-list" class="stack"></div>
       </section>
       <section class="panel">
         <div class="section-heading">

@@ -10,12 +10,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
+from conversation.permissions import parse_permission, permission_for
 from conversation.turn_events import EdgeChanged, TurnCompleted
-from conversation.types import (
-    EventStream,
-    parse_permission,
-    permission_for,
-)
+from conversation.types import EventStream
 
 from .edges import Edge, EdgeSet
 from .propagation import SpeechPropagation
@@ -41,7 +38,18 @@ class Graph:
         self._topology.add_member(role_id)
 
     def remove_member(self, role_id: str) -> None:
-        """移除一个角色及其拓扑关系。"""
+        """移除一个角色及其拓扑关系、通道权限与定向边。"""
+        for edge in list(self._edges.all()):
+            if role_id in (edge.source_id, edge.target_id):
+                self._edges.remove_edge(edge.source_id, edge.target_id)
+        if self._routing is not None:
+            permissions = self._routing.permissions
+            for key in [
+                key
+                for key in permissions
+                if role_id in (key[0], key[1])
+            ]:
+                permissions.pop(key, None)
         self._topology.remove_member(role_id)
 
     def members(self) -> tuple[str, ...]:
@@ -133,9 +141,7 @@ class Graph:
                 getattr(api, "deliver_effect_later", None),
                 getattr(api, "spawn", None),
             )
-            api.register_effect(
-                "speech", SpeechPropagation.receive_speech, "节点间话语"
-            )
+            api.register_effect("speech", SpeechPropagation.receive_speech)
 
     def enable_permissions(
         self, permissions: dict[tuple[str, str], dict] | None = None
@@ -178,11 +184,22 @@ class Graph:
             self._routing.clear(turn_id)
 
     # -- 定向受众与权限 --------------------------------------------------
-    def direct(self, turn_id: str, targets: Iterable[str]) -> None:
-        """标记一个回合的定向受众。"""
+    @property
+    def audience_enabled(self) -> bool:
+        """当前路由是否启用定向受众过滤。"""
+        return self._routing is not None and self._routing.audience_enabled
+
+    def direct(
+        self,
+        turn_id: str,
+        targets: Iterable[str],
+        *,
+        visible: bool = False,
+    ) -> None:
+        """标记一个回合的定向受众与身份可见性。"""
         if self._routing is None:
             raise RuntimeError("Graph 未安装 routing")
-        self._routing.direct(turn_id, targets)
+        self._routing.direct(turn_id, targets, visible=visible)
 
     def clear_direct(self, turn_id: str) -> None:
         """清除一个回合的定向受众。"""

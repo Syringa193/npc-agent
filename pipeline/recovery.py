@@ -42,33 +42,73 @@ class ActionRecoveryCoordinator:
         *,
         replay: ActionReplay | None = None,
         policy: ActionDecision | None = None,
+        defer_restarted_turns: bool = True,
     ) -> None:
-        """绑定管线、可选重放器与策略。"""
+        """绑定管线、可选重放器与策略。
+
+        defer_restarted_turns 为 True 时，仍会被默认策略重开的提交前回合
+        先延后，避免重放动作与重开回合叠加；自定义修复策略的宿主可关闭。
+        """
         self._pipeline = pipeline
         self._replay = replay
         self._policy = policy
+        self._defer_restarted_turns = defer_restarted_turns
 
     async def reconcile(self) -> list[ActionRecoveryResult]:
-        """处理启动报告中的全部未落地动作。"""
+        """处理启动报告中的全部未落地动作。
+
+        仍会被默认策略重开的提交前回合先延后，避免重放动作与重开回合叠加；
+        单条重放异常不中止整批，处理结果必须真正落账才算成功。
+        """
+        report = self._pipeline.recovery_report
+        restarting = (
+            {
+                turn.turn_id
+                for turn in report.turns
+                if getattr(turn, "turn_id", "")
+                and getattr(turn, "status", "") == "started_precommit"
+            }
+            if self._defer_restarted_turns
+            else set()
+        )
         results: list[ActionRecoveryResult] = []
-        for action in tuple(self._pipeline.recovery_report.actions):
+        for action in tuple(report.actions):
+            if action.turn_id in restarting:
+                results.append(
+                    ActionRecoveryResult(
+                        action.action_id,
+                        "deferred_turn_recovery",
+                        False,
+                        "turn_will_restart",
+                    )
+                )
+                continue
             decision = self._decide(action)
             if decision == "ignore":
                 continue
             ok = False
             reason = decision or "interrupted"
-            if decision == "replay" and self._replay is not None:
-                outcome = self._replay(action)
-                if inspect.isawaitable(outcome):
-                    outcome = await outcome
-                ok, reason = outcome
-            self._pipeline.resolve_action(
+            if decision == "replay":
+                if self._replay is None:
+                    reason = "replay_unavailable"
+                else:
+                    try:
+                        outcome = self._replay(action)
+                        if inspect.isawaitable(outcome):
+                            outcome = await outcome
+                        ok, reason = outcome
+                    except Exception as exc:
+                        ok, reason = False, f"replay_error: {exc}"
+            resolved = self._pipeline.resolve_action(
                 action.role_id,
                 action.turn_id,
                 action.action_id,
                 ok=ok,
                 reason=reason,
             )
+            if not resolved:
+                ok = False
+                reason = "resolve_failed"
             results.append(
                 ActionRecoveryResult(
                     action.action_id, decision, ok, reason

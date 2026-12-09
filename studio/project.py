@@ -12,6 +12,19 @@ from conversation.types import Activation
 
 PROFILE_NAMES = ("speech", "reactive", "causal", "full")
 PROJECT_MODES = ("game", "narrative")
+SCRIPT_VERBS = ("receive", "announce", "tell", "notify", "ask", "speak", "say")
+
+# 每个动词的固定控制面：激活、默认呈现、默认来源。可覆盖的只有来源与呈现；
+# 激活由动词语义决定，脚本里写错会在加载期拒绝。
+_SCRIPT_VERB_DEFAULTS: dict[str, tuple[Activation, str, str]] = {
+    "receive": (Activation.AUTO, "user", "player"),
+    "announce": (Activation.NEVER, "system", "world"),
+    "tell": (Activation.NEVER, "system", "game"),
+    "notify": (Activation.AUTO, "system", "game"),
+    "ask": (Activation.FORCE, "user", "player"),
+    "speak": (Activation.FORCE, "system", "game"),
+    "say": (Activation.NEVER, "system", ""),
+}
 
 
 def parse_activation(value: Any, label: str = "activation") -> Activation:
@@ -119,13 +132,27 @@ class SceneSpec:
 
 @dataclass(frozen=True)
 class ScriptStep:
-    """自动回放中的一条玩家或世界输入。"""
+    """自动回放中的一条高层对话动词及其可选控制面。
 
-    audience: str
-    text: str
+    target 是输入接收者或广播范围；targets 只用于 say 的听众；
+    audience 是目标角色回应时对下一层听众的定向约束；whisper 在 say 中
+    让说话者匿名，在其他动词中让目标角色的回应匿名。
+    """
+
+    verb: str = "receive"
+    target: str = "all"
+    text: str = ""
+    speaker: str = ""
+    targets: tuple[str, ...] = ()
+    audience: tuple[str, ...] = ()
+    note: str = ""
     message_role: str = "user"
     source_id: str = "player"
     activation: Activation = Activation.AUTO
+    interrupt: bool = False
+    whisper: bool = False
+    max_depth: int | None = None
+    speech_activation: Activation = Activation.AUTO
     reveals: tuple[str, ...] = ()
 
 
@@ -168,11 +195,20 @@ class StudioProject:
         channels = tuple(
             _channel(item) for item in _list(root.get("channels", []), "channels")
         )
+        seen_channels: set[tuple[str, str]] = set()
         for channel in channels:
+            if channel.source == channel.target:
+                raise ValueError(f"通道不能连接角色到自身: {channel.source}")
             if channel.source not in role_ids or channel.target not in role_ids:
                 raise ValueError(
                     f"通道 {channel.source} -> {channel.target} 引用了未知角色"
                 )
+            pair = (channel.source, channel.target)
+            if pair in seen_channels:
+                raise ValueError(
+                    f"重复的通道: {channel.source} -> {channel.target}"
+                )
+            seen_channels.add(pair)
         facts = tuple(_fact(item) for item in _list(root.get("facts", []), "facts"))
         _unique_ids(facts, "fact")
         fact_ids = {fact.id for fact in facts}
@@ -186,14 +222,31 @@ class StudioProject:
         for scene in scenes:
             _known_roles(scene.participants, role_ids, f"scene {scene.id}.participants")
             _known_ids(scene.reveals, fact_ids, f"scene {scene.id}.reveals")
+            if "audience" in scene.event:
+                _known_roles(
+                    _text_tuple(
+                        scene.event["audience"],
+                        f"scene {scene.id}.event.audience",
+                    ),
+                    role_ids,
+                    f"scene {scene.id}.event.audience",
+                )
         script = tuple(
-            _script_step(item)
+            parse_script_step(item)
             for item in _list(root.get("script", []), "script")
         )
         for step in script:
-            if step.audience not in {"all", *role_ids}:
-                raise ValueError(f"脚本受众 {step.audience!r} 不存在")
+            if step.target not in {"all", *role_ids}:
+                raise ValueError(f"脚本目标 {step.target!r} 不存在")
+            if step.verb in {"tell", "notify", "ask", "speak"} and step.target == "all":
+                raise ValueError(f"脚本动词 {step.verb} 需要具体的目标角色")
+            _known_roles(step.audience, role_ids, "script.audience")
+            _known_roles(step.targets, role_ids, "script.targets")
+            if step.speaker and step.speaker not in role_ids:
+                raise ValueError(f"脚本说话者 {step.speaker!r} 不存在")
             _known_ids(step.reveals, fact_ids, "script.reveals")
+        if profile == "speech" and any(step.verb == "say" for step in script):
+            raise ValueError("speech 模板未安装传播组件，script 不能使用 say")
         provider = _provider(root.get("provider", {}))
         role_views = _dict(root.get("role_views", {}), "role_views")
         for role_id, view in role_views.items():
@@ -284,11 +337,20 @@ class StudioProject:
             ],
             "script": [
                 {
-                    "audience": step.audience,
+                    "verb": step.verb,
+                    "target": step.target,
                     "text": step.text,
+                    "speaker": step.speaker,
+                    "targets": list(step.targets),
+                    "audience": list(step.audience),
+                    "note": step.note,
                     "message_role": step.message_role,
                     "source_id": step.source_id,
                     "activation": step.activation.value,
+                    "interrupt": step.interrupt,
+                    "whisper": step.whisper,
+                    "max_depth": step.max_depth,
+                    "speech_activation": step.speech_activation.value,
                     "reveals": list(step.reveals),
                 }
                 for step in self.script
@@ -371,6 +433,13 @@ def _text(value: Any, label: str) -> str:
     """要求值是字符串。"""
     if not isinstance(value, str):
         raise ValueError(f"{label} 必须是字符串")
+    return value
+
+
+def _flag(value: Any, label: str) -> bool:
+    """要求值必须是布尔。"""
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} 必须是布尔值")
     return value
 
 
@@ -550,9 +619,46 @@ def _scene(value: Any) -> SceneSpec:
             raise ValueError(
                 f"scene {scene_id}.event.source_id 不能为空"
             )
-    if "activation" in event:
+    activation = (
         parse_activation(
             event["activation"], f"scene {scene_id}.event.activation"
+        )
+        if "activation" in event
+        else Activation.AUTO
+    )
+    scene_audience = None
+    if "audience" in event:
+        scene_audience = _text_tuple(
+            event["audience"], f"scene {scene_id}.event.audience"
+        )
+    if "whisper" in event:
+        whisper = _flag(event["whisper"], f"scene {scene_id}.event.whisper")
+        if whisper and not scene_audience:
+            raise ValueError(
+                f"scene {scene_id}.event.whisper 需要同时指定 audience"
+            )
+    if "interrupt" in event:
+        interrupt = _flag(
+            event["interrupt"], f"scene {scene_id}.event.interrupt"
+        )
+        if interrupt and activation is not Activation.FORCE:
+            raise ValueError(
+                f"scene {scene_id}.event.interrupt 仅允许与 activation=force 搭配"
+            )
+    if "max_depth" in event:
+        max_depth = event["max_depth"]
+        if (
+            isinstance(max_depth, bool)
+            or not isinstance(max_depth, int)
+            or max_depth < 0
+        ):
+            raise ValueError(
+                f"scene {scene_id}.event.max_depth 必须是非负整数"
+            )
+    if "speech_activation" in event:
+        parse_activation(
+            event["speech_activation"],
+            f"scene {scene_id}.event.speech_activation",
         )
     return SceneSpec(
         id=scene_id,
@@ -568,29 +674,108 @@ def _scene(value: Any) -> SceneSpec:
     )
 
 
-def _script_step(value: Any) -> ScriptStep:
-    """解析单条回放输入。"""
+def parse_script_step(value: Any) -> ScriptStep:
+    """解析一条剧情步骤，并在加载期拒绝动词语义不支持的参数。"""
     data = _dict(value, "script step")
-    audience = _text(data.get("audience", "all"), "script.audience")
-    text = _text(data.get("text"), "script.text")
-    if not text:
+    if "verb" not in data:
+        raise ValueError("script.verb 不能为空")
+    verb = _text(data["verb"], "script.verb")
+    if verb not in SCRIPT_VERBS:
+        raise ValueError(f"未知脚本动词: {verb}")
+    default_activation, default_role, default_source = _SCRIPT_VERB_DEFAULTS[verb]
+    activation = parse_activation(
+        data.get("activation", default_activation.value), "script.activation"
+    )
+    if verb in {"tell", "notify", "ask", "speak"} and activation is not default_activation:
+        raise ValueError(
+            f"script 动词 {verb} 固定使用 activation={default_activation.value}"
+        )
+    target = _text(data.get("target", "all"), "script.target")
+    if not target:
+        raise ValueError("script.target 不能为空")
+    speaker = _text(data.get("speaker", ""), "script.speaker")
+    targets = _text_tuple(data.get("targets", []), "script.targets")
+    audience = _text_tuple(data.get("audience", []), "script.audience")
+    note = _text(data.get("note", ""), "script.note")
+    text = _text(data.get("text", ""), "script.text")
+    if verb == "speak":
+        if text and not note:
+            note = text
+        text = ""
+    elif not text:
         raise ValueError("script.text 不能为空")
+    if note and verb != "speak":
+        raise ValueError("script.note 只用于 speak")
     message_role = _text(
-        data.get("message_role", "user"), "script.message_role"
+        data.get("message_role", default_role), "script.message_role"
     )
     if message_role not in {"user", "system"}:
         raise ValueError("script.message_role 必须是 user 或 system")
-    source_id = _text(data.get("source_id", "player"), "script.source_id")
-    if not source_id:
+    source_id = _text(data.get("source_id", default_source), "script.source_id")
+    if not source_id and verb != "say":
         raise ValueError("script.source_id 不能为空")
+    interrupt = _flag(data.get("interrupt", False), "script.interrupt")
+    whisper = _flag(data.get("whisper", False), "script.whisper")
+    max_depth = data.get("max_depth")
+    if max_depth is not None and (
+        isinstance(max_depth, bool)
+        or not isinstance(max_depth, int)
+        or max_depth < 0
+    ):
+        raise ValueError("script.max_depth 必须是非负整数")
+    speech_activation = parse_activation(
+        data.get("speech_activation", "auto"), "script.speech_activation"
+    )
+    if verb == "say":
+        if target != "all":
+            raise ValueError("say 的听众使用 targets，target 保持 all")
+        if audience:
+            raise ValueError("say 不支持 audience，请使用 targets")
+    else:
+        if speaker or targets:
+            raise ValueError("speaker 与 targets 只用于 say")
+        if audience and verb not in {
+            "receive",
+            "notify",
+            "ask",
+            "speak",
+            "announce",
+        }:
+            raise ValueError(f"script 动词 {verb} 不支持 audience")
+    if whisper and verb not in {
+        "receive",
+        "notify",
+        "ask",
+        "speak",
+        "announce",
+        "say",
+    }:
+        raise ValueError(f"script 动词 {verb} 不支持 whisper")
+    if whisper and not audience and verb != "say":
+        raise ValueError("whisper 需要同时指定 audience")
+    if interrupt and verb not in {"receive", "ask", "speak", "announce", "say"}:
+        raise ValueError(f"script 动词 {verb} 不支持 interrupt")
+    if interrupt and activation is not Activation.FORCE:
+        raise ValueError("interrupt 仅允许与 activation=force 搭配")
+    if verb == "tell" and (
+        max_depth is not None or speech_activation is not Activation.AUTO
+    ):
+        raise ValueError("tell 不支持 max_depth 或 speech_activation")
     return ScriptStep(
-        audience=audience,
+        verb=verb,
+        target=target,
         text=text,
+        speaker=speaker,
+        targets=targets,
+        audience=audience,
+        note=note,
         message_role=message_role,
         source_id=source_id,
-        activation=parse_activation(
-            data.get("activation", "auto"), "script.activation"
-        ),
+        activation=activation,
+        interrupt=interrupt,
+        whisper=whisper,
+        max_depth=max_depth,
+        speech_activation=speech_activation,
         reveals=_text_tuple(data.get("reveals", []), "script.reveals"),
     )
 

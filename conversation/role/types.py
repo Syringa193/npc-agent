@@ -2,8 +2,10 @@
 
 依赖方向只有上层 → 下层，role 是最内层，因此 role 与 conversation 共用的数据
 合同都定义在这里，由 conversation 反向 import。接口形状在 protocols.py；
-Role 的写侧实现放在 services.py。按归属分节：shared → agent → context →
-provider → store → hooks → else；每节内先基础类型后复合类型，先类型后函数。
+Role 的写侧实现放在 services.py。按归属分节：shared → role → agent → context →
+provider → store → hooks → else；shared 是跨子域基础（历史、回合身份、错误、
+信任），role 是角色聚合与读写/产物合同；每节内先基础类型后复合类型，先类型后
+函数。
 
 RoleView 是跨层读取合同，RolePatch 是 RoleUpdate 的原子集合；角色卡与历史
 都是记录流的投影，history 也通过 RoleUpdate 表达。ContextPolicy/ToolPolicy
@@ -15,25 +17,17 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field, is_dataclass
 from enum import Enum, IntEnum
+from functools import lru_cache
 from typing import Any, ClassVar
 
 # -- shared -----------------------------------------------------------------
 
 HISTORY_LANES = ("system", "user", "assistant", "tool")
 HISTORY_RELATIONS = ("self", "direct", "observer")
-
-
-def set_frozen_fields(obj: object, **values: Any) -> None:
-    """集中写入 frozen dataclass 的归一化字段；未知字段立即报错。"""
-    fields = getattr(obj, "__dataclass_fields__", {})
-    for name, value in values.items():
-        if name not in fields:
-            raise AttributeError(
-                f"{type(obj).__name__} 没有字段 {name}"
-            )
-        object.__setattr__(obj, name, value)
 
 
 class TrustLevel(str, Enum):
@@ -93,9 +87,8 @@ class HistoryEntry:
     """角色视角下的已渲染历史条目；seq 对应 msg_append 的全局记录序号。
 
     payload 保存渲染后的内容（通常是 {"text": ...}），text 只是它的只读投影，
-    不另存第二份。lane 是写入时已经决定的 LLM 消息通道；context 只负责组装，
-    不再根据 kind/source 重新判断 user/system。旧条目的 dialogue/observation
-    会在构造时推导出兼容的 lane/relation。
+    不另存第二份。lane/relation 由渲染器在写入时决定；context 只负责组装，
+    不再根据 kind/source 重新判断 user/system。
     """
 
     kind: str
@@ -104,33 +97,24 @@ class HistoryEntry:
     turn_id: str = ""
     recorded_at: float = 0.0
     seq: int = 0
-    meta: dict[str, Any] = field(default_factory=dict)
     lane: str = ""
-    source_kind: str = ""
     trust: TrustLevel = TrustLevel.UNTRUSTED
     relation: str = ""
-    identified: bool = True
-    modality: str = "system"
     step: int = 0
     event_id: str = ""
-    renderer: str = "legacy"
-    render_version: int = 0
+    meta: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """推导旧条目的 lane/relation，并隔离 payload/meta 的嵌套可变值。"""
+        """收敛并校验 lane/relation，隔离 payload/meta 的嵌套可变值。"""
         kind = str(self.kind or "message")
-        relation = str(self.relation or "")
+        relation = str(self.relation or "observer")
         lane = str(self.lane or "")
-        if kind == "dialogue" and not relation:
-            relation = "self"
-        if not relation:
-            relation = "observer"
         if relation not in HISTORY_RELATIONS:
             raise ValueError(f"HistoryEntry.relation 非法: {relation}")
         if not lane:
             if relation == "self":
                 lane = "assistant"
-            elif kind in {"speech", "message", "dialogue"}:
+            elif kind in {"speech", "message"}:
                 lane = "user"
             else:
                 lane = "system"
@@ -144,38 +128,18 @@ class HistoryEntry:
             payload=copy.deepcopy(dict(self.payload or {})),
             meta=copy.deepcopy(dict(self.meta or {})),
             source_id=str(self.source_id) if self.source_id else None,
-            source_kind=str(self.source_kind or ""),
             trust=_coerce_trust(self.trust),
-            identified=bool(self.identified),
-            modality=str(self.modality or "system"),
             step=max(0, int(self.step)),
             event_id=str(self.event_id or ""),
-            renderer=str(self.renderer or "legacy"),
-            render_version=int(self.render_version),
         )
 
     @property
     def text(self) -> str:
-        """返回已渲染文本；旧条目没有 text 时回退到 payload 投影。"""
+        """返回已渲染文本；payload 没有 text 时回退到 JSON 投影。"""
         value = self.payload.get("text")
         if value is not None:
             return str(value)
         return trigger_text(self.payload)
-
-
-def is_assistant_speech(entry: HistoryEntry) -> bool:
-    """判断历史条目是否是角色自己的已提交发言。"""
-    return entry.lane == "assistant" and entry.kind in {"speech", "dialogue"}
-
-
-def _coerce_trust(value: TrustLevel | str) -> TrustLevel:
-    """把外部字符串信任级别收敛为枚举；非法值按 UNTRUSTED 处理。"""
-    if isinstance(value, TrustLevel):
-        return value
-    try:
-        return TrustLevel(str(value))
-    except (TypeError, ValueError):
-        return TrustLevel.UNTRUSTED
 
 
 @dataclass(frozen=True)
@@ -235,6 +199,9 @@ class RoleUpdateError(RoleError, ValueError):
     """角色更新命令无法解析或应用。"""
 
 
+# -- role -------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class RoleCard:
     """一个角色的稳定身份、默认对话内容与开放数据。"""
@@ -247,7 +214,7 @@ class RoleCard:
         "fallback_lines",
         "data",
     )
-    UPDATE_FIELDS: ClassVar[tuple[str, ...]] = CONTENT_FIELDS + ("configs",)
+    PATCHABLE_FIELDS: ClassVar[tuple[str, ...]] = CONTENT_FIELDS + ("configs",)
     TUPLE_FIELDS: ClassVar[tuple[str, ...]] = (
         "goals",
         "secrets",
@@ -274,13 +241,6 @@ class RoleCard:
         )
 
 
-def _tuple_field(value: Any) -> tuple:
-    """收敛卡元组字段；裸字符串按单个元素处理，不逐字符拆分。"""
-    if isinstance(value, str):
-        return (value,) if value else ()
-    return tuple(value)
-
-
 @dataclass(frozen=True)
 class RoleState:
     """角色记录重放后的完整状态：card、开放 configs、历史与高水位。"""
@@ -298,6 +258,25 @@ class RoleViewOptions:
     include_history: bool = False
     history_limit: int | None = None
     history_after_seq: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class RoleView:
+    """角色跨层只读快照；configs 是开放配置袋，speech_count 只数自身发言。
+
+    构造统一使用关键字，避免字段顺序演进时位置参数静默改义。
+    """
+
+    card: RoleCard
+    configs: dict[str, Any]
+    speech_count: int
+    last_seq: int = 0
+    history: tuple[HistoryEntry, ...] = ()
+
+    @property
+    def role_id(self) -> str:
+        """角色标识；等价于 `card.id`。"""
+        return self.card.id
 
 
 @dataclass(frozen=True)
@@ -380,18 +359,46 @@ class RoleWritePolicy:
     def filter_model_updates(
         self, updates: tuple[RoleUpdate, ...] | list[RoleUpdate]
     ) -> tuple[list[RoleUpdate], tuple[str, ...]]:
-        """过滤模型更新并返回保留项与被拒绝的字段路径。"""
+        """过滤模型更新并返回保留项与被拒绝的字段路径。
+
+        部分保留的 card/configs 映射会给出具体子路径（如 card.goals），
+        避免调用方把“部分拒绝”误读成整张卡被拒。
+        """
         accepted: list[RoleUpdate] = []
         rejected: list[str] = []
         for update in updates:
             filtered = self.filter_update(RoleWriter.MODEL, update)
             if filtered is None:
-                rejected.append(update.field)
+                rejected.extend(self._rejected_paths(update))
             else:
                 accepted.append(filtered)
                 if filtered != update:
-                    rejected.append(update.field)
+                    rejected.extend(
+                        self._rejected_paths(update, filtered)
+                    )
         return accepted, tuple(rejected)
+
+    @staticmethod
+    def _rejected_paths(
+        update: RoleUpdate, filtered: RoleUpdate | None = None
+    ) -> tuple[str, ...]:
+        """列出被拒字段路径；card/configs 映射按未保留键展开。"""
+        if update.field in {"card", "configs"} and isinstance(
+            update.value, dict
+        ):
+            kept = (
+                filtered.value
+                if filtered is not None
+                and isinstance(filtered.value, dict)
+                else {}
+            )
+            paths = tuple(
+                f"{update.field}.{key}"
+                for key in update.value
+                if key not in kept
+            )
+            return paths or (update.field,)
+        return (update.field,)
 
     def _allowed_for(self, writer: RoleWriter) -> frozenset[str] | None:
         """返回来源对应的允许路径集合；None 表示不限制。"""
@@ -412,15 +419,6 @@ class RoleWritePolicy:
             item.endswith(".*") and path.startswith(item[:-1])
             for item in allowed
         )
-
-
-@dataclass(frozen=True)
-class RuntimeCommands:
-    """Role 交给 Runtime 的外部命令规格；动作与效果仍由 Runtime 解析。"""
-
-    say: str | None = None
-    actions: tuple[dict[str, Any], ...] = ()
-    effects: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -466,27 +464,20 @@ class RolePatch:
 
 
 @dataclass(frozen=True)
-class RoleView:
-    """角色跨层只读快照；card/history 固定，configs 是开放配置袋。"""
+class StepCommands:
+    """一个 step 交给 Runtime 的对外命令规格；动作与效果仍由 Runtime 解析。"""
 
-    card: RoleCard
-    configs: dict[str, Any]
-    turn_count: int
-    last_seq: int = 0
-    history: tuple[HistoryEntry, ...] = ()
-
-    @property
-    def role_id(self) -> str:
-        """角色标识；等价于 `card.id`。"""
-        return self.card.id
+    say: str | None = None
+    actions: tuple[dict[str, Any], ...] = ()
+    effects: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
-class TurnProduct:
-    """一个模型回合跨层传递的完整产物。"""
+class StepProduct:
+    """一个 step 跨层传递的完整产物：角色补丁与 Runtime 命令。"""
 
     role_patch: RolePatch
-    runtime: RuntimeCommands = field(default_factory=RuntimeCommands)
+    commands: StepCommands = field(default_factory=StepCommands)
 
 
 # -- agent -----------------------------------------------------------------
@@ -561,13 +552,14 @@ class TurnStarted:
 
 @dataclass(frozen=True)
 class ContextBuilt:
-    """上下文组装完成。blocks 带 hash/字数，是观测前缀缓存命中的窗口。"""
+    """上下文组装完成。blocks 带 hash/字数，plan 提供逐项 token 统计。"""
 
     name: ClassVar[str] = "context_built"
     role_id: str
     blocks: tuple[ContextBlock, ...]
     message_count: int
     char_count: int
+    plan: tuple[ContextPlanItem, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -621,8 +613,19 @@ class ToolRejected:
     reason: str
 
 
+@dataclass(frozen=True)
+class RoleUpdateRejected:
+    """模型角色更新在写入边界被拒绝；被拒字段不会进入提交。"""
+
+    name: ClassVar[str] = "role_update_rejected"
+    role_id: str
+    turn_id: str
+    fields: tuple[str, ...]
+    reason: str = "write_policy"
+
+
 @dataclass
-class ModelResponse:
+class ParsedResponse:
     """模型解析后的中间响应，保留声明规格、工具调用与开放数据。"""
 
     say: str | None
@@ -631,6 +634,13 @@ class ModelResponse:
     role_updates: list[RoleUpdate] = field(default_factory=list)
     tool_calls: list[ToolCall] = field(default_factory=list)
     data: dict[str, Any] = field(default_factory=dict)
+
+
+class StepDecision(str, Enum):
+    """一个已解析响应在提交后的走向：继续本 Turn 或在此停下。"""
+
+    CONTINUE = "continue"
+    STOP = "stop"
 
 
 @dataclass(frozen=True)
@@ -657,7 +667,7 @@ class StepMetrics:
 
 
 @dataclass(frozen=True)
-class ResultRouteContext:
+class ResultRoutingContext:
     """Role 层路由模型结果时可读取的完整只读上下文。"""
 
     token: TurnToken
@@ -679,7 +689,7 @@ class AgentTurnOutcome:
     历史/命令在生成期间已经提交，不再随产物重复携带。
     """
 
-    model_response: ModelResponse
+    model_response: ParsedResponse
     metrics: dict[str, Any] = field(default_factory=dict)
     knowledge_upto: int = 0
     context_version: tuple = ()
@@ -697,6 +707,11 @@ class StabilityTier(IntEnum):
     VOLATILE = 3     # 场景感知 / 游戏状态快照：每轮变，必须在尾部
 
 
+CONTEXT_POSITIONS = frozenset(
+    {"tier", "before_history", "after_history", "in_chat"}
+)
+
+
 @dataclass(frozen=True)
 class ContextBlock:
     """一个上下文来源渲染出的块。hash 与字数用于观测缓存命中情况。"""
@@ -705,12 +720,32 @@ class ContextBlock:
     tier: StabilityTier
     messages: tuple[Message, ...]
     trust: TrustLevel = TrustLevel.SYSTEM
+    position: str = "tier"
+    depth: int = 0
+    mandatory: bool = True
+
+    def __post_init__(self) -> None:
+        """收敛位置/深度/必选标记，非法位置回退普通层内排序。"""
+        position = str(self.position or "tier").lower()
+        object.__setattr__(
+            self,
+            "position",
+            position if position in CONTEXT_POSITIONS else "tier",
+        )
+        object.__setattr__(self, "depth", max(0, int(self.depth)))
+        object.__setattr__(self, "mandatory", bool(self.mandatory))
 
     @property
     def content_hash(self) -> str:
-        """返回块内容的短哈希，用于观测缓存前缀。"""
-        raw = self.trust.value + "\n" + "\n".join(
-            m.role + ":" + m.content for m in self.messages
+        """返回块内容与注入位置的短哈希，用于观测缓存前缀。"""
+        raw = (
+            self.trust.value
+            + "\n"
+            + self.position
+            + ":"
+            + str(self.depth)
+            + "\n"
+            + "\n".join(m.role + ":" + m.content for m in self.messages)
         )
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
 
@@ -720,19 +755,102 @@ class ContextBlock:
         return sum(len(m.content) for m in self.messages)
 
 
+@dataclass(frozen=True)
+class ContextPlanItem:
+    """一条上下文计划项：来源、注入位置、预算属性与 token 统计。"""
+
+    source: str
+    tier: StabilityTier
+    position: str = "tier"
+    depth: int = 0
+    mandatory: bool = True
+    tokens: int = 0
+    dropped: bool = False
+
+
 @dataclass
 class AssembledContext:
-    """一次上下文构建结果；messages 由 blocks 顺序拼接并追加 trigger 派生。"""
+    """一次上下文构建结果；messages 由 blocks 与注入位置共同派生。"""
 
     blocks: list[ContextBlock]
     trigger: tuple[Message, ...] = ()
+    plan: tuple[ContextPlanItem, ...] = ()
 
     @property
     def messages(self) -> list[Message]:
-        """按块顺序拼接全部消息，并在末尾追加当前 trigger。"""
-        return [
-            message for block in self.blocks for message in block.messages
-        ] + list(self.trigger)
+        """按块顺序拼接消息，并应用历史前后的绝对/深度注入。"""
+        history_block = next(
+            (
+                block
+                for block in self.blocks
+                if block.tier == StabilityTier.APPEND_ONLY
+                and block.position == "tier"
+            ),
+            None,
+        )
+        before = [
+            block for block in self.blocks
+            if block.position == "before_history"
+        ]
+        after = [
+            block for block in self.blocks
+            if block.position == "after_history"
+        ]
+        in_chat = [
+            block for block in self.blocks
+            if block.position == "in_chat"
+        ]
+        if history_block is None:
+            messages: list[Message] = []
+            for block in before:
+                messages.extend(block.messages)
+            for block in self.blocks:
+                if block.position == "tier":
+                    messages.extend(block.messages)
+            for block in in_chat:
+                messages.extend(block.messages)
+            for block in after:
+                messages.extend(block.messages)
+            return messages + list(self.trigger)
+        history = list(history_block.messages)
+        spliced = self._splice_history(history, in_chat)
+        messages: list[Message] = []
+        for block in self.blocks:
+            if block is history_block:
+                messages.extend(
+                    message
+                    for injected in before
+                    for message in injected.messages
+                )
+                messages.extend(spliced)
+                messages.extend(
+                    message
+                    for injected in after
+                    for message in injected.messages
+                )
+                continue
+            if block.position != "tier":
+                continue
+            messages.extend(block.messages)
+        return messages + list(self.trigger)
+
+    @staticmethod
+    def _splice_history(
+        history: list[Message], injections: list[ContextBlock]
+    ) -> list[Message]:
+        """按 depth 从尾部插入历史；同位置保持块声明顺序。"""
+        if not injections:
+            return list(history)
+        buckets: dict[int, list[Message]] = {}
+        for block in injections:
+            index = max(0, len(history) - min(block.depth, len(history)))
+            buckets.setdefault(index, []).extend(block.messages)
+        result: list[Message] = []
+        for index in range(len(history) + 1):
+            result.extend(buckets.get(index, ()))
+            if index < len(history):
+                result.append(history[index])
+        return result
 
 
 @dataclass(frozen=True)
@@ -863,10 +981,12 @@ class LLMRequestOptions:
 
 @dataclass
 class LLMResponse:
-    """一次模型响应：文本、模型名、用量与工具调用。"""
+    """一次模型响应：文本、模型名、结束原因、用量与工具调用。"""
 
     text: str
     model: str = ""
+    # provider 归一化的结束原因；length/max_tokens 表示响应被截断
+    stop_reason: str = ""
     # provider 报告的 token 用量（含缓存命中信息），仅用于观测，不影响逻辑
     usage: dict[str, Any] = field(default_factory=dict)
     # 原生 function calling 解析出的工具调用；JSON-in-text 路径为空
@@ -959,11 +1079,27 @@ class ToolExchange:
 class ToolLoopState:
     """工具循环继续决策载荷：当前响应与本批已完成工具。"""
 
-    response: ModelResponse
+    response: ParsedResponse
     exchanges: tuple[ToolExchange, ...]
 
 
 # -- else -------------------------------------------------------------------
+
+
+def set_frozen_fields(obj: object, **values: Any) -> None:
+    """集中写入 frozen dataclass 的归一化字段；未知字段立即报错。"""
+    fields = getattr(obj, "__dataclass_fields__", {})
+    for name, value in values.items():
+        if name not in fields:
+            raise AttributeError(
+                f"{type(obj).__name__} 没有字段 {name}"
+            )
+        object.__setattr__(obj, name, value)
+
+
+def is_assistant_speech(entry: HistoryEntry) -> bool:
+    """判断历史条目是否是角色自己的已提交发言。"""
+    return entry.lane == "assistant" and entry.kind == "speech"
 
 
 def trigger_text(payload: dict[str, Any]) -> str:
@@ -983,32 +1119,6 @@ def trigger_text(payload: dict[str, Any]) -> str:
         return text
     rendered = json.dumps(extra, ensure_ascii=False, sort_keys=True, default=str)
     return f"{text}\n{rendered}" if text else rendered
-
-
-def _source_names(value: Any) -> tuple[str, ...] | None:
-    """把单个名称或数组归一化为去重且保序的来源名列表。"""
-    if value is None:
-        return None
-    raw = (value,) if isinstance(value, str) else tuple(value)
-    names: list[str] = []
-    for item in raw:
-        name = str(item)
-        if name and name not in names:
-            names.append(name)
-    return tuple(names)
-
-
-def strip_code_fence(raw: str) -> str:
-    """剥掉 markdown 代码围栏，容忍本地模型常见的 JSON 包裹。"""
-    text = raw.strip()
-    if text.startswith("```"):
-        if "\n" in text:
-            text = text.split("\n", 1)[-1]
-        else:
-            text = text[3:]
-        if text.rstrip().endswith("```"):
-            text = text.rstrip()[:-3]
-    return text.strip()
 
 
 def to_jsonable(value: Any) -> Any:
@@ -1032,3 +1142,112 @@ def to_jsonable(value: Any) -> Any:
             ),
         )
     return repr(value)
+
+
+def _coerce_trust(value: TrustLevel | str) -> TrustLevel:
+    """把外部字符串信任级别收敛为枚举；非法值按 UNTRUSTED 处理。"""
+    if isinstance(value, TrustLevel):
+        return value
+    try:
+        return TrustLevel(str(value))
+    except (TypeError, ValueError):
+        return TrustLevel.UNTRUSTED
+
+
+def _tuple_field(value: Any) -> tuple:
+    """收敛卡元组字段；裸字符串按单个元素处理，不逐字符拆分。"""
+    if isinstance(value, str):
+        return (value,) if value else ()
+    return tuple(value)
+
+
+def _source_names(value: Any) -> tuple[str, ...] | None:
+    """把单个名称或数组归一化为去重且保序的来源名列表。"""
+    if value is None:
+        return None
+    raw = (value,) if isinstance(value, str) else tuple(value)
+    names: list[str] = []
+    for item in raw:
+        name = str(item)
+        if name and name not in names:
+            names.append(name)
+    return tuple(names)
+
+
+_CJK_START = 0x2E80
+_CJK_END = 0x9FFF
+_EMOJI_START = 0x1F300
+_EMOJI_END = 0x1FAFF
+_SYMBOL_START = 0x2600
+_SYMBOL_END = 0x27BF
+
+
+@lru_cache(maxsize=256)
+def _class_counts(text: str) -> tuple[int, int, int]:
+    """统计 CJK、emoji 与其它字符数量；同一文本在多次构建间复用。"""
+    cjk = 0
+    emoji = 0
+    other = 0
+    for char in text:
+        code = ord(char)
+        if (
+            _EMOJI_START <= code <= _EMOJI_END
+            or _SYMBOL_START <= code <= _SYMBOL_END
+        ):
+            emoji += 1
+        elif _CJK_START <= code <= _CJK_END:
+            cjk += 1
+        else:
+            other += 1
+    return cjk, emoji, other
+
+
+class HeuristicTokenCounter:
+    """按字符类型估算 token：中文 0.6、其他 0.3、emoji 2。"""
+
+    def __init__(
+        self,
+        *,
+        cjk_ratio: float = 0.6,
+        other_ratio: float = 0.3,
+        emoji_tokens: float = 2.0,
+    ) -> None:
+        """保存三类字符的估算权重。"""
+        self._cjk = max(0.0, float(cjk_ratio))
+        self._other = max(0.0, float(other_ratio))
+        self._emoji = max(0.0, float(emoji_tokens))
+
+    def estimate(self, text: str) -> int:
+        """估算一段文本的 token 数，至少为 1。"""
+        if not text:
+            return 0
+        cjk, emoji, other = _class_counts(text)
+        total = cjk * self._cjk + emoji * self._emoji + other * self._other
+        return max(1, int(math.ceil(total)))
+
+    def estimate_messages(self, messages: Iterable[Message]) -> int:
+        """估算消息列表的 token 数，并加固定消息开销。"""
+        total = 0
+        for message in messages:
+            total += self.estimate(message.content) + 4
+            if message.tool_calls:
+                total += 8 * len(message.tool_calls)
+        return total
+
+
+def truncate_text_to_tokens(
+    text: str, max_tokens: int, counter: "HeuristicTokenCounter"
+) -> str:
+    """按 token 预算截取文本头部；预算非正时返回空串。"""
+    if max_tokens <= 0 or not text:
+        return ""
+    if counter.estimate(text) <= max_tokens:
+        return text
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if counter.estimate(text[:middle]) <= max_tokens:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low]

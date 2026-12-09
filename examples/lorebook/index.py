@@ -174,6 +174,11 @@ class LorebookIndex:
         self._indexes.pop(role_id, None)
         self._fingerprints.pop(role_id, None)
 
+    def clear(self) -> None:
+        """清空全部角色分片与指纹。"""
+        self._indexes.clear()
+        self._fingerprints.clear()
+
 
 __all__ = [
     "BM25Index",

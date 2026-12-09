@@ -3,13 +3,13 @@
 安装函数只做接线；策略选择由调用方负责。传入的 strategy 可以是固定规则，
 也可以是 threshold_activation(...) 构造的阈值策略。默认策略绑定到所有未覆盖
 角色；角色级覆盖由 PluginAPI.set_role_activation_strategy 设置。默认策略的
-冷却状态在安装时创建，并通过 HistoryCommitted / RoleClosed 维护。
+冷却状态在安装时创建，并通过 RolePatchCommitted / RoleClosed 维护。
 """
 
 from __future__ import annotations
 
 from conversation.plugins.api import PluginAPI
-from conversation.turn_events import HistoryCommitted, RoleClosed
+from conversation.turn_events import RolePatchCommitted, RoleClosed
 from conversation.types import ActivationStrategy
 
 from .ambient import _ActivationTracker, ambient_activation
@@ -25,7 +25,7 @@ def install_activation(
         return
     tracker = _ActivationTracker()
 
-    def remember(event: HistoryCommitted) -> None:
+    def remember(event: RolePatchCommitted) -> None:
         """记录提交时间，作为冷却依据。"""
         tracker.mark(event.role_id)
 
@@ -33,7 +33,7 @@ def install_activation(
         """角色关闭后清理冷却状态。"""
         tracker.forget(event.role_id)
 
-    api.on_event(HistoryCommitted, remember)
+    api.on_event(RolePatchCommitted, remember)
     api.on_event(RoleClosed, forget)
     api.set_default_activation_strategy(ambient_activation(tracker))
 

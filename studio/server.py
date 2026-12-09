@@ -8,15 +8,50 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from studio.engine import open_runtime
+from studio.project import SCRIPT_VERBS
 
 _MAX_BODY_BYTES = 1_048_576
 _WEB_ROOT = Path(__file__).resolve().parent / "web"
+
+
+def _consume_task_result(task: asyncio.Task) -> None:
+    """读取后台任务异常，避免取消等待后出现未取回异常告警。"""
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except Exception:
+        pass
+
+
+async def _protected(coroutine: Any) -> Any:
+    """用 shield 保护写操作：HTTP 超时只取消等待，不中止会话变更。"""
+    task = asyncio.ensure_future(coroutine)
+    task.add_done_callback(_consume_task_result)
+    return await asyncio.shield(task)
+
+
+def _string_list(value: Any, label: str) -> tuple[str, ...]:
+    """要求值是字符串数组。"""
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) for item in value
+    ):
+        raise ValueError(f"{label} 必须是字符串数组")
+    return tuple(value)
+
+
+def _bool(value: Any, label: str) -> bool:
+    """要求值是布尔。"""
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} 必须是布尔值")
+    return value
 
 
 class StudioService:
@@ -38,38 +73,65 @@ class StudioService:
         """返回工作台状态。"""
         return await self._runtime.snapshot_locked()
 
+    async def revision(self) -> str:
+        """返回 SSE 使用的轻量修订号。"""
+        return await self._runtime.revision_locked()
+
     async def submit(self, data: dict[str, Any]) -> dict[str, Any]:
-        """提交玩家或世界输入。"""
-        text = data.get("text")
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("text 必须是非空字符串")
+        """提交一次高层剧情输入。"""
+        text = data.get("text", "")
+        if not isinstance(text, str):
+            raise ValueError("text 必须是字符串")
+        note = data.get("note", "")
+        if not isinstance(note, str):
+            raise ValueError("note 必须是字符串")
         message_role = data.get("message_role", "user")
         if message_role not in {"user", "system"}:
             raise ValueError("message_role 必须是 user 或 system")
         source_id = data.get("source_id", "player")
-        if not isinstance(source_id, str) or not source_id.strip():
-            raise ValueError("source_id 必须是非空字符串")
-        reveals = data.get("reveals", [])
-        if not isinstance(reveals, list) or not all(
-            isinstance(item, str) for item in reveals
-        ):
-            raise ValueError("reveals 必须是字符串数组")
+        if not isinstance(source_id, str):
+            raise ValueError("source_id 必须是字符串")
+        verb = str(data.get("verb", "receive"))
+        if verb not in SCRIPT_VERBS:
+            raise ValueError(f"未知脚本动词: {verb}")
+        reveals = _string_list(data.get("reveals", []), "reveals")
+        targets = _string_list(data.get("targets", []), "targets")
+        audience_roles = _string_list(
+            data.get("audience_roles", []), "audience_roles"
+        )
+        options: dict[str, Any] = {
+            "speaker": str(data.get("speaker", "")),
+            "targets": targets,
+            "note": note.strip(),
+            "message_role": message_role,
+            "source_id": source_id.strip(),
+            "interrupt": _bool(data.get("interrupt", False), "interrupt"),
+            "whisper": _bool(data.get("whisper", False), "whisper"),
+            "audience_roles": audience_roles,
+            "reveals": reveals,
+        }
+        if verb in {"receive", "announce", "say"} and "activation" in data:
+            options["activation"] = data["activation"]
+        if verb != "tell":
+            options["max_depth"] = data.get("max_depth")
+            options["speech_activation"] = data.get(
+                "speech_activation", "auto"
+            )
         return await self._runtime.submit(
             str(data.get("audience", "all")),
             text.strip(),
-            message_role=message_role,
-            source_id=source_id,
-            activation=data.get("activation", "auto"),
-            reveals=tuple(reveals),
+            verb=verb,
+            **options,
         )
 
     async def run_scene(self, data: dict[str, Any]) -> dict[str, Any]:
         """触发指定场景。"""
         return await self._runtime.run_scene(str(data.get("scene_id", "")))
 
-    async def run_script(self) -> list[dict[str, Any]]:
-        """回放项目脚本。"""
-        return await self._runtime.run_script()
+    async def run_script(self, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        """回放项目脚本；给定 index 时只执行该步。"""
+        index = (data or {}).get("index")
+        return await self._runtime.run_script(index)
 
     async def set_profile(self, data: dict[str, Any]) -> dict[str, Any]:
         """切换策略模板。"""
@@ -84,12 +146,79 @@ class StudioService:
         await self._runtime.update_role(str(data.get("role_id", "")), updates)
         return await self._runtime.snapshot_locked()
 
+    async def create_role(self, data: dict[str, Any]) -> dict[str, Any]:
+        """新增角色。"""
+        role = data.get("role")
+        if not isinstance(role, dict):
+            raise ValueError("role 必须是对象")
+        await self._runtime.create_role(role)
+        return await self._runtime.snapshot_locked()
+
+    async def delete_role(self, data: dict[str, Any]) -> dict[str, Any]:
+        """删除角色。"""
+        await self._runtime.delete_role(str(data.get("role_id", "")))
+        return await self._runtime.snapshot_locked()
+
     async def save_scene(self, data: dict[str, Any]) -> dict[str, Any]:
         """新增或覆盖场景。"""
         scene = data.get("scene")
         if not isinstance(scene, dict):
             raise ValueError("scene 必须是对象")
         await self._runtime.save_scene(scene)
+        return await self._runtime.snapshot_locked()
+
+    async def delete_scene(self, data: dict[str, Any]) -> dict[str, Any]:
+        """删除场景。"""
+        await self._runtime.delete_scene(str(data.get("scene_id", "")))
+        return await self._runtime.snapshot_locked()
+
+    async def save_script_step(self, data: dict[str, Any]) -> dict[str, Any]:
+        """追加或替换一条剧情步骤。"""
+        step = data.get("step")
+        if not isinstance(step, dict):
+            raise ValueError("step 必须是对象")
+        index = data.get("index")
+        await self._runtime.save_script_step(step, index)
+        return await self._runtime.snapshot_locked()
+
+    async def delete_script_step(self, data: dict[str, Any]) -> dict[str, Any]:
+        """删除一条剧情步骤。"""
+        await self._runtime.delete_script_step(data.get("index"))
+        return await self._runtime.snapshot_locked()
+
+    async def move_script_step(self, data: dict[str, Any]) -> dict[str, Any]:
+        """移动一条剧情步骤。"""
+        await self._runtime.move_script_step(
+            data.get("index"), data.get("offset")
+        )
+        return await self._runtime.snapshot_locked()
+
+    async def save_fact(self, data: dict[str, Any]) -> dict[str, Any]:
+        """新增或替换事实。"""
+        fact = data.get("fact")
+        if not isinstance(fact, dict):
+            raise ValueError("fact 必须是对象")
+        await self._runtime.save_fact(fact)
+        return await self._runtime.snapshot_locked()
+
+    async def delete_fact(self, data: dict[str, Any]) -> dict[str, Any]:
+        """删除事实。"""
+        await self._runtime.delete_fact(str(data.get("fact_id", "")))
+        return await self._runtime.snapshot_locked()
+
+    async def save_channel(self, data: dict[str, Any]) -> dict[str, Any]:
+        """新增或替换通道。"""
+        channel = data.get("channel")
+        if not isinstance(channel, dict):
+            raise ValueError("channel 必须是对象")
+        await self._runtime.save_channel(channel)
+        return await self._runtime.snapshot_locked()
+
+    async def delete_channel(self, data: dict[str, Any]) -> dict[str, Any]:
+        """删除通道。"""
+        await self._runtime.delete_channel(
+            str(data.get("source", "")), str(data.get("target", ""))
+        )
         return await self._runtime.snapshot_locked()
 
     async def save(self) -> dict[str, Any]:
@@ -105,6 +234,11 @@ class StudioService:
     async def export(self) -> dict[str, Any]:
         """导出空闲点状态。"""
         return await self._runtime.export_state()
+
+    async def import_state(self, data: dict[str, Any]) -> dict[str, Any]:
+        """导入整份状态并返回最新快照。"""
+        await self._runtime.import_state(data)
+        return await self._runtime.snapshot_locked()
 
 
 class StudioHTTPServer(ThreadingHTTPServer):
@@ -139,6 +273,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/state":
                 self._send_json(200, self._call(self.server.service.snapshot()))
+            elif path == "/api/events":
+                self._stream_events()
             elif path == "/api/project":
                 snapshot = self._call(self.server.service.snapshot())
                 self._send_json(200, snapshot["project"])
@@ -164,33 +300,71 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if not self._host_allowed():
             self._send_json(403, {"error": "forbidden host"})
             return
+        service = self.server.service
+        routes = {
+            "/api/submit": service.submit,
+            "/api/scene/run": service.run_scene,
+            "/api/script/run": service.run_script,
+            "/api/profile": service.set_profile,
+            "/api/role": service.update_role,
+            "/api/role/create": service.create_role,
+            "/api/role/delete": service.delete_role,
+            "/api/scene/save": service.save_scene,
+            "/api/scene/delete": service.delete_scene,
+            "/api/script/save": service.save_script_step,
+            "/api/script/delete": service.delete_script_step,
+            "/api/script/move": service.move_script_step,
+            "/api/fact/save": service.save_fact,
+            "/api/fact/delete": service.delete_fact,
+            "/api/channel/save": service.save_channel,
+            "/api/channel/delete": service.delete_channel,
+            "/api/import": service.import_state,
+            "/api/project/save": lambda _data: service.save(),
+            "/api/reset": lambda _data: service.reset(),
+        }
+        handler = routes.get(path)
+        if handler is None:
+            self._send_json(404, {"error": "not found"})
+            return
         try:
             data = self._read_json()
-            if path == "/api/submit":
-                result = self._call(self.server.service.submit(data))
-            elif path == "/api/scene/run":
-                result = self._call(self.server.service.run_scene(data))
-            elif path == "/api/script/run":
-                result = self._call(self.server.service.run_script())
-            elif path == "/api/profile":
-                result = self._call(self.server.service.set_profile(data))
-            elif path == "/api/role":
-                result = self._call(self.server.service.update_role(data))
-            elif path == "/api/scene/save":
-                result = self._call(self.server.service.save_scene(data))
-            elif path == "/api/project/save":
-                result = self._call(self.server.service.save())
-            elif path == "/api/reset":
-                result = self._call(self.server.service.reset())
-            else:
-                self._send_json(404, {"error": "not found"})
-                return
-            self._send_json(200, result)
+            self._send_json(200, self._call(handler(data)))
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})
         except Exception as exc:
             self.log_error("POST %s failed: %s", path, exc)
             self._send_json(500, {"error": "internal server error"})
+
+    def _stream_events(self) -> None:
+        """推送轻量修订号；客户端收到后用既有接口刷新状态。"""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        last: str | None = None
+        last_ping = time.monotonic()
+        try:
+            while True:
+                revision = self._call(self.server.service.revision())
+                now = time.monotonic()
+                if revision != last:
+                    payload = json.dumps(
+                        {"revision": revision}, ensure_ascii=False
+                    ).encode("utf-8")
+                    self.wfile.write(b"data: " + payload + b"\n\n")
+                    self.wfile.flush()
+                    last = revision
+                    last_ping = now
+                elif now - last_ping >= 15:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    last_ping = now
+                time.sleep(0.5)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+        except Exception:
+            return
 
     def _host_allowed(self) -> bool:
         """本机绑定时只接受本机 Host，降低 DNS rebinding 攻击面。"""
@@ -228,8 +402,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         return data
 
     def _call(self, coroutine: Any) -> Any:
-        """把协程提交到服务事件循环并等待结果。"""
-        future = asyncio.run_coroutine_threadsafe(coroutine, self.server.loop)
+        """把协程提交到服务事件循环并等待结果。
+
+        超时只取消本次等待，已有写操作继续完成，不会把会话停在半途。
+        """
+        future = asyncio.run_coroutine_threadsafe(
+            _protected(coroutine), self.server.loop
+        )
         try:
             return future.result(timeout=90)
         except TimeoutError as exc:
