@@ -52,7 +52,14 @@ class DefaultResponseParser(ResponseParser):
             "say": {"type": ["string", "null"]},
             "actions": {
                 "type": "array",
-                "items": {"type": "object"},
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"type": "string", "minLength": 1}
+                    },
+                    "required": ["type"],
+                    "additionalProperties": True,
+                },
             },
             "effects": {
                 "type": "array",
@@ -120,6 +127,12 @@ class DefaultResponseParser(ResponseParser):
         if say is not None and not isinstance(say, str):
             raise ResponseParseError("say 必须是字符串")
         actions = self._object_list(data.get("actions"), "actions")
+        for item in actions:
+            action_type = item.get("type")
+            if not isinstance(action_type, str) or not action_type.strip():
+                raise ResponseParseError(
+                    "actions 的每一项必须包含非空 type"
+                )
         effects = self._object_list(data.get("effects", []), "effects")
         role_updates = self._role_updates(data.get("role_updates", []))
         tool_calls = self._tool_calls(data.get("tools", []))

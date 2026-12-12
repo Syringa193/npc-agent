@@ -41,6 +41,11 @@ class ActionDispatcher:
         self._records = records
         self._stream_gate: dict[str, bool] = {}
 
+    @staticmethod
+    def _action_payload(action: Action) -> dict:
+        """把动作对象转成可持久化的纯数据投影。"""
+        return asdict(action) if is_dataclass(action) else {"value": repr(action)}
+
     def _record_action(
         self,
         role_id: str,
@@ -58,11 +63,7 @@ class ActionDispatcher:
         if self._records is None:
             return
         try:
-            payload = (
-                asdict(action)
-                if is_dataclass(action)
-                else {"value": repr(action)}
-            )
+            payload = self._action_payload(action)
             self._records.append(
                 "action_result",
                 {
@@ -101,11 +102,7 @@ class ActionDispatcher:
                     "trace_id": trace_id,
                     "action_id": action_id,
                     "action_type": type(action).__name__,
-                    "action": (
-                        asdict(action)
-                        if is_dataclass(action)
-                        else {"value": repr(action)}
-                    ),
+                    "action": self._action_payload(action),
                 },
             )
         except Exception:

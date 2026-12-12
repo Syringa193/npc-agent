@@ -98,11 +98,6 @@ class PluginLoader:
         """已加载插件名。"""
         return tuple(self._plugins)
 
-    @property
-    def manifests(self) -> tuple[PluginManifest, ...]:
-        """已加载插件的 manifest。"""
-        return tuple(plugin.manifest for plugin in self._plugins.values())
-
     def load_file(
         self, path: str | Path, *, config: Any | None = None
     ) -> bool:
@@ -317,26 +312,15 @@ class PluginLoader:
             log.warning("插件 manifest 必须是字典（已跳过）: %s", path)
             return None
         try:
-            name = str(
-                raw.get("name")
-                or getattr(module, "PLUGIN_NAME", path.stem)
-            ).strip()
-            kind = str(
-                raw.get("kind")
-                or getattr(module, "PLUGIN_KIND", "surface")
-            ).strip()
-            version = str(
-                raw.get("version")
-                or getattr(module, "PLUGIN_VERSION", "")
-            ).strip()
-            requires_host = str(
-                raw.get("requires_host")
-                or getattr(module, "PLUGIN_REQUIRES_HOST", "")
-            ).strip()
-            requires_python = str(
-                raw.get("requires_python")
-                or getattr(module, "PLUGIN_REQUIRES_PYTHON", "")
-            ).strip()
+            name = _manifest_value(raw, module, "name", "PLUGIN_NAME", path.stem)
+            kind = _manifest_value(raw, module, "kind", "PLUGIN_KIND", "surface")
+            version = _manifest_value(raw, module, "version", "PLUGIN_VERSION")
+            requires_host = _manifest_value(
+                raw, module, "requires_host", "PLUGIN_REQUIRES_HOST"
+            )
+            requires_python = _manifest_value(
+                raw, module, "requires_python", "PLUGIN_REQUIRES_PYTHON"
+            )
         except Exception:
             log.exception("插件 manifest 字段非法（已跳过）: %s", path)
             return None
@@ -407,12 +391,23 @@ class PluginLoader:
             log.exception("插件状态写入失败: %s", self._state_path)
 
 
+def _manifest_value(
+    raw: dict,
+    module: object,
+    key: str,
+    attribute: str,
+    default: object = "",
+) -> str:
+    """读取 manifest 字典或模块级属性，统一转成去空白字符串。"""
+    return str(raw.get(key) or getattr(module, attribute, default)).strip()
+
+
 def _host_version() -> str:
-    """读取本包版本；未安装时回退到开发版本。"""
+    """读取本包版本；未安装时回退到当前开发版本。"""
     try:
         return importlib.metadata.version("npc-agent")
     except importlib.metadata.PackageNotFoundError:
-        return "0.93.0"
+        return "0.98.0"
 
 
 def _version_tuple(value: str) -> tuple[int, ...]:

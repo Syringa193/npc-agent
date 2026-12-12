@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict, dataclass, field, is_dataclass
-from typing import Any
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
+from typing import Any, Callable
 
-from conversation.actions import Action, Say
-from conversation.types import GameView
-from outbound.output_port import ActionResult
+from pipeline import Action, ActionResult, GameView, Say
+
+
+def _action_step(action_id: Any) -> int:
+    """从动作 id 中解析 step；格式不匹配时回退 0。"""
+    if not isinstance(action_id, str):
+        return 0
+    _, separator, rest = action_id.partition(":step:")
+    if not separator:
+        return 0
+    value = rest.split(":", 1)[0]
+    return int(value) if value.isdigit() else 0
 
 
 @dataclass(frozen=True)
@@ -21,6 +30,8 @@ class OutputRecord:
     text: str = ""
     data: dict[str, Any] = field(default_factory=dict)
     handle: str | None = None
+    turn_id: str = ""
+    step: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """导出为 UI 与存档可用的字典。"""
@@ -31,6 +42,8 @@ class OutputRecord:
             "text": self.text,
             "data": copy.deepcopy(self.data),
             "handle": self.handle,
+            "turn_id": self.turn_id,
+            "step": self.step,
         }
 
 
@@ -46,6 +59,7 @@ class StudioAdapter:
         self.state = copy.deepcopy(state or {})
         self.role_views = copy.deepcopy(role_views or {})
         self.outputs: list[OutputRecord] = []
+        self.on_output: Callable[[OutputRecord], None] | None = None
         self.started = False
         self.stopped = False
 
@@ -62,16 +76,17 @@ class StudioAdapter:
         data = asdict(action) if is_dataclass(action) else {"value": repr(action)}
         text = action.text if isinstance(action, Say) else ""
         sequence = len(self.outputs) + 1
-        self.outputs.append(
-            OutputRecord(
-                sequence=sequence,
-                role_id=role_id,
-                action_type=type(action).__name__,
-                text=text,
-                data=data,
-                handle=f"studio:{sequence}",
-            )
+        record = OutputRecord(
+            sequence=sequence,
+            role_id=role_id,
+            action_type=type(action).__name__,
+            text=text,
+            data=data,
+            handle=f"studio:{sequence}",
         )
+        self.outputs.append(record)
+        if self.on_output is not None:
+            self.on_output(record)
         return ActionResult(True, handle=f"studio:{sequence}", data=data)
 
     def get_role_view(self, role_id: str) -> GameView | None:
@@ -111,9 +126,22 @@ class StudioAdapter:
                     text=text,
                     data=copy.deepcopy(data if isinstance(data, dict) else {"value": data}),
                     handle=record.get("handle"),
+                    turn_id=str(record.get("turn_id", "")),
+                    step=_action_step(record.get("action_id")),
                 )
             )
         self.outputs = outputs
+
+    def annotate_output(self, handle: str | None, turn_id: str, step: int) -> None:
+        """把已执行输出去重关联到回合；动作端口本身不携带回合身份。"""
+        if not handle:
+            return
+        for index, output in enumerate(self.outputs):
+            if output.handle == handle:
+                self.outputs[index] = replace(
+                    output, turn_id=turn_id, step=step
+                )
+                return
 
     def forget_role(self, role_id: str) -> None:
         """删除角色的游戏视图；角色删除后旧视图不得随导出或重建回流。"""

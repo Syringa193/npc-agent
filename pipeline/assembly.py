@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from conversation.role.agent.tools import ToolRegistry
 from conversation.role.protocols import (
     ContextProtocol,
     ProviderProtocol,
@@ -34,7 +33,6 @@ def build_game_session(
     llm_provider: ProviderProtocol,
     context_builder: ContextProtocol,
     record_store: StoreProtocol | None = None,
-    tool_registry: ToolRegistry | None = None,
     tool_gateway: ToolGateway | None = None,
     max_concurrent_turns: int = 4,
     llm_timeout_seconds: float | None = 20.0,
@@ -74,7 +72,6 @@ def build_game_session(
         record_store=record_store,
         game_input=adapter,
         game_output=adapter,
-        tool_registry=tool_registry,
         tool_gateway=tool_gateway,
         max_concurrent_turns=max_concurrent_turns,
         llm_timeout_seconds=llm_timeout_seconds,

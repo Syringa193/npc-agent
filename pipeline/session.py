@@ -8,55 +8,37 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 from conversation.actions import Say
-from conversation.plugins.api import PluginAPI
-from conversation.role.hooks import RoleHookAPI
+from conversation.effects import UPDATE_CARD
 from conversation.role.protocols import ContextContributor, StoreProtocol
 from conversation.role.types import (
     HistoryEntry,
     HistoryObservation,
-    Record,
     RoleCard,
-    RoleView,
 )
 from conversation.types import (
     Activation,
-    ActivationStrategy,
     Effect,
     EffectReceipt,
     EventStreamView,
-    RecoveryReport,
-    TurnAbortOutcome,
     TurnResult,
 )
 from conversation.turn_events import RolePatchCommitted, RoleUpdateRejected
-from inbound.adapters import EngineEvent, InputAdapter
+from inbound.adapters import (
+    MESSAGE_HISTORY,
+    WORLD_HISTORY,
+    EngineEvent,
+    InputAdapter,
+)
 from interfaces import InterfaceAPI
 from pipeline.adapter import AdapterLifecycle, GameStatePort
-from pipeline.core import Pipeline
+from pipeline.core import Pipeline, _RuntimeFacade
 from pipeline.presets import PresetStack
-
-_WORLD_HISTORY = {
-    "event_kind": "world_event",
-    "modality": "system",
-    "relation": "observer",
-    "identified": True,
-    "source_kind": "game",
-    "trust": "game",
-}
-
-_MESSAGE_HISTORY = {
-    "event_kind": "message",
-    "modality": "auditory",
-    "relation": "direct",
-    "identified": True,
-    "source_kind": "game",
-    "trust": "untrusted",
-}
 
 _SPEECH_HISTORY = {
     "event_kind": "speech",
@@ -175,7 +157,7 @@ class _ChangeRecorder:
         self._unsubscribers.clear()
 
 
-class GameSession:
+class GameSession(_RuntimeFacade):
     """隐藏 Pipeline 装配细节，为游戏提供稳定的输入、输出与查询入口。
 
     只转发公开门面方法；events 是只读订阅投影，不能广播伪造提交事实。可选
@@ -193,6 +175,8 @@ class GameSession:
     ) -> None:
         """绑定已装配的管线、可选输入适配器、生命周期、预设与状态端口。"""
         self._pipeline = pipeline
+        self._runtime = pipeline.runtime
+        self._roles = pipeline.roles
         self._input_adapter = input_adapter
         self._lifecycle = lifecycle
         self._preset_stack = preset_stack
@@ -206,56 +190,6 @@ class GameSession:
         """返回会话只读事件订阅投影。"""
         return self._events
 
-    @property
-    def recovery_report(self) -> RecoveryReport:
-        """返回启动对账报告；未启动过对账时为空。"""
-        return self._pipeline.recovery_report
-
-    async def abort_turn(
-        self,
-        role_id: str,
-        reason: str = "aborted",
-        *,
-        timeout: float | None = None,
-    ) -> TurnAbortOutcome:
-        """主动关闭目标节点的排队票与活跃 Turn；不主动丢弃 pending。"""
-        return await self._pipeline.abort_turn(
-            role_id, reason, timeout=timeout
-        )
-
-    def resolve_action(
-        self,
-        role_id: str,
-        turn_id: str,
-        action_id: str,
-        *,
-        ok: bool,
-        reason: str = "resolved",
-    ) -> bool:
-        """标记启动对账发现的未落地动作已处理，返回事实是否落账。"""
-        return self._pipeline.resolve_action(
-            role_id, turn_id, action_id, ok=ok, reason=reason
-        )
-
-    def resolve_effect(
-        self,
-        idempotency_key: str,
-        *,
-        delivered: bool,
-        reason: str = "resolved",
-    ) -> bool:
-        """标记启动对账发现的未落地 effect 已处理，不自动重放。"""
-        return self._pipeline.resolve_effect(
-            idempotency_key, delivered=delivered, reason=reason
-        )
-
-    def usage_snapshot(self) -> dict:
-        """返回按回合、角色与会话的 token/缓存/成本合计。"""
-        return self._pipeline.usage_snapshot()
-
-    def trace_records(self, trace_id: str) -> list[Record]:
-        """返回同一 trace 关联的记录事实。"""
-        return self._pipeline.trace_records(trace_id)
 
     async def start(self) -> None:
         """启动可选游戏适配器；重复启动不重复调用生命周期。"""
@@ -277,7 +211,7 @@ class GameSession:
         if self._closed:
             return
         try:
-            await self._pipeline.wait_idle()
+            await self.wait_idle()
         finally:
             try:
                 await self._pipeline.close()
@@ -294,13 +228,7 @@ class GameSession:
                         self._closed = True
 
     # -- 插件装配 --------------------------------------------------------
-    def make_api(self) -> PluginAPI:
-        """创建表层插件 API。"""
-        return self._pipeline.make_api()
 
-    def make_role_hooks_api(self) -> RoleHookAPI:
-        """创建角色钩子 API。"""
-        return self._pipeline.make_role_hooks_api()
 
     def interface_api(self) -> InterfaceAPI:
         """创建接口层插件 API。"""
@@ -324,11 +252,6 @@ class GameSession:
             event_kind, renderer, modality=modality
         )
 
-    def register_inbound_handler(
-        self, event_type: type, handler: Callable
-    ) -> Callable[[], None]:
-        """注册自定义入站信号处理器。"""
-        return self._pipeline.register_inbound_handler(event_type, handler)
 
     # -- 外部传话（event = 门面方法）-------------------------------------
     async def submit_engine_event(
@@ -352,39 +275,8 @@ class GameSession:
             for event in events
             for effect in self._input_adapter.adapt(event)
         ]
-        return await self._pipeline.submit_batch(effects)
+        return await self.submit_batch(effects)
 
-    async def submit(self, event: object) -> TurnResult | None:
-        """提交已经构造好的外部信号；节点操作使用 Effect。"""
-        return await self._pipeline.submit(event)
-
-    async def submit_batch(self, events: list[object]) -> list[TurnResult | None]:
-        """提交已经构造好的外部信号批次。"""
-        return await self._pipeline.submit_batch(events)
-
-    async def perceive_role(
-        self,
-        role_id: str,
-        payload: dict | None = None,
-        *,
-        source_id: str | None = None,
-        message_role: str = "system",
-        activation: Activation = Activation.AUTO,
-        preempt: bool = False,
-        meta: dict | None = None,
-        idempotency_key: str = "",
-    ) -> TurnResult | None:
-        """把开放感知载荷直接交给角色，默认经过廉价激活闸门。"""
-        return await self._pipeline.perceive_role(
-            role_id,
-            payload,
-            source_id=source_id,
-            message_role=message_role,
-            activation=activation,
-            preempt=preempt,
-            meta=meta,
-            idempotency_key=idempotency_key,
-        )
 
     # -- 高层对话动词 ----------------------------------------------------
     async def receive(
@@ -435,12 +327,8 @@ class GameSession:
             meta=merged,
             idempotency_key=idempotency_key,
         )
-        recorder = _ChangeRecorder()
-        recorder.attach(self._events)
-        try:
-            receipt = await self._pipeline.submit_effect(effect, wait=wait)
-        finally:
-            recorder.close()
+        with self._recording() as recorder:
+            receipt = await self.submit_effect(effect, wait=wait)
         return self._result(role_id, receipt, recorder)
 
     async def announce(
@@ -474,13 +362,13 @@ class GameSession:
         if whisper and audience is None:
             raise ValueError("whisper 需要同时指定 audience")
         audience = self._normalize_audience(audience)
-        resolved = self._resolve_roles(roles)
+        resolved = self._resolve_audience(roles)
         if not text:
             return tuple(
                 InteractionResult(role_id, False, "empty_text")
                 for role_id in resolved
             )
-        merged = dict(_WORLD_HISTORY)
+        merged = dict(WORLD_HISTORY)
         merged.update(history or {})
         merged.update(meta or {})
         results = await asyncio.gather(
@@ -509,6 +397,76 @@ class GameSession:
         )
         return tuple(results)
 
+    async def environment(
+        self,
+        kind: str,
+        data: dict | None = None,
+        *,
+        audience: str | Iterable[str] | None = None,
+        activation: Activation = Activation.NEVER,
+        patch: dict | None = None,
+        source_id: str = "world",
+        message_role: str = "system",
+        reply_audience: str | Iterable[str] | None = None,
+        whisper: bool = False,
+        max_depth: int | None = None,
+        speech_activation: Activation = Activation.AUTO,
+        interrupt: bool = False,
+        history: dict | None = None,
+        meta: dict | None = None,
+        event_id: str = "",
+        wait: bool = False,
+    ) -> tuple[InteractionResult, ...]:
+        """向一组角色投递通用环境事件，并可选应用角色状态补丁。
+
+        kind 是游戏自定义事件名（rain / bridge_collapsed / ...），写入
+        perceive data 的 kind 字段；data 是开放载荷；patch 按卡字段映射经
+        update_card effect 应用（字段级替换，需要 card_updates 组件）。每个
+        目标先应用补丁再记录感知；感知与补丁使用独立幂等键，重复 event_id
+        不会二次写入。audience=None 表示当前全部已打开角色；reply_audience
+        约束收件人回应时的下一层听众，max_depth/speech_activation 与
+        receive 相同，interrupt 仅与 activation=FORCE 搭配。
+        """
+        if not isinstance(kind, str) or not kind:
+            raise ValueError("kind 必须是非空字符串")
+        if data is not None and not isinstance(data, dict):
+            raise TypeError("data 必须是对象或 None")
+        if patch is not None and not isinstance(patch, dict):
+            raise TypeError("patch 必须是对象或 None")
+        if not isinstance(source_id, str):
+            raise TypeError("source_id 必须是字符串")
+        if interrupt and activation is not Activation.FORCE:
+            raise ValueError("interrupt 仅允许与 Activation.FORCE 搭配")
+        merged = dict(WORLD_HISTORY)
+        merged.update(history or {})
+        merged.update(meta or {})
+        if event_id:
+            merged.setdefault("event_id", event_id)
+        self._attach_audience(merged, reply_audience, whisper)
+        self._apply_speech_controls(merged, max_depth, speech_activation)
+        payload = {"kind": kind, **dict(data or {})}
+        resolved = self._resolve_audience(audience)
+        with self._recording() as recorder:
+            results = await asyncio.gather(
+                *(
+                    self._environment_one(
+                        role_id,
+                        payload,
+                        patch,
+                        source_id=source_id,
+                        message_role=message_role,
+                        activation=activation,
+                        interrupt=interrupt,
+                        history=merged,
+                        event_id=event_id,
+                        wait=wait,
+                        recorder=recorder,
+                    )
+                    for role_id in resolved
+                )
+            )
+        return tuple(results)
+
     async def tell(
         self,
         role_id: str,
@@ -525,7 +483,7 @@ class GameSession:
         self._require_text(text)
         if not text:
             return InteractionResult(role_id, False, "empty_text")
-        merged = dict(_WORLD_HISTORY)
+        merged = dict(WORLD_HISTORY)
         merged.update(history or {})
         merged.update(meta or {})
         return await self.receive(
@@ -559,7 +517,7 @@ class GameSession:
         self._require_text(text)
         if not text:
             return InteractionResult(role_id, False, "empty_text")
-        merged = dict(_MESSAGE_HISTORY)
+        merged = dict(MESSAGE_HISTORY)
         merged.update(history or {})
         merged.update(meta or {})
         return await self.receive(
@@ -604,7 +562,7 @@ class GameSession:
         self._require_text(text)
         if not text:
             return InteractionResult(role_id, False, "empty_text")
-        merged = dict(_MESSAGE_HISTORY)
+        merged = dict(MESSAGE_HISTORY)
         merged.update(history or {})
         merged.update(meta or {})
         return await self.receive(
@@ -648,7 +606,7 @@ class GameSession:
         self._require_id(role_id)
         if not isinstance(note, str):
             raise TypeError("note 必须是字符串")
-        merged = dict(_WORLD_HISTORY)
+        merged = dict(WORLD_HISTORY)
         merged.update(history or {})
         merged.update(meta or {})
         payload = {"text": note} if note else {}
@@ -702,7 +660,7 @@ class GameSession:
         if interrupt and activation is not Activation.FORCE:
             raise ValueError("interrupt 仅允许与 Activation.FORCE 搭配")
         public = targets is None
-        resolved = self._resolve_targets(source_id, targets)
+        resolved = self._resolve_audience(targets, exclude=source_id)
         if not text:
             return tuple(
                 InteractionResult(target, False, "empty_text")
@@ -738,17 +696,13 @@ class GameSession:
             )
             for target in resolved
         ]
-        recorder = _ChangeRecorder()
-        recorder.attach(self._events)
-        try:
+        with self._recording() as recorder:
             receipts = await asyncio.gather(
                 *(
-                    self._pipeline.submit_effect(effect, wait=wait)
+                    self.submit_effect(effect, wait=wait)
                     for effect in effects
                 )
             )
-        finally:
-            recorder.close()
         return tuple(
             self._result(target, receipt, recorder)
             for target, receipt in zip(resolved, receipts)
@@ -801,11 +755,11 @@ class GameSession:
                 raise TypeError("transform 必须是可调用对象")
             config["transform"] = transform
         edge_reason = reason or "connect"
-        await self._pipeline.update_edge(
+        await self.update_edge(
             source_id, target_id, config, edge_reason
         )
         if bidirectional:
-            await self._pipeline.update_edge(
+            await self.update_edge(
                 target_id, source_id, dict(config), edge_reason
             )
 
@@ -825,11 +779,11 @@ class GameSession:
         if self._closed:
             raise RuntimeError("GameSession 已停止")
         edge_reason = reason or "disconnect"
-        await self._pipeline.update_edge(
+        await self.update_edge(
             source_id, target_id, None, edge_reason
         )
         if bidirectional:
-            await self._pipeline.update_edge(
+            await self.update_edge(
                 target_id, source_id, None, edge_reason
             )
 
@@ -912,44 +866,42 @@ class GameSession:
             raise ValueError("max_depth 必须是非负整数")
         meta["max_depth"] = max_depth
 
-    def _resolve_roles(
-        self, roles: str | Iterable[str] | None
-    ) -> tuple[str, ...]:
-        """把 announce 的角色参数展开为去重角色 id 序列。"""
-        if roles is None:
-            return self.list_role_ids()
-        if isinstance(roles, str):
-            return (roles,) if roles else ()
+    @contextmanager
+    def _recording(self) -> Iterator[_ChangeRecorder]:
+        """在一次外部调用期间收集角色字段提交与拒绝事实。"""
+        recorder = _ChangeRecorder()
+        recorder.attach(self._events)
         try:
-            return tuple(
-                dict.fromkeys(str(role_id) for role_id in roles)
-            )
-        except TypeError as exc:
-            raise TypeError(
-                "roles 必须是角色 id、可迭代对象或 None"
-            ) from exc
+            yield recorder
+        finally:
+            recorder.close()
 
-    def _resolve_targets(
+    def _resolve_audience(
         self,
-        source_id: str,
-        targets: str | Iterable[str] | None,
+        value: str | Iterable[str] | None,
+        *,
+        exclude: str | None = None,
     ) -> tuple[str, ...]:
-        """把 say 的目标参数展开为去重角色 id 序列。"""
-        if targets is None:
+        """展开角色 id/可迭代/None（None=全部已打开角色），去重并排除来源。"""
+        if value is None:
             return tuple(
                 role_id
                 for role_id in self.list_role_ids()
-                if role_id != source_id
+                if role_id != exclude
             )
-        if isinstance(targets, str):
-            return (targets,)
+        if isinstance(value, str):
+            return (value,) if value and value != exclude else ()
         try:
             return tuple(
-                dict.fromkeys(str(item) for item in targets)
+                dict.fromkeys(
+                    role_id
+                    for role_id in (str(item) for item in value)
+                    if role_id and role_id != exclude
+                )
             )
         except TypeError as exc:
             raise TypeError(
-                "targets 必须是角色 id、可迭代对象或 None"
+                "audience 必须是角色 id、可迭代对象或 None"
             ) from exc
 
     @staticmethod
@@ -971,132 +923,92 @@ class GameSession:
             changes,
         )
 
-    def set_default_activation_strategy(
-        self, strategy: ActivationStrategy | None
-    ) -> ActivationStrategy | None:
-        """设置未覆盖角色使用的默认激活策略，返回旧策略。"""
-        return self._pipeline.set_default_activation_strategy(strategy)
-
-    def set_role_activation_strategy(
-        self, role_id: str, strategy: ActivationStrategy | None
-    ) -> ActivationStrategy | None:
-        """为单个角色绑定激活策略；None 清除覆盖并回退默认。"""
-        return self._pipeline.set_role_activation_strategy(role_id, strategy)
-
-    async def open_role(
-        self,
-        card: RoleCard,
-        *,
-        configs: dict | None = None,
-    ) -> RoleView:
-        """打开角色并返回只读视图；configs 是可选开放配置袋。"""
-        return await self._pipeline.open_role(card, configs=configs)
-
-    async def close_role(
+    async def _environment_one(
         self,
         role_id: str,
-        reason: str = "",
+        payload: dict,
+        patch: dict | None,
         *,
-        drain: bool = True,
-        drain_timeout: float | None = 30.0,
-    ) -> None:
-        """关闭角色并归档；默认先 drain 活跃 Turn。"""
-        await self._pipeline.close_role(
+        source_id: str,
+        message_role: str,
+        activation: Activation,
+        interrupt: bool,
+        history: dict,
+        event_id: str,
+        wait: bool,
+        recorder: _ChangeRecorder,
+    ) -> InteractionResult:
+        """对单个角色先应用环境补丁，再投递感知 effect 并汇总结算结果。"""
+        changes: list[RoleChange] = []
+        if patch:
+            allowed = {
+                field: value
+                for field, value in patch.items()
+                if field in RoleCard.PATCHABLE_FIELDS
+            }
+            for field in patch:
+                if field not in allowed:
+                    changes.append(
+                        RoleChange(field, patch[field], False, "unsupported_field")
+                    )
+            if allowed:
+                receipt = await self.submit_effect(
+                    Effect(
+                        source_id=source_id,
+                        target_id=role_id,
+                        kind=UPDATE_CARD,
+                        data=dict(allowed),
+                        idempotency_key=(
+                            f"{event_id}:{role_id}:patch" if event_id else ""
+                        ),
+                    ),
+                    wait=False,
+                )
+                for field, value in allowed.items():
+                    changes.append(
+                        RoleChange(
+                            field,
+                            value,
+                            receipt.accepted,
+                            "" if receipt.accepted else receipt.reason,
+                        )
+                    )
+        receipt = await self.submit_effect(
+            Effect(
+                source_id=source_id,
+                target_id=role_id,
+                kind="perceive",
+                data=dict(payload),
+                message_role=message_role,
+                activation=activation,
+                preempt=interrupt,
+                meta=dict(history),
+                idempotency_key=(
+                    f"{event_id}:{role_id}:perceive" if event_id else ""
+                ),
+            ),
+            wait=wait,
+        )
+        turn = receipt.turn_result
+        if turn is not None:
+            changes.extend(recorder.changes_for(role_id, turn.turn_id))
+        return InteractionResult(
             role_id,
-            reason,
-            drain=drain,
-            drain_timeout=drain_timeout,
+            receipt.accepted,
+            receipt.reason,
+            turn,
+            tuple(changes),
         )
 
-    async def cancel_role(self, role_id: str, reason: str = "canceled") -> None:
-        """取消角色当前工作。"""
-        await self._pipeline.cancel_role(role_id, reason)
-
-    async def deliver_effect(self, effect: Effect) -> EffectReceipt:
-        """通过唯一效果入口改变节点状态。"""
-        return await self._pipeline.deliver_effect(effect)
-
-    def update_role_card(self, role_id: str, updates: dict) -> tuple[str, ...] | None:
-        """通过目标节点的卡更新入口提交管理性更新。"""
-        return self._pipeline.update_role_card(role_id, updates)
-
-    async def update_edge(
-        self,
-        source_id: str,
-        target_id: str,
-        config: dict | None = None,
-        reason: str = "",
-    ) -> None:
-        """增删纯通道边；config=None 表示删除。"""
-        await self._pipeline.update_edge(source_id, target_id, config, reason)
-
-    def enable_channel_permissions(
-        self, permissions: dict[tuple[str, str], dict] | None = None
-    ) -> None:
-        """在已安装的通道路由上启用或替换整张权限表。"""
-        self._pipeline.enable_channel_permissions(permissions)
-
-    def direct_speech(
-        self,
-        turn_id: str,
-        targets: Iterable[str],
-        *,
-        visible: bool = False,
-    ) -> None:
-        """标记一个回合的定向受众与身份可见性。"""
-        self._pipeline.direct_speech(turn_id, targets, visible=visible)
-
-    def clear_direct_speech(self, turn_id: str) -> None:
-        """清除一个回合的定向受众。"""
-        self._pipeline.clear_direct_speech(turn_id)
-
-    def set_channel_permission(
-        self, source_id: str, target_id: str, data: dict | None
-    ) -> None:
-        """设置一条通道权限。"""
-        self._pipeline.set_channel_permission(source_id, target_id, data)
-
-    def remove_channel_permission(
-        self, source_id: str, target_id: str
-    ) -> None:
-        """删除一条通道权限。"""
-        self._pipeline.remove_channel_permission(source_id, target_id)
-
-    async def wait_idle(self) -> None:
-        """等待当前会话的对话工作结束。"""
-        await self._pipeline.wait_idle()
 
     # -- 只读查询 --------------------------------------------------------
-    def get_role_view(self, role_id: str) -> RoleView | None:
-        """返回角色只读视图。"""
-        return self._pipeline.get_role_view(role_id)
 
-    def get_role_history(
-        self, role_id: str, limit: int | None = None
-    ) -> tuple[HistoryEntry, ...] | None:
-        """返回角色中立历史。"""
-        return self._pipeline.get_role_history(role_id, limit)
-
-    def list_role_ids(self) -> tuple[str, ...]:
-        """返回当前打开的角色 id。"""
-        return self._pipeline.list_role_ids()
 
     @property
     def records(self) -> StoreProtocol:
         """返回会话记录存储，供宿主与插件读取。"""
         return self._pipeline.records
 
-    def get_role_records(self, role_id: str) -> list[Record]:
-        """读取角色权威记录流。"""
-        return self._pipeline.get_role_records(role_id)
-
-    def routing_snapshot(self) -> dict:
-        """返回通道路由的只读快照。"""
-        return self._pipeline.routing_snapshot()
-
-    def snapshot(self) -> dict:
-        """返回会话观测快照。"""
-        return self._pipeline.snapshot()
 
     # -- 游戏状态导入导出 ------------------------------------------------
     def export_game_state(self) -> dict:

@@ -30,6 +30,7 @@ from conversation.role.types import (
     HistoryEntry,
     Record,
     RecordCategory,
+    ResponseParseError,
     RolePatch,
     RoleUpdate,
     RoleView,
@@ -401,8 +402,8 @@ class ActivationDecisionTest(unittest.IsolatedAsyncioTestCase):
 class ResponseSchemaTest(unittest.TestCase):
     """默认提示词 schema 与格式解析、Runtime 解析器 保持一致。"""
 
-    def test_schema_keeps_action_and_effect_items_opaque(self):
-        """动作/效果 schema 由 conversation 拥有，Role schema 只保留对象数组。"""
+    def test_schema_requires_action_type_and_keeps_effect_items_opaque(self):
+        """动作项只强制 type 判别字段，具体字段仍由动作 codec 拥有；效果项保持开放。"""
         @dataclass
         class Wave:
             """带目标的测试动作。"""
@@ -419,9 +420,14 @@ class ResponseSchemaTest(unittest.TestCase):
         )
         parser = DefaultResponseParser()
         schema = parser.schema([])
+        action_items = schema["properties"]["actions"]["items"]
+        self.assertEqual(action_items["type"], "object")
+        self.assertEqual(action_items["required"], ["type"])
         self.assertEqual(
-            schema["properties"]["actions"]["items"], {"type": "object"}
+            action_items["properties"]["type"],
+            {"type": "string", "minLength": 1},
         )
+        self.assertTrue(action_items["additionalProperties"])
         self.assertEqual(
             schema["properties"]["effects"]["items"], {"type": "object"}
         )
@@ -440,6 +446,19 @@ class ResponseSchemaTest(unittest.TestCase):
             effects.parse_declarable("note", response.effects[0]).target_id,
             "elder",
         )
+
+    def test_parser_rejects_actions_without_type(self):
+        """动作缺少 type 判别字段时按解析失败降级，而不是放进 runtime 中止回合。"""
+        parser = DefaultResponseParser()
+        with self.assertRaises(ResponseParseError):
+            parser.parse(
+                json.dumps(
+                    {
+                        "say": "x",
+                        "actions": [{"emote": {"name": "惊讶"}}],
+                    }
+                )
+            )
 
     def test_parser_rejects_schema_invalid_shapes(self):
         """缺失必填字段、显式 null 数组与非法工具 id 均被拒绝。"""

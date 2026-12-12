@@ -50,6 +50,7 @@ from conversation.types import (
     EffectReceipt,
     EventStream,
     EventStreamView,
+    InspectionSnapshot,
     RecoveryPolicy,
     RecoveryReport,
     TurnAbortOutcome,
@@ -61,11 +62,267 @@ from outbound.dispatcher import ActionDispatcher
 from outbound.output_port import GameOutputPort
 
 
-class Pipeline:
+class _RuntimeFacade:
+    """Pipeline 与 GameSession 共用的 runtime 薄转发层。
+
+    这里只放对 SingleRuntime / RoleManager 的无状态转发，避免两个宿主门面各自
+    维护一份逐字重复的方法；组合根字段（events/records/provider 等）不在此层。
+    """
+
+    _runtime: SingleRuntime
+    _roles: RoleManager
+
+    @property
+    def recovery_report(self) -> RecoveryReport:
+        """返回本次启动对账报告；未启动过对账时为空。"""
+        return self._runtime.recovery_report
+
+    async def abort_turn(
+        self,
+        role_id: str,
+        reason: str = "aborted",
+        *,
+        timeout: float | None = None,
+    ) -> TurnAbortOutcome:
+        """主动关闭目标节点的排队票与活跃 Turn；不主动丢弃 pending。"""
+        return await self._runtime.abort_turn(
+            role_id, reason, timeout=timeout
+        )
+
+    def resolve_action(
+        self,
+        role_id: str,
+        turn_id: str,
+        action_id: str,
+        *,
+        ok: bool,
+        reason: str = "resolved",
+    ) -> bool:
+        """标记启动对账发现的未落地动作已处理，返回事实是否落账。"""
+        return self._runtime.resolve_action(
+            role_id, turn_id, action_id, ok=ok, reason=reason
+        )
+
+    def resolve_effect(
+        self,
+        idempotency_key: str,
+        *,
+        delivered: bool,
+        reason: str = "resolved",
+    ) -> bool:
+        """标记启动对账发现的未落地 effect 已处理，不自动重放。"""
+        return self._runtime.resolve_effect(
+            idempotency_key, delivered=delivered, reason=reason
+        )
+
+    def usage_snapshot(self) -> dict:
+        """返回按回合、角色与会话的 token/缓存/成本合计。"""
+        return self._runtime.usage_snapshot()
+
+    def trace_records(self, trace_id: str) -> list[Record]:
+        """返回同一 trace 关联的记录事实。"""
+        return self._runtime.trace_records(trace_id)
+
+    # -- 插件装配 --------------------------------------------------------
+    def make_api(self) -> PluginAPI:
+        """创建表层插件注册 API。"""
+        return self._runtime.plugins.api()
+
+    def make_role_hooks_api(self) -> RoleHookAPI:
+        """创建绑定共享角色钩子的注册 API。"""
+        return RoleHookAPI(self._roles.hooks)
+
+    def register_inbound_handler(
+        self, event_type: type, handler: Callable
+    ) -> Callable[[], None]:
+        """注册自定义入站信号处理器，返回撤销函数。"""
+        return self._runtime.register_inbound_handler(event_type, handler)
+
+    # -- 外部传话（event = 门面方法）-------------------------------------
+    async def submit(self, event: object) -> TurnResult | None:
+        """提交一个外部信号；节点操作必须是 Effect，扩展事件走注册处理器。"""
+        return await self._runtime.submit(event)
+
+    async def submit_effect(
+        self, effect: Effect, *, wait: bool = True
+    ) -> EffectReceipt:
+        """提交单条 effect，返回完整受理回执与可选回合结果。"""
+        return await self._runtime.submit_effect(effect, wait=wait)
+
+    async def submit_batch(self, events: list[object]) -> list[TurnResult | None]:
+        """按输入顺序提交外部信号，但不串行化角色执行。
+
+        批次只保证门面调用顺序，不创建批次屏障；Effect 走节点投递，扩展事件
+        由注册的 inbound handler 处理，角色之间默认并行。
+        """
+        return await self._runtime.submit_batch(events)
+
+    async def perceive_role(
+        self,
+        role_id: str,
+        payload: dict | None = None,
+        *,
+        source_id: str | None = None,
+        message_role: str = "system",
+        activation: Activation = Activation.AUTO,
+        preempt: bool = False,
+        meta: dict | None = None,
+        idempotency_key: str = "",
+    ) -> TurnResult | None:
+        """把开放感知载荷交给角色。"""
+        return await self._runtime.perceive_role(
+            role_id,
+            payload,
+            source_id=source_id,
+            message_role=message_role,
+            activation=activation,
+            preempt=preempt,
+            meta=meta,
+            idempotency_key=idempotency_key,
+        )
+
+    def set_default_activation_strategy(
+        self, strategy: ActivationStrategy | None
+    ) -> ActivationStrategy | None:
+        """设置未覆盖角色使用的默认激活策略，返回旧策略。"""
+        return self._runtime.set_default_activation_strategy(strategy)
+
+    def set_role_activation_strategy(
+        self, role_id: str, strategy: ActivationStrategy | None
+    ) -> ActivationStrategy | None:
+        """为单个角色绑定激活策略；None 清除覆盖并回退默认。"""
+        return self._runtime.set_role_activation_strategy(role_id, strategy)
+
+    async def open_role(
+        self,
+        card: RoleCard,
+        *,
+        configs: dict | None = None,
+    ) -> RoleView:
+        """打开角色并返回只读视图快照；configs 是可选开放配置袋。"""
+        return await self._runtime.open_role(card, configs=configs)
+
+    async def close_role(
+        self,
+        role_id: str,
+        reason: str = "",
+        *,
+        drain: bool = True,
+        drain_timeout: float | None = 30.0,
+    ) -> None:
+        """关闭角色；默认先 drain 活跃 Turn，再归档。"""
+        await self._runtime.close_role(
+            role_id,
+            reason,
+            drain=drain,
+            drain_timeout=drain_timeout,
+        )
+
+    async def update_edge(
+        self,
+        source_id: str,
+        target_id: str,
+        config: dict | None = None,
+        reason: str = "",
+    ) -> None:
+        """增删拓扑边；config=None 表示删除。"""
+        await self._runtime.update_edge(source_id, target_id, config, reason)
+
+    def enable_channel_permissions(
+        self, permissions: dict[tuple[str, str], dict] | None = None
+    ) -> None:
+        """在已安装的通道路由上启用或替换整张权限表。"""
+        self._runtime.enable_channel_permissions(permissions)
+
+    def direct_speech(
+        self,
+        turn_id: str,
+        targets: Iterable[str],
+        *,
+        visible: bool = False,
+    ) -> None:
+        """标记一个回合的定向受众与身份可见性。"""
+        self._runtime.direct_speech(turn_id, targets, visible=visible)
+
+    def clear_direct_speech(self, turn_id: str) -> None:
+        """清除一个回合的定向受众。"""
+        self._runtime.clear_direct_speech(turn_id)
+
+    def set_channel_permission(
+        self, source_id: str, target_id: str, data: dict | None
+    ) -> None:
+        """设置一条通道权限。"""
+        self._runtime.set_channel_permission(source_id, target_id, data)
+
+    def remove_channel_permission(
+        self, source_id: str, target_id: str
+    ) -> None:
+        """删除一条通道权限。"""
+        self._runtime.remove_channel_permission(source_id, target_id)
+
+    async def cancel_role(
+        self, role_id: str, reason: str = "canceled"
+    ) -> None:
+        """取消角色在途（提交前）与排队工作。"""
+        await self._runtime.cancel_role(role_id, reason)
+
+    async def deliver_effect(self, effect: Effect) -> EffectReceipt:
+        """通过唯一 effect 入口投递可信命令，并返回受理回执。
+
+        accepted 只表示目标 handler 受理，不保证激活或完成回合；自目标在投递
+        入口拒绝，Turn 内发送使用 runtime 的 wait=False 路径避免跨回合同步阻塞。
+        """
+        return await self._runtime.deliver_effect(effect)
+
+    def update_role_card(self, role_id: str, updates: dict) -> tuple[str, ...] | None:
+        """通过目标节点的卡更新入口提交管理性更新。"""
+        return self._runtime.update_role_card(role_id, updates)
+
+    # -- 只读查询 --------------------------------------------------------
+    def get_role_view(self, role_id: str) -> RoleView | None:
+        """返回角色只读视图。"""
+        return self._runtime.get_role_view(role_id)
+
+    def get_role_history(
+        self, role_id: str, limit: int | None = None
+    ) -> tuple[HistoryEntry, ...] | None:
+        """返回角色历史快照。"""
+        return self._runtime.get_role_history(role_id, limit)
+
+    def list_role_ids(self) -> tuple[str, ...]:
+        """返回已打开角色 id。"""
+        return self._runtime.list_role_ids()
+
+    def get_role_records(self, role_id: str) -> list[Record]:
+        """返回一个角色的权威记录流。"""
+        return self._runtime.get_role_records(role_id)
+
+    def routing_snapshot(self) -> dict:
+        """返回通道路由的只读快照。"""
+        return self._runtime.routing_snapshot()
+
+    def inspect(self) -> InspectionSnapshot:
+        """返回稳定的只读观察快照（角色活动、拓扑、调度、用量与恢复）。"""
+        return self._runtime.inspect()
+
+    def snapshot(self) -> dict:
+        """返回 runtime 与插件能力的观测快照。"""
+        return {
+            **self._runtime.snapshot(),
+            "plugins": self._runtime.plugins.capabilities(),
+        }
+
+    async def wait_idle(self) -> None:
+        """等待对话层全部工作结束。"""
+        await self._runtime.wait_idle()
+
+
+class Pipeline(_RuntimeFacade):
     """系统组合根：装配共享注册表、角色服务与 runtime，只做薄转发。
 
     Pipeline 不解释剧情或世界语义，也不返回活 Role；外部统一通过门面方法传话，
-    具体准入、提交和交付仍由 SingleRuntime 负责。
+    具体准入、提交和交付仍由 SingleRuntime 负责。游戏默认入口是 GameSession；
+    本类保留给高级嵌入、恢复工具与测试，公开 runtime/roles 两个装配期访问点。
     """
 
     def __init__(
@@ -133,7 +390,7 @@ class Pipeline:
         )
         self._role_store = role_store
         self._history_renderers = HistoryRenderers()
-        self.roles = RoleManager(
+        self._roles = RoleManager(
             role_store,
             role_factory=lambda state, hooks: Role(
                 state.card,
@@ -156,11 +413,11 @@ class Pipeline:
         )
 
         try:
-            self.runtime = runtime_cls(
+            self._runtime = runtime_cls(
                 output_sink=self._dispatcher,
                 events=self.events,
                 records=record_store,
-                roles=self.roles,
+                roles=self._roles,
                 effects=self._effects,
                 action_registry=self._actions,
                 tool_registry=self._tools,
@@ -183,64 +440,14 @@ class Pipeline:
             raise
 
     @property
-    def recovery_report(self) -> RecoveryReport:
-        """返回本次启动对账报告；未启动过对账时为空。"""
-        return self.runtime.recovery_report
+    def runtime(self) -> SingleRuntime:
+        """返回对话层运行时；高级嵌入与测试的装配期访问点。"""
+        return self._runtime
 
-    async def abort_turn(
-        self,
-        role_id: str,
-        reason: str = "aborted",
-        *,
-        timeout: float | None = None,
-    ) -> TurnAbortOutcome:
-        """主动关闭目标节点的排队票与活跃 Turn；不主动丢弃 pending。"""
-        return await self.runtime.abort_turn(
-            role_id, reason, timeout=timeout
-        )
-
-    def resolve_action(
-        self,
-        role_id: str,
-        turn_id: str,
-        action_id: str,
-        *,
-        ok: bool,
-        reason: str = "resolved",
-    ) -> bool:
-        """标记启动对账发现的未落地动作已处理，返回事实是否落账。"""
-        return self.runtime.resolve_action(
-            role_id, turn_id, action_id, ok=ok, reason=reason
-        )
-
-    def resolve_effect(
-        self,
-        idempotency_key: str,
-        *,
-        delivered: bool,
-        reason: str = "resolved",
-    ) -> bool:
-        """标记启动对账发现的未落地 effect 已处理，不自动重放。"""
-        return self.runtime.resolve_effect(
-            idempotency_key, delivered=delivered, reason=reason
-        )
-
-    def usage_snapshot(self) -> dict:
-        """返回按回合、角色与会话的 token/缓存/成本合计。"""
-        return self.runtime.usage_snapshot()
-
-    def trace_records(self, trace_id: str) -> list[Record]:
-        """返回同一 trace 关联的记录事实。"""
-        return self.runtime.trace_records(trace_id)
-
-    # -- 插件装配 --------------------------------------------------------
-    def make_api(self) -> PluginAPI:
-        """创建表层插件注册 API。"""
-        return self.runtime.plugins.api()
-
-    def make_role_hooks_api(self) -> RoleHookAPI:
-        """创建绑定共享角色钩子的注册 API。"""
-        return RoleHookAPI(self.roles.hooks)
+    @property
+    def roles(self) -> RoleManager:
+        """返回角色域门面；高级嵌入与离线重建的装配期访问点。"""
+        return self._roles
 
     def register_context_source(
         self, contributor: ContextContributor
@@ -269,186 +476,6 @@ class Pipeline:
             events=EventStreamView(self.events), boundary=self._boundary
         )
 
-    def register_inbound_handler(
-        self, event_type: type, handler: Callable
-    ) -> Callable[[], None]:
-        """注册自定义入站信号处理器，返回撤销函数。"""
-        return self.runtime.register_inbound_handler(event_type, handler)
-
-    # -- 外部传话（event = 门面方法）-------------------------------------
-    async def submit(self, event: object) -> TurnResult | None:
-        """提交一个外部信号；节点操作必须是 Effect，扩展事件走注册处理器。"""
-        return await self.runtime.submit(event)
-
-    async def submit_effect(
-        self, effect: Effect, *, wait: bool = True
-    ) -> EffectReceipt:
-        """提交单条 effect，返回完整受理回执与可选回合结果。"""
-        return await self.runtime.submit_effect(effect, wait=wait)
-
-    async def submit_batch(self, events: list[object]) -> list[TurnResult | None]:
-        """按输入顺序提交外部信号，但不串行化角色执行。
-
-        批次只保证门面调用顺序，不创建批次屏障；Effect 走节点投递，扩展事件
-        由注册的 inbound handler 处理，角色之间默认并行。
-        """
-        return await self.runtime.submit_batch(events)
-
-    async def perceive_role(
-        self,
-        role_id: str,
-        payload: dict | None = None,
-        *,
-        source_id: str | None = None,
-        message_role: str = "system",
-        activation: Activation = Activation.AUTO,
-        preempt: bool = False,
-        meta: dict | None = None,
-        idempotency_key: str = "",
-    ) -> TurnResult | None:
-        """把开放感知载荷交给角色。"""
-        return await self.runtime.perceive_role(
-            role_id,
-            payload,
-            source_id=source_id,
-            message_role=message_role,
-            activation=activation,
-            preempt=preempt,
-            meta=meta,
-            idempotency_key=idempotency_key,
-        )
-
-    def set_default_activation_strategy(
-        self, strategy: ActivationStrategy | None
-    ) -> ActivationStrategy | None:
-        """设置未覆盖角色使用的默认激活策略，返回旧策略。"""
-        return self.runtime.set_default_activation_strategy(strategy)
-
-    def set_role_activation_strategy(
-        self, role_id: str, strategy: ActivationStrategy | None
-    ) -> ActivationStrategy | None:
-        """为单个角色绑定激活策略；None 清除覆盖并回退默认。"""
-        return self.runtime.set_role_activation_strategy(role_id, strategy)
-
-    async def open_role(
-        self,
-        card: RoleCard,
-        *,
-        configs: dict | None = None,
-    ) -> RoleView:
-        """打开角色并返回只读视图快照；configs 是可选开放配置袋。"""
-        return await self.runtime.open_role(card, configs=configs)
-
-    async def close_role(
-        self,
-        role_id: str,
-        reason: str = "",
-        *,
-        drain: bool = True,
-        drain_timeout: float | None = 30.0,
-    ) -> None:
-        """关闭角色；默认先 drain 活跃 Turn，再归档。"""
-        await self.runtime.close_role(
-            role_id,
-            reason,
-            drain=drain,
-            drain_timeout=drain_timeout,
-        )
-
-    async def update_edge(
-        self,
-        source_id: str,
-        target_id: str,
-        config: dict | None = None,
-        reason: str = "",
-    ) -> None:
-        """增删拓扑边；config=None 表示删除。"""
-        await self.runtime.update_edge(source_id, target_id, config, reason)
-
-    def enable_channel_permissions(
-        self, permissions: dict[tuple[str, str], dict] | None = None
-    ) -> None:
-        """在已安装的通道路由上启用或替换整张权限表。"""
-        self.runtime.enable_channel_permissions(permissions)
-
-    def direct_speech(
-        self,
-        turn_id: str,
-        targets: Iterable[str],
-        *,
-        visible: bool = False,
-    ) -> None:
-        """标记一个回合的定向受众与身份可见性。"""
-        self.runtime.direct_speech(turn_id, targets, visible=visible)
-
-    def clear_direct_speech(self, turn_id: str) -> None:
-        """清除一个回合的定向受众。"""
-        self.runtime.clear_direct_speech(turn_id)
-
-    def set_channel_permission(
-        self, source_id: str, target_id: str, data: dict | None
-    ) -> None:
-        """设置一条通道权限。"""
-        self.runtime.set_channel_permission(source_id, target_id, data)
-
-    def remove_channel_permission(
-        self, source_id: str, target_id: str
-    ) -> None:
-        """删除一条通道权限。"""
-        self.runtime.remove_channel_permission(source_id, target_id)
-
-    async def cancel_role(
-        self, role_id: str, reason: str = "canceled"
-    ) -> None:
-        """取消角色在途（提交前）与排队工作。"""
-        await self.runtime.cancel_role(role_id, reason)
-
-    async def deliver_effect(self, effect: Effect) -> EffectReceipt:
-        """通过唯一 effect 入口投递可信命令，并返回受理回执。
-
-        accepted 只表示目标 handler 受理，不保证激活或完成回合；自目标在投递
-        入口拒绝，Turn 内发送使用 runtime 的 wait=False 路径避免跨回合同步阻塞。
-        """
-        return await self.runtime.deliver_effect(effect)
-
-    def update_role_card(self, role_id: str, updates: dict) -> tuple[str, ...] | None:
-        """通过目标节点的卡更新入口提交管理性更新。"""
-        return self.runtime.update_role_card(role_id, updates)
-
-    # -- 只读查询 --------------------------------------------------------
-    def get_role_view(self, role_id: str) -> RoleView | None:
-        """返回角色只读视图。"""
-        return self.runtime.get_role_view(role_id)
-
-    def get_role_history(
-        self, role_id: str, limit: int | None = None
-    ) -> tuple[HistoryEntry, ...] | None:
-        """返回角色历史快照。"""
-        return self.runtime.get_role_history(role_id, limit)
-
-    def list_role_ids(self) -> tuple[str, ...]:
-        """返回已打开角色 id。"""
-        return self.runtime.list_role_ids()
-
-    def get_role_records(self, role_id: str) -> list[Record]:
-        """返回一个角色的权威记录流。"""
-        return self.runtime.get_role_records(role_id)
-
-    def routing_snapshot(self) -> dict:
-        """返回通道路由的只读快照。"""
-        return self.runtime.routing_snapshot()
-
-    def snapshot(self) -> dict:
-        """返回 runtime 与插件能力的观测快照。"""
-        return {
-            **self.runtime.snapshot(),
-            "plugins": self.runtime.plugins.capabilities(),
-        }
-
-    async def wait_idle(self) -> None:
-        """等待对话层全部工作结束。"""
-        await self.runtime.wait_idle()
-
     async def close(self, reason: str = "pipeline_closed") -> None:
         """先关闭对话 runtime，再关闭组合根拥有的 provider。
 
@@ -456,7 +483,7 @@ class Pipeline:
         close 同步或异步均可，重复关闭不会再次执行。
         """
         try:
-            await self.runtime.close(reason)
+            await self._runtime.close(reason)
         finally:
             try:
                 self._role_store.close_checkpoints()

@@ -1,18 +1,20 @@
-"""Studio 的声明式项目合同：角色、通道、事实、场景与回放脚本。"""
+"""Studio 的声明式项目合同：角色、通道、事实、场景、故事树与回放脚本。"""
 
 from __future__ import annotations
 
 import copy
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from conversation.role.types import RoleCard
-from conversation.types import Activation
+from pipeline import Activation, RoleCard
 
 PROFILE_NAMES = ("speech", "reactive", "causal", "full")
 PROJECT_MODES = ("game", "narrative")
 SCRIPT_VERBS = ("receive", "announce", "tell", "notify", "ask", "speak", "say")
+BEAT_VERBS = (*SCRIPT_VERBS, "environment", "end")
 
 # 每个动词的固定控制面：激活、默认呈现、默认来源。可覆盖的只有来源与呈现；
 # 激活由动词语义决定，脚本里写错会在加载期拒绝。
@@ -96,6 +98,38 @@ class ChannelSpec:
 
 
 @dataclass(frozen=True)
+class StageNode:
+    """舞台上的一个角色节点，位置使用画布的百分比坐标。"""
+
+    role_id: str
+    x: float = 50.0
+    y: float = 50.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出节点位置。"""
+        return {"role_id": self.role_id, "x": self.x, "y": self.y}
+
+
+@dataclass(frozen=True)
+class StageSpec:
+    """项目级舞台布局：背景色与角色站位；缺省位置由界面自动排布。"""
+
+    background: str = ""
+    nodes: tuple[StageNode, ...] = ()
+
+    def node_map(self) -> dict[str, StageNode]:
+        """返回角色 id 到舞台节点的索引。"""
+        return {node.role_id: node for node in self.nodes}
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出舞台布局。"""
+        return {
+            "background": self.background,
+            "nodes": [node.to_dict() for node in self.nodes],
+        }
+
+
+@dataclass(frozen=True)
 class FactSpec:
     """一条可逐步揭示的中性事实。"""
 
@@ -119,15 +153,121 @@ class FactSpec:
 
 
 @dataclass(frozen=True)
+class EventSpec:
+    """一个可复用、可手动触发的环境事件模板。"""
+
+    id: str
+    name: str = ""
+    kind: str = "environment"
+    text: str = ""
+    description: str = ""
+    data: dict[str, Any] = field(default_factory=dict)
+    audience: tuple[str, ...] = ()
+    reply_audience: tuple[str, ...] = ()
+    activation: Activation = Activation.NEVER
+    message_role: str = "system"
+    source_id: str = "world"
+    whisper: bool = False
+    max_depth: int | None = 0
+    speech_activation: Activation = Activation.NEVER
+    interrupt: bool = False
+    patch: dict[str, dict[str, Any]] = field(default_factory=dict)
+    reveals: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SceneEndCondition:
+    """场景自动结束条件：某条事实被指定角色或任意角色知晓。"""
+
+    fact_id: str
+    role_id: str = ""
+
+
+@dataclass(frozen=True)
+class RoundSpec:
+    """场景内的一个回合：按顺序执行的一组最小节拍。
+
+    回合只负责推进节奏与分组；节拍仍是作者可单独定位、单独执行的最小
+    时刻。空回合允许存在，推进时会直接跳过。
+    """
+
+    label: str = ""
+    beats: tuple["ScriptStep", ...] = ()
+
+
+@dataclass(frozen=True)
 class SceneSpec:
-    """一个可手动触发的场景或叙事节拍。"""
+    """一个对话场景：参与者、按回合组织的节拍与场景级事实揭示。"""
 
     id: str
     name: str
     description: str = ""
     participants: tuple[str, ...] = ()
-    event: dict[str, Any] = field(default_factory=dict)
+    rounds: tuple[RoundSpec, ...] = ()
+    end_when: tuple[SceneEndCondition, ...] = ()
     reveals: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class StoryNode:
+    """故事树节点：引用一个场景，并可用幕/章标签参与故事分组。"""
+
+    id: str
+    scene_id: str
+    act: str = ""
+    chapter: str = ""
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class StoryEdge:
+    """故事树分支：从 source 节点指向 target 节点；label 是分支名。"""
+
+    id: str
+    source: str
+    target: str
+    label: str = "继续"
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class StoryTree:
+    """一个项目唯一的故事树；根到叶的路径就是一条故事线。
+
+    树只表达结构：节点引用可复用场景，边表达先后与分支。场景和节拍的
+    内容仍由 SceneSpec 持有，运行游标由 Studio 运行时单独保存。
+    """
+
+    root_id: str = ""
+    nodes: tuple[StoryNode, ...] = ()
+    edges: tuple[StoryEdge, ...] = ()
+
+    def node_map(self) -> dict[str, StoryNode]:
+        """返回节点 id 到定义的索引。"""
+        return {node.id: node for node in self.nodes}
+
+    def edge_map(self) -> dict[str, StoryEdge]:
+        """返回边 id 到定义的索引。"""
+        return {edge.id: edge for edge in self.edges}
+
+    def out_edges(self, node_id: str) -> tuple[StoryEdge, ...]:
+        """返回某节点的出边，按声明顺序排列。"""
+        return tuple(edge for edge in self.edges if edge.source == node_id)
+
+    def path_to(self, node_id: str) -> list[str] | None:
+        """返回根到目标节点的唯一路径；目标不存在或不可达时返回 None。"""
+        if node_id not in self.node_map():
+            return None
+        parents = {edge.target: edge.source for edge in self.edges}
+        path = [node_id]
+        while path[-1] != self.root_id:
+            parent = parents.get(path[-1])
+            if parent is None:
+                return None
+            path.append(parent)
+        path.reverse()
+        return path
 
 
 @dataclass(frozen=True)
@@ -151,9 +291,10 @@ class ScriptStep:
     activation: Activation = Activation.AUTO
     interrupt: bool = False
     whisper: bool = False
-    max_depth: int | None = None
-    speech_activation: Activation = Activation.AUTO
+    max_depth: int | None = 0
+    speech_activation: Activation = Activation.NEVER
     reveals: tuple[str, ...] = ()
+    event_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -170,9 +311,11 @@ class StudioProject:
     role_views: dict[str, dict[str, Any]] = field(default_factory=dict)
     roles: tuple[RoleSpec, ...] = ()
     channels: tuple[ChannelSpec, ...] = ()
+    stage: StageSpec = field(default_factory=StageSpec)
     facts: tuple[FactSpec, ...] = ()
+    events: tuple[EventSpec, ...] = ()
     scenes: tuple[SceneSpec, ...] = ()
-    script: tuple[ScriptStep, ...] = ()
+    story_tree: StoryTree = field(default_factory=StoryTree)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "StudioProject":
@@ -190,8 +333,6 @@ class StudioProject:
         roles = tuple(_role(item) for item in _list(root.get("roles", []), "roles"))
         _unique_ids(roles, "role")
         role_ids = {role.id for role in roles}
-        if not role_ids:
-            raise ValueError("项目至少需要一个角色")
         channels = tuple(
             _channel(item) for item in _list(root.get("channels", []), "channels")
         )
@@ -209,44 +350,67 @@ class StudioProject:
                     f"重复的通道: {channel.source} -> {channel.target}"
                 )
             seen_channels.add(pair)
+        stage = _stage(root.get("stage", {}), role_ids)
         facts = tuple(_fact(item) for item in _list(root.get("facts", []), "facts"))
         _unique_ids(facts, "fact")
         fact_ids = {fact.id for fact in facts}
         for fact in facts:
             _known_roles(fact.known_by, role_ids, f"fact {fact.id}.known_by")
             _known_roles(fact.reveal_to, role_ids, f"fact {fact.id}.reveal_to")
+        events = tuple(
+            _event(item) for item in _list(root.get("events", []), "events")
+        )
+        _unique_ids(events, "event")
+        event_ids = {event.id for event in events}
+        for event in events:
+            _known_roles(
+                event.audience, role_ids, f"event {event.id}.audience"
+            )
+            _known_roles(
+                event.reply_audience,
+                role_ids,
+                f"event {event.id}.reply_audience",
+            )
+            _known_roles(event.patch, role_ids, f"event {event.id}.patch")
+            _known_ids(event.reveals, fact_ids, f"event {event.id}.reveals")
+            for role_id, patch in event.patch.items():
+                if not isinstance(patch, dict):
+                    raise ValueError(
+                        f"event {event.id}.patch.{role_id} 必须是对象"
+                    )
         scenes = tuple(
             _scene(item) for item in _list(root.get("scenes", []), "scenes")
         )
         _unique_ids(scenes, "scene")
+        scene_ids = {scene.id for scene in scenes}
         for scene in scenes:
-            _known_roles(scene.participants, role_ids, f"scene {scene.id}.participants")
+            _known_roles(
+                scene.participants, role_ids, f"scene {scene.id}.participants"
+            )
             _known_ids(scene.reveals, fact_ids, f"scene {scene.id}.reveals")
-            if "audience" in scene.event:
-                _known_roles(
-                    _text_tuple(
-                        scene.event["audience"],
-                        f"scene {scene.id}.event.audience",
-                    ),
-                    role_ids,
-                    f"scene {scene.id}.event.audience",
-                )
-        script = tuple(
-            parse_script_step(item)
-            for item in _list(root.get("script", []), "script")
-        )
-        for step in script:
-            if step.target not in {"all", *role_ids}:
-                raise ValueError(f"脚本目标 {step.target!r} 不存在")
-            if step.verb in {"tell", "notify", "ask", "speak"} and step.target == "all":
-                raise ValueError(f"脚本动词 {step.verb} 需要具体的目标角色")
-            _known_roles(step.audience, role_ids, "script.audience")
-            _known_roles(step.targets, role_ids, "script.targets")
-            if step.speaker and step.speaker not in role_ids:
-                raise ValueError(f"脚本说话者 {step.speaker!r} 不存在")
-            _known_ids(step.reveals, fact_ids, "script.reveals")
-        if profile == "speech" and any(step.verb == "say" for step in script):
-            raise ValueError("speech 模板未安装传播组件，script 不能使用 say")
+            for round_index, round_item in enumerate(scene.rounds, start=1):
+                for beat_index, beat in enumerate(
+                    round_item.beats, start=1
+                ):
+                    label = (
+                        f"scene {scene.id}.rounds[{round_index}]"
+                        f".beats[{beat_index}]"
+                    )
+                    _validate_step_refs(
+                        beat, role_ids, fact_ids, event_ids, label
+                    )
+                    if beat.verb == "say" and profile == "speech":
+                        raise ValueError(
+                            "speech 模板未安装传播组件，场景节拍不能使用 say"
+                        )
+            _validate_scene_end(scene, role_ids, fact_ids)
+        if "story" in root:
+            raise ValueError(
+                "project.story 已移除，请改用 story_tree；"
+                "旧项目可运行 python -m studio migrate 转换"
+            )
+        story_tree = _story_tree(root.get("story_tree", {}))
+        _validate_story_tree(story_tree, scene_ids)
         provider = _provider(root.get("provider", {}))
         role_views = _dict(root.get("role_views", {}), "role_views")
         for role_id, view in role_views.items():
@@ -265,9 +429,11 @@ class StudioProject:
             role_views=copy.deepcopy(role_views),
             roles=roles,
             channels=channels,
+            stage=stage,
             facts=facts,
+            events=events,
             scenes=scenes,
-            script=script,
+            story_tree=story_tree,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -313,6 +479,7 @@ class StudioProject:
                 }
                 for channel in self.channels
             ],
+            "stage": self.stage.to_dict(),
             "facts": [
                 {
                     "id": fact.id,
@@ -324,42 +491,66 @@ class StudioProject:
                 }
                 for fact in self.facts
             ],
+            "events": [_event_dict(event) for event in self.events],
             "scenes": [
                 {
                     "id": scene.id,
                     "name": scene.name,
                     "description": scene.description,
                     "participants": list(scene.participants),
-                    "event": copy.deepcopy(scene.event),
+                    "rounds": [
+                        {
+                            "label": round_item.label,
+                            "beats": [
+                                _step_dict(beat)
+                                for beat in round_item.beats
+                            ],
+                        }
+                        for round_item in scene.rounds
+                    ],
+                    "end_when": [
+                        {
+                            "fact_id": condition.fact_id,
+                            "role_id": condition.role_id,
+                        }
+                        for condition in scene.end_when
+                    ],
                     "reveals": list(scene.reveals),
                 }
                 for scene in self.scenes
             ],
-            "script": [
-                {
-                    "verb": step.verb,
-                    "target": step.target,
-                    "text": step.text,
-                    "speaker": step.speaker,
-                    "targets": list(step.targets),
-                    "audience": list(step.audience),
-                    "note": step.note,
-                    "message_role": step.message_role,
-                    "source_id": step.source_id,
-                    "activation": step.activation.value,
-                    "interrupt": step.interrupt,
-                    "whisper": step.whisper,
-                    "max_depth": step.max_depth,
-                    "speech_activation": step.speech_activation.value,
-                    "reveals": list(step.reveals),
-                }
-                for step in self.script
-            ],
+            "story_tree": {
+                "root_id": self.story_tree.root_id,
+                "nodes": [
+                    {
+                        "id": node.id,
+                        "scene_id": node.scene_id,
+                        "act": node.act,
+                        "chapter": node.chapter,
+                        "note": node.note,
+                    }
+                    for node in self.story_tree.nodes
+                ],
+                "edges": [
+                    {
+                        "id": edge.id,
+                        "source": edge.source,
+                        "target": edge.target,
+                        "label": edge.label,
+                        "data": copy.deepcopy(edge.data),
+                    }
+                    for edge in self.story_tree.edges
+                ],
+            },
         }
 
     def role_map(self) -> dict[str, RoleSpec]:
         """返回角色 id 到定义的索引。"""
         return {role.id: role for role in self.roles}
+
+    def event_map(self) -> dict[str, EventSpec]:
+        """返回事件 id 到定义的索引。"""
+        return {event.id: event for event in self.events}
 
     def scene_map(self) -> dict[str, SceneSpec]:
         """返回场景 id 到定义的索引。"""
@@ -370,9 +561,17 @@ class StudioProject:
         return {fact.id: fact for fact in self.facts}
 
 
-def load_project(path: str | Path) -> StudioProject:
-    """从项目文件或包含 project.json 的目录加载项目。"""
+def load_project(
+    path: str | Path, *, migrate_legacy: bool = True
+) -> StudioProject:
+    """从项目文件或包含 project.json 的目录加载项目。
+
+    旧版线性 `story` 与平铺 `beats` 在加载时自动迁移一次：先复制为
+    `project.json.bak`，再按当前 schema 原子写回。迁移失败时保留原文件并
+    抛出原始错误，调用方仍可按错误卡片展示。
+    """
     import json
+    import shutil
     from pathlib import Path
 
     source = Path(path)
@@ -386,7 +585,31 @@ def load_project(path: str | Path) -> StudioProject:
         raise ValueError(
             f"项目 JSON 解析失败: {source}:{exc.lineno}:{exc.msg}"
         ) from exc
+    if migrate_legacy and needs_migration(data):
+        from studio.migrate import migrate_project_data
+
+        project = StudioProject.from_dict(migrate_project_data(data))
+        backup = source.with_name(source.name + ".bak")
+        if not backup.exists():
+            shutil.copy2(source, backup)
+        save_project(project, source)
+        return project
     return StudioProject.from_dict(data)
+
+
+def needs_migration(data: Any) -> bool:
+    """判断项目是否仍带旧故事线或旧版平铺节拍。"""
+    if not isinstance(data, dict):
+        return False
+    if "story" in data and "story_tree" not in data:
+        return True
+    scenes = data.get("scenes", [])
+    if not isinstance(scenes, list):
+        return False
+    return any(
+        isinstance(scene, dict) and "beats" in scene
+        for scene in scenes
+    )
 
 
 def save_project(project: StudioProject, path: str | Path) -> None:
@@ -576,6 +799,43 @@ def _channel(value: Any) -> ChannelSpec:
     return ChannelSpec(source=source, target=target, config=config)
 
 
+def _stage(value: Any, role_ids: set[str]) -> StageSpec:
+    """解析舞台布局，拒绝未知角色与越界坐标。"""
+    data = _dict(value, "stage")
+    background = _text(data.get("background", ""), "stage.background")
+    if background and not re.fullmatch(r"#[0-9a-fA-F]{6}", background):
+        raise ValueError("stage.background 必须是 #RRGGBB 颜色或留空")
+    nodes: list[StageNode] = []
+    seen: set[str] = set()
+    for item in _list(data.get("nodes", []), "stage.nodes"):
+        entry = _dict(item, "stage.nodes[]")
+        role_id = _text(entry.get("role_id"), "stage.nodes[].role_id")
+        if role_id not in role_ids:
+            raise ValueError(f"stage.nodes 引用了未知角色: {role_id}")
+        if role_id in seen:
+            raise ValueError(f"stage.nodes 重复的角色: {role_id}")
+        seen.add(role_id)
+        nodes.append(
+            StageNode(
+                role_id=role_id,
+                x=_coord(entry.get("x"), f"stage.nodes.{role_id}.x"),
+                y=_coord(entry.get("y"), f"stage.nodes.{role_id}.y"),
+            )
+        )
+    return StageSpec(background=background, nodes=tuple(nodes))
+
+
+def _coord(value: Any, label: str) -> float:
+    """校验画布百分比坐标。"""
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not 0 <= float(value) <= 100
+    ):
+        raise ValueError(f"{label} 必须是 0 到 100 之间的数字")
+    return float(value)
+
+
 def _fact(value: Any) -> FactSpec:
     """解析单条事实。"""
     data = _dict(value, "fact")
@@ -596,92 +856,326 @@ def _fact(value: Any) -> FactSpec:
     )
 
 
+def _event(value: Any) -> EventSpec:
+    """解析一个可复用环境事件。"""
+    data = _dict(value, "event")
+    event_id = _text(data.get("id"), "event.id")
+    _safe_id(event_id, "event.id")
+    kind = _text(data.get("kind", "environment"), f"event {event_id}.kind")
+    if not kind:
+        raise ValueError(f"event {event_id}.kind 不能为空")
+    activation = parse_activation(
+        data.get("activation", "never"), f"event {event_id}.activation"
+    )
+    message_role = _text(
+        data.get("message_role", "system"), f"event {event_id}.message_role"
+    )
+    if message_role not in {"user", "system"}:
+        raise ValueError(f"event {event_id}.message_role 必须是 user 或 system")
+    source_id = _text(
+        data.get("source_id", "world"), f"event {event_id}.source_id"
+    )
+    if not source_id:
+        raise ValueError(f"event {event_id}.source_id 不能为空")
+    interrupt = _flag(
+        data.get("interrupt", False), f"event {event_id}.interrupt"
+    )
+    if interrupt and activation is not Activation.FORCE:
+        raise ValueError(
+            f"event {event_id}.interrupt 仅允许与 activation=force 搭配"
+        )
+    reply_audience = _text_tuple(
+        data.get("reply_audience", []), f"event {event_id}.reply_audience"
+    )
+    whisper = _flag(data.get("whisper", False), f"event {event_id}.whisper")
+    if whisper and not reply_audience:
+        raise ValueError(
+            f"event {event_id}.whisper 需要同时指定 reply_audience"
+        )
+    raw_patch = _dict(data.get("patch", {}), f"event {event_id}.patch")
+    patch: dict[str, dict[str, Any]] = {}
+    for role_id, fields in raw_patch.items():
+        if not isinstance(role_id, str) or not role_id:
+            raise ValueError(f"event {event_id}.patch 的角色键必须是非空字符串")
+        if not isinstance(fields, dict):
+            raise ValueError(
+                f"event {event_id}.patch.{role_id} 必须是对象"
+            )
+        patch[role_id] = copy.deepcopy(fields)
+    return EventSpec(
+        id=event_id,
+        name=_text(data.get("name", event_id), f"event {event_id}.name"),
+        kind=kind,
+        text=_text(data.get("text", ""), f"event {event_id}.text"),
+        description=_text(
+            data.get("description", ""), f"event {event_id}.description"
+        ),
+        data=_dict(data.get("data", {}), f"event {event_id}.data"),
+        audience=_text_tuple(
+            data.get("audience", []), f"event {event_id}.audience"
+        ),
+        reply_audience=reply_audience,
+        activation=activation,
+        message_role=message_role,
+        source_id=source_id,
+        whisper=whisper,
+        max_depth=_optional_non_negative_int(
+            data.get("max_depth", 0), f"event {event_id}.max_depth"
+        ),
+        speech_activation=parse_activation(
+            data.get("speech_activation", "never"),
+            f"event {event_id}.speech_activation",
+        ),
+        interrupt=interrupt,
+        patch=patch,
+        reveals=_text_tuple(
+            data.get("reveals", []), f"event {event_id}.reveals"
+        ),
+        tags=_text_tuple(data.get("tags", []), f"event {event_id}.tags"),
+    )
+
+
 def _scene(value: Any) -> SceneSpec:
-    """解析单个场景。"""
+    """解析一个场景及其回合、结束条件与场景级事实揭示。"""
     data = _dict(value, "scene")
     scene_id = _text(data.get("id"), "scene.id")
     _safe_id(scene_id, "scene.id")
-    name = _text(data.get("name", scene_id), f"scene {scene_id}.name")
-    event = _dict(data.get("event", {}), f"scene {scene_id}.event")
-    if "message_role" in event:
-        message_role = _text(
-            event["message_role"], f"scene {scene_id}.event.message_role"
+    if "beats" in data:
+        raise ValueError(
+            f"scene {scene_id}.beats 已移除，请改用 rounds；"
+            "旧项目可运行 python -m studio migrate 转换"
         )
-        if message_role not in {"user", "system"}:
-            raise ValueError(
-                f"scene {scene_id}.event.message_role 必须是 user 或 system"
-            )
-    if "source_id" in event:
-        source_id = _text(
-            event["source_id"], f"scene {scene_id}.event.source_id"
+    rounds = tuple(
+        _round(item, scene_id, index)
+        for index, item in enumerate(
+            _list(data.get("rounds", []), f"scene {scene_id}.rounds"), start=1
         )
-        if not source_id:
-            raise ValueError(
-                f"scene {scene_id}.event.source_id 不能为空"
-            )
-    activation = (
-        parse_activation(
-            event["activation"], f"scene {scene_id}.event.activation"
-        )
-        if "activation" in event
-        else Activation.AUTO
     )
-    scene_audience = None
-    if "audience" in event:
-        scene_audience = _text_tuple(
-            event["audience"], f"scene {scene_id}.event.audience"
-        )
-    if "whisper" in event:
-        whisper = _flag(event["whisper"], f"scene {scene_id}.event.whisper")
-        if whisper and not scene_audience:
-            raise ValueError(
-                f"scene {scene_id}.event.whisper 需要同时指定 audience"
-            )
-    if "interrupt" in event:
-        interrupt = _flag(
-            event["interrupt"], f"scene {scene_id}.event.interrupt"
-        )
-        if interrupt and activation is not Activation.FORCE:
-            raise ValueError(
-                f"scene {scene_id}.event.interrupt 仅允许与 activation=force 搭配"
-            )
-    if "max_depth" in event:
-        max_depth = event["max_depth"]
-        if (
-            isinstance(max_depth, bool)
-            or not isinstance(max_depth, int)
-            or max_depth < 0
-        ):
-            raise ValueError(
-                f"scene {scene_id}.event.max_depth 必须是非负整数"
-            )
-    if "speech_activation" in event:
-        parse_activation(
-            event["speech_activation"],
-            f"scene {scene_id}.event.speech_activation",
-        )
     return SceneSpec(
         id=scene_id,
-        name=name,
+        name=_text(data.get("name", scene_id), f"scene {scene_id}.name"),
         description=_text(
             data.get("description", ""), f"scene {scene_id}.description"
         ),
         participants=_text_tuple(
             data.get("participants", []), f"scene {scene_id}.participants"
         ),
-        event=event,
-        reveals=_text_tuple(data.get("reveals", []), f"scene {scene_id}.reveals"),
+        rounds=rounds,
+        end_when=tuple(
+            _scene_end_condition(item, scene_id, index)
+            for index, item in enumerate(
+                _list(
+                    data.get("end_when", []),
+                    f"scene {scene_id}.end_when",
+                ),
+                start=1,
+            )
+        ),
+        reveals=_text_tuple(
+            data.get("reveals", []), f"scene {scene_id}.reveals"
+        ),
     )
 
 
+def _round(value: Any, scene_id: str, index: int) -> RoundSpec:
+    """解析场景中的一个回合。"""
+    data = _dict(value, f"scene {scene_id}.rounds[{index}]")
+    label = _text(
+        data.get("label", ""), f"scene {scene_id}.rounds[{index}].label"
+    )
+    beats = tuple(
+        parse_script_step(item)
+        for item in _list(
+            data.get("beats", []), f"scene {scene_id}.rounds[{index}].beats"
+        )
+    )
+    return RoundSpec(label=label, beats=beats)
+
+
+def _scene_end_condition(
+    value: Any, scene_id: str, index: int
+) -> SceneEndCondition:
+    """解析一条场景自动结束条件。"""
+    label = f"scene {scene_id}.end_when[{index}]"
+    data = _dict(value, label)
+    fact_id = _text(data.get("fact_id"), f"{label}.fact_id")
+    if not fact_id:
+        raise ValueError(f"{label}.fact_id 不能为空")
+    role_id = _text(data.get("role_id", ""), f"{label}.role_id")
+    return SceneEndCondition(fact_id=fact_id, role_id=role_id)
+
+
+def _story_tree(value: Any) -> StoryTree:
+    """解析故事树；空对象表示空树。"""
+    data = _dict(value, "story_tree")
+    return StoryTree(
+        root_id=_text(data.get("root_id", ""), "story_tree.root_id"),
+        nodes=tuple(
+            _story_node(item)
+            for item in _list(data.get("nodes", []), "story_tree.nodes")
+        ),
+        edges=tuple(
+            _story_edge(item)
+            for item in _list(data.get("edges", []), "story_tree.edges")
+        ),
+    )
+
+
+def _story_node(value: Any) -> StoryNode:
+    """解析故事树节点。"""
+    data = _dict(value, "story node")
+    node_id = _text(data.get("id"), "story_tree node.id")
+    _safe_id(node_id, "story_tree node.id")
+    scene_id = _text(data.get("scene_id"), "story_tree node.scene_id")
+    if not scene_id:
+        raise ValueError("story_tree node.scene_id 不能为空")
+    return StoryNode(
+        id=node_id,
+        scene_id=scene_id,
+        act=_text(data.get("act", ""), "story_tree node.act"),
+        chapter=_text(data.get("chapter", ""), "story_tree node.chapter"),
+        note=_text(data.get("note", ""), "story_tree node.note"),
+    )
+
+
+def _story_edge(value: Any) -> StoryEdge:
+    """解析故事树分支。"""
+    data = _dict(value, "story edge")
+    edge_id = _text(data.get("id"), "story_tree edge.id")
+    _safe_id(edge_id, "story_tree edge.id")
+    source = _text(data.get("source"), "story_tree edge.source")
+    target = _text(data.get("target"), "story_tree edge.target")
+    if not source or not target:
+        raise ValueError("story_tree edge.source/target 不能为空")
+    return StoryEdge(
+        id=edge_id,
+        source=source,
+        target=target,
+        label=_text(data.get("label", "继续"), "story_tree edge.label"),
+        data=_dict(data.get("data", {}), "story_tree edge.data"),
+    )
+
+
+def _validate_story_tree(tree: StoryTree, scene_ids: set[str]) -> None:
+    """校验严格树结构、场景引用与分支命名。"""
+    if not tree.nodes:
+        if tree.root_id:
+            raise ValueError(f"故事树根节点不存在: {tree.root_id}")
+        if tree.edges:
+            raise ValueError("空故事树不能包含边")
+        return
+    node_ids: set[str] = set()
+    for node in tree.nodes:
+        if node.id in node_ids:
+            raise ValueError(f"重复的故事节点 id: {node.id}")
+        node_ids.add(node.id)
+        if node.scene_id not in scene_ids:
+            raise ValueError(
+                f"故事节点 {node.id} 引用了未知场景: {node.scene_id}"
+            )
+    if tree.root_id not in node_ids:
+        raise ValueError(f"故事树根节点不存在: {tree.root_id}")
+    edge_ids: set[str] = set()
+    parents: dict[str, str] = {}
+    for edge in tree.edges:
+        if edge.id in edge_ids:
+            raise ValueError(f"重复的故事边 id: {edge.id}")
+        edge_ids.add(edge.id)
+        if edge.source not in node_ids:
+            raise ValueError(f"故事边 {edge.id} 的起点不存在: {edge.source}")
+        if edge.target not in node_ids:
+            raise ValueError(f"故事边 {edge.id} 的终点不存在: {edge.target}")
+        if edge.target == tree.root_id:
+            raise ValueError("故事根节点不能有入边")
+        if edge.target in parents:
+            raise ValueError(
+                f"故事节点 {edge.target} 有多个父节点: "
+                f"{parents[edge.target]} 与 {edge.source}"
+            )
+        parents[edge.target] = edge.source
+    for node in tree.nodes:
+        out_edges = tree.out_edges(node.id)
+        if len(out_edges) <= 1:
+            continue
+        labels: set[str] = set()
+        for edge in out_edges:
+            if not edge.label.strip():
+                raise ValueError(
+                    f"故事节点 {node.id} 有多个分支时每条边都需要 label"
+                )
+            if edge.label in labels:
+                raise ValueError(
+                    f"故事节点 {node.id} 的分支 label 重复: {edge.label}"
+                )
+            labels.add(edge.label)
+    visited: set[str] = set()
+    active: set[str] = set()
+
+    def visit(node_id: str) -> None:
+        """深度优先检查全局环。"""
+        if node_id in active:
+            raise ValueError(f"故事树存在环: {node_id}")
+        if node_id in visited:
+            return
+        active.add(node_id)
+        for edge in tree.out_edges(node_id):
+            visit(edge.target)
+        active.discard(node_id)
+        visited.add(node_id)
+
+    for node in tree.nodes:
+        visit(node.id)
+    reachable: set[str] = set()
+    stack = [tree.root_id]
+    while stack:
+        node_id = stack.pop()
+        if node_id in reachable:
+            continue
+        reachable.add(node_id)
+        stack.extend(edge.target for edge in tree.out_edges(node_id))
+    unreachable = sorted(node_ids - reachable)
+    if unreachable:
+        raise ValueError(f"故事树存在从根不可达的节点: {', '.join(unreachable)}")
+
+
 def parse_script_step(value: Any) -> ScriptStep:
-    """解析一条剧情步骤，并在加载期拒绝动词语义不支持的参数。"""
+    """解析一条对话步骤或环境节拍，并拒绝动词语义不支持的参数。"""
     data = _dict(value, "script step")
     if "verb" not in data:
         raise ValueError("script.verb 不能为空")
     verb = _text(data["verb"], "script.verb")
-    if verb not in SCRIPT_VERBS:
+    if verb not in BEAT_VERBS:
         raise ValueError(f"未知脚本动词: {verb}")
+    if verb == "end":
+        unexpected = set(data) - {"verb", "note"}
+        if unexpected:
+            raise ValueError(
+                "end 节拍只支持 note，不支持字段: "
+                + ", ".join(sorted(unexpected))
+            )
+        return ScriptStep(
+            verb="end",
+            note=_text(data.get("note", ""), "script.note"),
+        )
+    if verb == "environment":
+        unexpected = set(data) - {"verb", "event_id", "note"}
+        if unexpected:
+            raise ValueError(
+                "environment 节拍只支持 event_id 与 note，不支持字段: "
+                + ", ".join(sorted(unexpected))
+            )
+        if data.get("event_id") is None:
+            raise ValueError("environment 节拍需要 event_id")
+        event_id = _text(data.get("event_id"), "script.event_id")
+        if not event_id:
+            raise ValueError("environment 节拍需要 event_id")
+        return ScriptStep(
+            verb="environment",
+            event_id=event_id,
+            note=_text(data.get("note", ""), "script.note"),
+        )
+    if "event_id" in data:
+        raise ValueError("event_id 只用于 environment 节拍")
     default_activation, default_role, default_source = _SCRIPT_VERB_DEFAULTS[verb]
     activation = parse_activation(
         data.get("activation", default_activation.value), "script.activation"
@@ -716,7 +1210,9 @@ def parse_script_step(value: Any) -> ScriptStep:
         raise ValueError("script.source_id 不能为空")
     interrupt = _flag(data.get("interrupt", False), "script.interrupt")
     whisper = _flag(data.get("whisper", False), "script.whisper")
-    max_depth = data.get("max_depth")
+    max_depth = data.get(
+        "max_depth", None if verb == "tell" else 0
+    )
     if max_depth is not None and (
         isinstance(max_depth, bool)
         or not isinstance(max_depth, int)
@@ -724,7 +1220,10 @@ def parse_script_step(value: Any) -> ScriptStep:
     ):
         raise ValueError("script.max_depth 必须是非负整数")
     speech_activation = parse_activation(
-        data.get("speech_activation", "auto"), "script.speech_activation"
+        data.get(
+            "speech_activation", "auto" if verb == "tell" else "never"
+        ),
+        "script.speech_activation",
     )
     if verb == "say":
         if target != "all":
@@ -780,6 +1279,139 @@ def parse_script_step(value: Any) -> ScriptStep:
     )
 
 
+def _validate_step_refs(
+    step: ScriptStep,
+    role_ids: set[str],
+    fact_ids: set[str],
+    event_ids: set[str],
+    label: str,
+) -> None:
+    """校验一个对话步骤、环境节拍或结束时刻引用到的项目对象。"""
+    if step.verb == "end":
+        return
+    if step.verb == "environment":
+        if step.event_id not in event_ids:
+            raise ValueError(f"{label} 引用了未知事件: {step.event_id}")
+        return
+    if step.target not in {"all", *role_ids}:
+        raise ValueError(f"{label}.target 不存在: {step.target!r}")
+    if step.verb in {"tell", "notify", "ask", "speak"} and step.target == "all":
+        raise ValueError(f"{label} 的动词 {step.verb} 需要具体目标角色")
+    _known_roles(step.audience, role_ids, f"{label}.audience")
+    _known_roles(step.targets, role_ids, f"{label}.targets")
+    if step.speaker and step.speaker not in role_ids:
+        raise ValueError(f"{label}.speaker 不存在: {step.speaker!r}")
+    _known_ids(step.reveals, fact_ids, f"{label}.reveals")
+
+
+def _validate_scene_end(
+    scene: SceneSpec, role_ids: set[str], fact_ids: set[str]
+) -> None:
+    """校验结束时刻的位置与自动结束条件的引用。
+
+    结束时刻必须是最后一个回合的最后一个节拍；它结束场景，因此后面
+    不能再有不可达的内容。自动条件只引用已知事实与角色。
+    """
+    end_positions: list[tuple[int, int]] = []
+    for round_index, round_item in enumerate(scene.rounds):
+        for beat_index, beat in enumerate(round_item.beats):
+            if beat.verb == "end":
+                end_positions.append((round_index, beat_index))
+    if len(end_positions) > 1:
+        raise ValueError(
+            f"场景 {scene.id} 只能有一个结束时刻"
+        )
+    if end_positions:
+        round_index, beat_index = end_positions[0]
+        last_round = len(scene.rounds) - 1
+        last_beat = len(scene.rounds[last_round].beats) - 1
+        if round_index != last_round or beat_index != last_beat:
+            raise ValueError(
+                f"场景 {scene.id} 的结束时刻必须是最后一个回合的最后一个节拍"
+            )
+    seen: set[tuple[str, str]] = set()
+    for condition in scene.end_when:
+        if condition.fact_id not in fact_ids:
+            raise ValueError(
+                f"场景 {scene.id}.end_when 引用了未知事实: "
+                f"{condition.fact_id}"
+            )
+        if condition.role_id and condition.role_id not in role_ids:
+            raise ValueError(
+                f"场景 {scene.id}.end_when 引用了未知角色: "
+                f"{condition.role_id}"
+            )
+        key = (condition.fact_id, condition.role_id)
+        if key in seen:
+            raise ValueError(
+                f"场景 {scene.id}.end_when 存在重复条件: "
+                f"{condition.fact_id}"
+            )
+        seen.add(key)
+
+
+def _event_dict(event: EventSpec) -> dict[str, Any]:
+    """导出环境事件定义。"""
+    return {
+        "id": event.id,
+        "name": event.name,
+        "kind": event.kind,
+        "text": event.text,
+        "description": event.description,
+        "data": copy.deepcopy(event.data),
+        "audience": list(event.audience),
+        "reply_audience": list(event.reply_audience),
+        "activation": event.activation.value,
+        "message_role": event.message_role,
+        "source_id": event.source_id,
+        "whisper": event.whisper,
+        "max_depth": event.max_depth,
+        "speech_activation": event.speech_activation.value,
+        "interrupt": event.interrupt,
+        "patch": copy.deepcopy(event.patch),
+        "reveals": list(event.reveals),
+        "tags": list(event.tags),
+    }
+
+
+def _step_dict(step: ScriptStep) -> dict[str, Any]:
+    """导出对话步骤、环境节拍或结束时刻。"""
+    if step.verb == "end":
+        return {"verb": "end", "note": step.note}
+    if step.verb == "environment":
+        return {
+            "verb": "environment",
+            "event_id": step.event_id,
+            "note": step.note,
+        }
+    return {
+        "verb": step.verb,
+        "target": step.target,
+        "text": step.text,
+        "speaker": step.speaker,
+        "targets": list(step.targets),
+        "audience": list(step.audience),
+        "note": step.note,
+        "message_role": step.message_role,
+        "source_id": step.source_id,
+        "activation": step.activation.value,
+        "interrupt": step.interrupt,
+        "whisper": step.whisper,
+        "max_depth": step.max_depth,
+        "speech_activation": step.speech_activation.value,
+        "reveals": list(step.reveals),
+    }
+
+
+def _optional_non_negative_int(value: Any, label: str) -> int | None:
+    """解析可空非负整数。"""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{label} 必须是非负整数")
+    return value
+
+
 def _safe_id(value: str, label: str) -> None:
     """拒绝会破坏文件映射或界面选择的值。"""
     if not value or any(char in value for char in "/\\"):
@@ -795,14 +1427,14 @@ def _unique_ids(items: tuple[Any, ...], label: str) -> None:
         seen.add(item.id)
 
 
-def _known_roles(values: tuple[str, ...], role_ids: set[str], label: str) -> None:
+def _known_roles(values: Iterable[str], role_ids: set[str], label: str) -> None:
     """检查角色引用存在。"""
     for value in values:
         if value not in role_ids:
             raise ValueError(f"{label} 引用了未知角色: {value}")
 
 
-def _known_ids(values: tuple[str, ...], known: set[str], label: str) -> None:
+def _known_ids(values: Iterable[str], known: set[str], label: str) -> None:
     """检查事实引用存在。"""
     for value in values:
         if value not in known:

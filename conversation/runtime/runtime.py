@@ -123,6 +123,7 @@ from .recovery import (
 from .role_runtime import RoleRuntime
 from .turn import ResolvedStep
 from .views import (
+    InspectionSnapshot,
     PluginGameView,
     PluginRecords,
     PluginViews,
@@ -130,6 +131,7 @@ from .views import (
     RoleViewSet,
     SchedulerView,
     TopologyView,
+    build_inspection_snapshot,
     read_role_game_view,
 )
 
@@ -1948,6 +1950,10 @@ class SingleRuntime:
             # 调度器仍忙但角色都暂时显示空闲：给派发/叫号一拍，
             # 避免发票与入队之间的窗口被误判为收敛。
             await asyncio.sleep(0.01)
+
+    def inspect(self) -> InspectionSnapshot:
+        """返回稳定的只读观察快照，供宿主面板与调试面读取。"""
+        return build_inspection_snapshot(self)
 
     def snapshot(self) -> dict:
         """返回 runtime 的可观测快照。"""

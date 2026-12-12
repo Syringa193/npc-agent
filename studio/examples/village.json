@@ -3,56 +3,225 @@
   "mode": "game",
   "profile": "reactive",
   "description": "两个角色、一条通道和一个可触发场景的最小游戏项目。",
-  "provider": {"kind": "mock", "model": "mock"},
+  "provider": {
+    "kind": "mock",
+    "model": "mock",
+    "responses": [],
+    "temperature": 0.7,
+    "pricing": {}
+  },
   "lore": "石炉村依山而建，钟声会在黄昏响起。",
-  "state": {"time_of_day": "黄昏", "day": 1},
+  "state": {
+    "time_of_day": "黄昏",
+    "day": 1
+  },
   "role_views": {
-    "blacksmith": {"my_location": "铁匠铺", "time_of_day": "黄昏"},
-    "elder": {"my_location": "广场", "time_of_day": "黄昏"}
+    "blacksmith": {
+      "my_location": "铁匠铺",
+      "time_of_day": "黄昏"
+    },
+    "elder": {
+      "my_location": "广场",
+      "time_of_day": "黄昏"
+    }
   },
   "roles": [
     {
       "id": "blacksmith",
       "name": "铁匠罗恩",
       "persona": "直率、务实，擅长修理器械，对陌生人的故事保持谨慎。",
-      "goals": ["修好村口的旧风车"],
-      "context": {"history_window": 20},
-      "plugin_config": {"activation": {"threshold": 0.35, "cooldown_seconds": 0}}
+      "goals": [
+        "修好村口的旧风车"
+      ],
+      "data": {},
+      "context": {
+        "history_window": 20
+      },
+      "tools": {},
+      "plugin_config": {
+        "activation": {
+          "threshold": 0.35,
+          "cooldown_seconds": 0
+        }
+      }
     },
     {
       "id": "elder",
       "name": "村长艾琳",
       "persona": "温和但敏锐，了解村中旧事，不喜欢轻易许诺。",
-      "goals": ["查明钟声异常的原因"],
-      "context": {"history_window": 20},
-      "plugin_config": {"activation": {"threshold": 0.25, "cooldown_seconds": 0}}
+      "goals": [
+        "查明钟声异常的原因"
+      ],
+      "data": {},
+      "context": {
+        "history_window": 20
+      },
+      "tools": {},
+      "plugin_config": {
+        "activation": {
+          "threshold": 0.25,
+          "cooldown_seconds": 0
+        }
+      }
     }
   ],
   "channels": [
-    {"source": "blacksmith", "target": "elder", "can_activate": true},
-    {"source": "elder", "target": "blacksmith", "can_activate": true}
+    {
+      "source": "blacksmith",
+      "target": "elder",
+      "can_activate": true
+    },
+    {
+      "source": "elder",
+      "target": "blacksmith",
+      "can_activate": true
+    }
   ],
   "facts": [
     {
       "id": "broken_axle",
       "text": "风车的主轴在昨晚已经断裂，不是普通磨损。",
-      "known_by": ["blacksmith"],
-      "reveal_to": ["elder"],
-      "tags": ["windmill", "evidence"]
+      "public_version": "",
+      "known_by": [
+        "blacksmith"
+      ],
+      "reveal_to": [
+        "elder"
+      ],
+      "tags": [
+        "windmill",
+        "evidence"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "id": "market",
+      "name": "黄昏集市",
+      "kind": "scene",
+      "text": "罗恩在集市碰到艾琳，决定说出风车断轴的发现。",
+      "description": "罗恩在集市碰到艾琳，决定说出风车断轴的发现。",
+      "data": {
+        "salience": 0.8
+      },
+      "audience": [
+        "blacksmith",
+        "elder"
+      ],
+      "reply_audience": [],
+      "activation": "auto",
+      "message_role": "system",
+      "source_id": "world",
+      "whisper": false,
+      "max_depth": 0,
+      "speech_activation": "auto",
+      "interrupt": false,
+      "patch": {},
+      "reveals": [
+        "broken_axle"
+      ],
+      "tags": []
     }
   ],
   "scenes": [
     {
-      "id": "market",
+      "id": "main",
+      "name": "主线",
+      "description": "按顺序推进的主要对话。",
+      "participants": [
+        "blacksmith",
+        "elder"
+      ],
+      "reveals": [],
+      "rounds": [
+        {
+          "label": "",
+          "beats": [
+            {
+              "verb": "ask",
+              "target": "blacksmith",
+              "text": "你好，听说风车停了？",
+              "speaker": "",
+              "targets": [],
+              "audience": [],
+              "note": "",
+              "message_role": "user",
+              "source_id": "player",
+              "activation": "force",
+              "interrupt": false,
+              "whisper": false,
+              "max_depth": 0,
+              "speech_activation": "auto",
+              "reveals": []
+            },
+            {
+              "verb": "announce",
+              "target": "all",
+              "text": "钟声响了，你们听见了吗？",
+              "speaker": "",
+              "targets": [],
+              "audience": [],
+              "note": "",
+              "message_role": "system",
+              "source_id": "world",
+              "activation": "never",
+              "interrupt": false,
+              "whisper": false,
+              "max_depth": null,
+              "speech_activation": "auto",
+              "reveals": []
+            }
+          ]
+        }
+      ],
+      "end_when": []
+    },
+    {
+      "id": "market_beat",
       "name": "黄昏集市",
-      "description": "罗恩在集市碰到艾琳，决定说出风车断轴的发现。",
-      "participants": ["blacksmith", "elder"],
-      "event": {"kind": "scene", "salience": 0.8, "max_depth": 0},
-      "reveals": ["broken_axle"]
+      "description": "由环境事件生成的单节拍场景。",
+      "participants": [
+        "blacksmith",
+        "elder"
+      ],
+      "reveals": [],
+      "rounds": [
+        {
+          "label": "",
+          "beats": [
+            {
+              "verb": "environment",
+              "event_id": "market",
+              "note": ""
+            }
+          ]
+        }
+      ],
+      "end_when": []
     }
   ],
-  "script": [
-    {"verb": "ask", "target": "blacksmith", "text": "你好，听说风车停了？", "max_depth": 0},
-    {"verb": "announce", "target": "all", "text": "钟声响了，你们听见了吗？"}
-  ]
+  "story_tree": {
+    "root_id": "story-1",
+    "nodes": [
+      {
+        "id": "story-1",
+        "scene_id": "market_beat",
+        "note": ""
+      },
+      {
+        "id": "story-2",
+        "scene_id": "main",
+        "note": ""
+      }
+    ],
+    "edges": [
+      {
+        "id": "edge-1",
+        "source": "story-1",
+        "target": "story-2",
+        "label": "继续",
+        "data": {}
+      }
+    ]
+  }
 }

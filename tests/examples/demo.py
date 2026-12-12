@@ -33,7 +33,6 @@ REPO_ROOT = ROOT.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from conversation.role.agent.tools import ToolRegistry
 from conversation.role import RoleCard
 from conversation.role.context.builder import ContextBuilder
 from conversation.role.context.compaction import compact_characters
@@ -252,9 +251,6 @@ async def main() -> None:
 
     record_store = JsonRecordStore(Path(args.saves) / "records.jsonl")
     # 静态拓扑由 runtime 持有；这里只登记纯通道边与权限配置
-    # 工具网关用可注册表：内置只读工具 + 插件注册的工具都进这里
-    tool_registry = ToolRegistry()
-
     async def _look(call, role_id: str) -> ToolResult:
         """只读工具：返回该角色可见视图。"""
         return ToolResult(
@@ -275,9 +271,6 @@ async def main() -> None:
             {"time_of_day": state.get("time_of_day"), "day": state.get("day")},
         )
 
-    tool_registry.register("look", _look)
-    tool_registry.register("get_time", _get_time)
-
     session = build_game_session(
         adapter=TextGameAdapter(game),
         input_adapter=BroadcastAdapter(
@@ -286,10 +279,12 @@ async def main() -> None:
         llm_provider=llm_provider,
         context_builder=context_builder,
         record_store=record_store,
-        tool_registry=tool_registry,
         edge_permissions=True,
         channel_permissions=channels.permissions,
     )
+    api = session.make_api()
+    api.register_tool("look", _look)
+    api.register_tool("get_time", _get_time)
     await apply_channel_plan(session, channels)
     events = session.events
     events.on_event(ActivationDecided, on_admitted)

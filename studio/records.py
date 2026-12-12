@@ -10,8 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from conversation.role.protocols import StoreProtocol
-from conversation.role.types import to_jsonable
+from pipeline import StoreProtocol, to_jsonable
 from studio.redaction import Redactor
 
 EVENT_WINDOW = 200

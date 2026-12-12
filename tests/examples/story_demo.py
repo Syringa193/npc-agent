@@ -18,15 +18,23 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from conversation.actions import DataclassActionCodec, Emote, Say
-from conversation.role.context.builder import ContextBuilder
-from conversation.role.context.sources import dialogue_sources
-from conversation.role.store.record_store import MemoryRecordStore
-from conversation.role.types import LLMRequest, LLMResponse, RoleCard
-from conversation.types import Activation, GameView
-from inbound import BroadcastAdapter
-from outbound.output_port import ActionResult
-from pipeline import GameSession, InteractionResult, build_game_session
+from pipeline import (
+    ActionResult,
+    Activation,
+    BroadcastAdapter,
+    DataclassActionCodec,
+    Emote,
+    GameSession,
+    GameView,
+    LLMRequest,
+    LLMResponse,
+    RoleCard,
+    Say,
+    build_context_builder,
+    build_context_sources,
+    build_game_session,
+    open_record_store,
+)
 
 
 ROLE_NAMES = {"mira": "米拉", "bran": "布兰", "oren": "奥伦"}
@@ -171,17 +179,26 @@ async def build_session() -> tuple[GameSession, StoryGame, StoryProvider]:
     """装配三角色标准会话，并注册剧情用的 confess 动作。"""
     game = StoryGame()
     provider = StoryProvider()
-    builder = ContextBuilder()
-    for contributor in dialogue_sources(
+    sources = build_context_sources(
         "灰石镇：一座靠磨坊和旅店活着的边境小镇。"
-    ):
-        builder.register(contributor)
+    )
+    builder = build_context_builder(
+        [
+            sources.instructions,
+            sources.lore,
+            sources.persona,
+            sources.secrets,
+            sources.goals,
+            sources.history,
+            sources.game_view,
+        ]
+    )
     session = build_game_session(
         adapter=game,
         input_adapter=BroadcastAdapter(lambda event: []),
         llm_provider=provider,
         context_builder=builder,
-        record_store=MemoryRecordStore(),
+        record_store=open_record_store("memory"),
         preset="standard",
         max_concurrent_turns=2,
     )

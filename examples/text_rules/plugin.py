@@ -1,8 +1,8 @@
 """文本规则示例插件：input/output/prompt 三个现有接缝的装配。
 
-input 走 inbound middleware（只覆盖 submit 路径；高层 GameSession 动词可直接调用
-`transform_input`），output 走 precommit（提交前改写，历史保存改写后的台词），
-prompt 走 after_context_build（只改本轮 prompt 视图，不改权威历史）。
+input 走 inbound middleware（只覆盖 submit 路径），output 走 precommit（提交前改写，
+历史保存改写后的台词），prompt 走 after_context_build（只改本轮 prompt 视图，
+不改权威历史）。
 """
 
 from __future__ import annotations
@@ -82,10 +82,6 @@ class TextRulesPlugin:
         self._hooks = None
         self._api = None
         self._installed = False
-
-    def transform_input(self, text: str) -> str:
-        """供宿主高层动词在提交前显式调用的输入变换。"""
-        return self._rules.apply(text, "input")
 
     def _precommit(self, step: PreparedStep) -> PreparedStep:
         """提交前同步改写交付台词与历史补丁中的 assistant 台词。"""

@@ -4,8 +4,10 @@
 conversation → role。共用类型定义在下层（role 与 conversation 共用归 role，
 conversation 与适配器共用归 conversation），由上层反向引用。适配器可以 import
 conversation / role 的合同模块以构造和读取数据，但不能 import 实现模块
-（runtime/role 实现/plugins 等）——读写入口仍是 facade。role 不得 import
-conversation 其他模块；conversation 不得 import 适配器或 pipeline。
+（runtime/role 实现/plugins 等）——读写入口仍是 facade。游戏与 Studio 作为
+宿主只依赖 pipeline SDK；插件作者仍可直接 import conversation 合同模块。
+role 不得 import conversation 其他模块；conversation 不得 import 适配器或
+pipeline。
 执行机制收在 conversation/runtime/ 包，护栏用包前缀守护；meeting 与 runtime 齐平，
 可用 runtime/scheduler 与 graph 作用域但不得依赖 graph 通信实现，其他核心代码
 不得反向依赖 meeting。TYPE_CHECKING 下的纯类型导入不构成运行时依赖。tests/ 是
@@ -298,10 +300,80 @@ class ArchitectureTest(unittest.TestCase):
                     violations.append((path.relative_to(ROOT).as_posix(), module))
         self.assertEqual(violations, [])
         self.assertClean(
-            lambda rel: rel.startswith("pipeline/"),
+            lambda rel: (
+                rel.startswith("pipeline/")
+                and rel != "pipeline/factories.py"
+            ),
             lambda module: _under("conversation.role.context")(module)
             and not module.endswith(".base"),
         )
+
+    def test_pipeline_api_uses_contracts_only(self):
+        """pipeline 的公开合同面不直接依赖对话/角色实现模块。"""
+        forbidden = _under(
+            "conversation.runtime",
+            "conversation.graph",
+            "conversation.activation",
+            "conversation.scheduler",
+            "conversation.meeting",
+            "conversation.role.context",
+            "conversation.role.provider",
+            "conversation.role.store",
+            "conversation.role.role",
+            "conversation.role.manager",
+            "conversation.role.services",
+        )
+        violations = [
+            module
+            for module in _imports(ROOT / "pipeline" / "api.py")
+            if forbidden(module)
+        ]
+        self.assertEqual(violations, [])
+
+    def test_pipeline_api_reexports_contract_objects(self):
+        """公开面只 re-export 下层对象，观察合同与上下文块保持同一身份。"""
+        from conversation.role.types import (
+            ContextBlock as SourceBlock,
+            ContextBuilt as SourceBuilt,
+            ContextPlanItem as SourcePlanItem,
+        )
+        from conversation.types import (
+            InspectionSnapshot as SourceInspection,
+        )
+        from pipeline import (
+            ContextBlock,
+            ContextBuilt,
+            ContextPlanItem,
+            InspectionSnapshot,
+        )
+
+        self.assertIs(ContextBlock, SourceBlock)
+        self.assertIs(ContextBuilt, SourceBuilt)
+        self.assertIs(ContextPlanItem, SourcePlanItem)
+        self.assertIs(InspectionSnapshot, SourceInspection)
+
+    def test_pipeline_does_not_import_studio(self):
+        """pipeline 是 SDK，不得反向依赖宿主应用。"""
+        self.assertClean(
+            lambda rel: rel.startswith("pipeline/"),
+            _under("studio"),
+        )
+
+    def test_studio_imports_pipeline_only(self):
+        """Studio 是宿主，只依赖 pipeline SDK，不直连框架内部包。"""
+        violations = []
+        for path in (ROOT / "studio").rglob("*.py"):
+            for module in _imports(path):
+                if module.split(".")[0] in (
+                    "conversation",
+                    "inbound",
+                    "outbound",
+                    "interfaces",
+                ):
+                    violations.append(
+                        (path.relative_to(ROOT).as_posix(), module)
+                    )
+        self.assertEqual(violations, [])
 
     def test_runtime_accesses_roles_only_through_manager(self):
         """runtime 不依赖 Role 实现，角色管理器也不对外返回活 Role。"""

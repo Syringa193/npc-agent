@@ -169,11 +169,6 @@ class LorebookIndex:
         self._indexes[role_id] = index
         self._fingerprints[role_id] = fingerprint
 
-    def remove_role(self, role_id: str) -> None:
-        """移除一个角色的派生索引。"""
-        self._indexes.pop(role_id, None)
-        self._fingerprints.pop(role_id, None)
-
     def clear(self) -> None:
         """清空全部角色分片与指纹。"""
         self._indexes.clear()

@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from dataclasses import replace
@@ -22,6 +23,7 @@ from conversation.turn_events import (
     ActionExecuted,
     ActionRejected,
     InboundEventDropped,
+    ObservationRecorded,
     RoleOpened,
 )
 from conversation.types import (
@@ -38,7 +40,16 @@ from conversation.types import (
 from inbound import BroadcastAdapter, EngineEvent, direct_event, group_resolver
 from interfaces import ActionContext, BoundaryHooks
 from outbound import ActionDispatcher
-from pipeline import GameSession, Pipeline, build_game_session, install_preset
+from pipeline import (
+    GameSession,
+    Pipeline,
+    build_context_builder,
+    build_context_sources,
+    build_game_session,
+    build_openai_provider,
+    install_preset,
+    open_record_store,
+)
 from pipeline.channels import ChannelPlan, apply_channel_plan
 from tests.support.game_adapters import HeadlessGameAdapter
 from tests.support.harness import build as build_scenario
@@ -1186,7 +1197,256 @@ class AssemblyContractTest(unittest.IsolatedAsyncioTestCase):
                 register.assert_called_once_with(contributor)
             permissions = {("blacksmith", "elder"): {"can_activate": True}}
             with mock.patch.object(
-                h.pipeline, "enable_channel_permissions"
+                h.pipeline.runtime, "enable_channel_permissions"
             ) as enable:
                 session.enable_channel_permissions(permissions)
                 enable.assert_called_once_with(permissions)
+
+
+class PipelineSdkTest(unittest.TestCase):
+    """pipeline 公开 SDK 面与工厂回归。"""
+
+    def test_exports_are_canonical_objects(self):
+        """公开导出必须是下层同一对象，不能是复制类型。"""
+        import pipeline as sdk
+        from conversation.role.types import RoleCard as CanonRoleCard
+        from conversation.turn_events import TurnCompleted as CanonTurnCompleted
+        from conversation.types import Activation as CanonActivation
+
+        self.assertIs(sdk.RoleCard, CanonRoleCard)
+        self.assertIs(sdk.Activation, CanonActivation)
+        self.assertIs(sdk.events.TurnCompleted, CanonTurnCompleted)
+        self.assertIs(sdk.open_record_store, open_record_store)
+
+    def test_context_factories_cover_standard_sources(self):
+        """标准来源集合可由宿主按自己的顺序组合。"""
+        sources = build_context_sources("港口")
+        for name in (
+            "instructions",
+            "lore",
+            "persona",
+            "secrets",
+            "goals",
+            "history",
+            "game_view",
+            "role_state",
+        ):
+            self.assertIsNotNone(getattr(sources, name))
+        builder = build_context_builder(
+            [sources.instructions, sources.persona, sources.role_state]
+        )
+        self.assertTrue(hasattr(builder, "build"))
+
+    def test_open_record_store_roundtrip(self):
+        """memory / sqlite 工厂返回可用的 StoreProtocol。"""
+        memory = open_record_store("memory")
+        record = memory.append("kind", {"value": 1})
+        self.assertEqual(memory.read(after_seq=record.seq - 1)[-1].kind, "kind")
+        with tempfile.TemporaryDirectory() as directory:
+            store = open_record_store(
+                "sqlite", Path(directory) / "records.sqlite3"
+            )
+            try:
+                sqlite_record = store.append("kind", {"value": 2})
+                self.assertEqual(
+                    store.read(after_seq=sqlite_record.seq - 1)[-1].data,
+                    {"value": 2},
+                )
+            finally:
+                close = getattr(store, "close", None)
+                if close is not None:
+                    close()
+
+    def test_open_record_store_rejects_bad_input(self):
+        """未知后端与缺失路径必须明确拒绝。"""
+        with self.assertRaisesRegex(ValueError, "未知记录存储"):
+            open_record_store("missing")
+        with self.assertRaisesRegex(ValueError, "需要显式路径"):
+            open_record_store("sqlite")
+
+    def test_build_openai_provider_requires_env(self):
+        """真实模型只从环境变量读取连接参数。"""
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "NPC_LLM_BASE_URL"):
+                build_openai_provider()
+
+    def test_build_openai_provider_wraps_retry(self):
+        """默认 provider 套分类重试，内部类由工厂构造。"""
+        env = {
+            "NPC_LLM_BASE_URL": "http://example.invalid",
+            "NPC_LLM_API_KEY": "key",
+            "NPC_LLM_MODEL": "model",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            with mock.patch(
+                "conversation.role.provider.openai.OpenAICompatProvider"
+            ) as provider_cls:
+                with mock.patch(
+                    "pipeline.factories.RetryingProvider"
+                ) as retry_cls:
+                    inner = object()
+                    provider_cls.return_value = inner
+                    result = build_openai_provider()
+                    provider_cls.assert_called_once()
+                    retry_cls.assert_called_once_with(inner)
+                    self.assertIs(result, retry_cls.return_value)
+
+
+class EnvironmentTest(unittest.IsolatedAsyncioTestCase):
+    """GameSession.environment 的感知、补丁、受众与激活语义。"""
+
+    async def _build(
+        self,
+        *,
+        preset: str = "standard",
+        roles: tuple[str, ...] = ("alice", "bob"),
+        data: dict | None = None,
+    ):
+        """装配一个离线会话并打开指定角色。"""
+        provider = CountingProvider()
+        session = build_game_session(
+            adapter=HeadlessGameAdapter(),
+            input_adapter=BroadcastAdapter(lambda event: []),
+            llm_provider=provider,
+            context_builder=ContextBuilder(),
+            record_store=MemoryRecordStore(),
+            preset=preset,
+            max_concurrent_turns=2,
+        )
+        self.addAsyncCleanup(session.stop)
+        for role_id in roles:
+            await session.open_role(
+                make_card(role_id, data=dict(data or {}))
+            )
+        return session, provider
+
+    @staticmethod
+    def _result_for(results, role_id: str):
+        """从批量回执中取出指定角色。"""
+        return next(result for result in results if result.role_id == role_id)
+
+    async def test_inspect_exposes_stable_observation(self):
+        """inspect 把角色活动、拓扑、调度、用量与恢复投影成只读合同。"""
+        session, _ = await self._build()
+        snapshot = session.inspect()
+        payload = snapshot.to_dict()
+        self.assertEqual(
+            set(payload),
+            {"roles", "topology", "scheduler", "usage", "recovery"},
+        )
+        self.assertEqual(
+            [item["role_id"] for item in payload["roles"]],
+            ["alice", "bob"],
+        )
+        self.assertTrue(all(item["slot_state"] == "idle" for item in payload["roles"]))
+        self.assertEqual(
+            set(payload["topology"]["members"]), {"alice", "bob"}
+        )
+        self.assertEqual(payload["scheduler"]["limit"], 2)
+        self.assertIn("session", payload["usage"])
+        self.assertIn("cache", payload["recovery"])
+        payload["roles"][0]["role_id"] = "changed"
+        self.assertEqual(session.inspect().roles[0]["role_id"], "alice")
+
+    async def test_environment_records_and_patches_without_activating(self):
+        """默认 NEVER 只记录感知并应用补丁，不调用模型。"""
+        session, provider = await self._build(data={"hp": 10, "speed": 1.0})
+        observed = []
+        session.events.on_event(
+            ObservationRecorded, lambda event: observed.append(event)
+        )
+        results = await session.environment(
+            "rain",
+            {"text": "下雨了"},
+            patch={"data": {"hp": 9, "speed": 0.8}},
+        )
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(result.delivered for result in results))
+        alice = self._result_for(results, "alice")
+        self.assertTrue(
+            any(
+                change.field == "data" and change.accepted
+                for change in alice.changes
+            )
+        )
+        view = session.get_role_view("alice")
+        self.assertEqual(view.card.data, {"hp": 9, "speed": 0.8})
+        history = session.get_role_history("alice") or ()
+        self.assertTrue(any("下雨了" in entry.text for entry in history))
+        self.assertTrue(
+            any(event.event_kind == "rain" for event in observed)
+        )
+
+    async def test_environment_audience_and_force_activation(self):
+        """显式受众只投递目标；FORCE 会真实开回合。"""
+        session, provider = await self._build()
+        results = await session.environment(
+            "bell",
+            {"text": "钟声响起"},
+            audience="alice",
+            activation=Activation.FORCE,
+            wait=True,
+        )
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].role_id, "alice")
+        self.assertIsNotNone(results[0].turn)
+        self.assertEqual(provider.calls, 1)
+        bob_history = session.get_role_history("bob") or ()
+        self.assertFalse(any("钟声响起" in entry.text for entry in bob_history))
+
+    async def test_environment_event_id_prevents_double_patch(self):
+        """同一 event_id 不会二次应用补丁。"""
+        session, _ = await self._build(roles=("alice",), data={"hp": 10})
+        await session.environment(
+            "rain",
+            {"text": "下雨了"},
+            audience="alice",
+            patch={"data": {"hp": 9}},
+            event_id="rain-1",
+        )
+        session.update_role_card("alice", {"data": {"hp": 5}})
+        await session.environment(
+            "rain",
+            {"text": "下雨了"},
+            audience="alice",
+            patch={"data": {"hp": 9}},
+            event_id="rain-1",
+        )
+        self.assertEqual(session.get_role_view("alice").card.data, {"hp": 5})
+
+    async def test_environment_patch_rejected_without_card_updates(self):
+        """minimal 预设缺少 card_updates 时补丁拒绝，但感知仍记录。"""
+        session, _ = await self._build(
+            preset="minimal", roles=("alice",), data={"hp": 10}
+        )
+        results = await session.environment(
+            "rain",
+            {"text": "下雨了"},
+            audience="alice",
+            patch={"data": {"hp": 9}},
+        )
+        self.assertTrue(results[0].delivered)
+        self.assertEqual(session.get_role_view("alice").card.data, {"hp": 10})
+        self.assertTrue(
+            any(
+                change.field == "data" and not change.accepted
+                for change in results[0].changes
+            )
+        )
+
+
+class StudioTemplateContractTest(unittest.TestCase):
+    """Studio 模板与默认激活策略的配置键一致性。"""
+
+    def test_template_activation_config_matches_policy(self) -> None:
+        """模板激活配置使用策略实际读取的 threshold 键。"""
+        from conversation.activation import ActivationSettings
+        from studio.templates import make_template
+
+        data = make_template("game")
+        for role in data["roles"]:
+            config = role["plugin_config"]["activation"]
+            policy = ActivationSettings.from_dict(config)
+            self.assertEqual(policy.threshold, config["threshold"])
+            self.assertNotIn("salience_threshold", config)

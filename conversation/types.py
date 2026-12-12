@@ -404,6 +404,33 @@ class SlotState(Enum):
     RUNNING = "running"
 
 
+@dataclass(frozen=True)
+class InspectionSnapshot:
+    """稳定的外部只读观察投影，所有字段都可 JSON 化。
+
+    只汇总现有 snapshot 数据，不暴露活对象、不改变运行时行为；宿主面板与
+    Studio 调试面消费同一份结构，避免各自猜测内部 snapshot 形状。
+    """
+
+    roles: list[dict[str, Any]]
+    topology: dict[str, Any]
+    scheduler: dict[str, Any]
+    usage: dict[str, Any]
+    recovery: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        """返回独立副本，调用方修改不会污染其他观察者。"""
+        return copy.deepcopy(
+            {
+                "roles": self.roles,
+                "topology": self.topology,
+                "scheduler": self.scheduler,
+                "usage": self.usage,
+                "recovery": self.recovery,
+            }
+        )
+
+
 # -- 提交前 step ------------------------------------------------------------
 
 

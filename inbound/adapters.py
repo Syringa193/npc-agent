@@ -15,6 +15,25 @@ from conversation.types import Activation, Effect
 from .groups import GroupRouter
 
 
+MESSAGE_HISTORY = {
+    "event_kind": "message",
+    "modality": "auditory",
+    "relation": "direct",
+    "identified": True,
+    "source_kind": "game",
+    "trust": "untrusted",
+}
+
+WORLD_HISTORY = {
+    "event_kind": "world_event",
+    "modality": "system",
+    "relation": "observer",
+    "identified": True,
+    "source_kind": "game",
+    "trust": "game",
+}
+
+
 @dataclass(frozen=True)
 class EngineEvent:
     """游戏侧原始事件的中性信封，默认 NEVER，只记录不激活。
@@ -72,14 +91,7 @@ def direct_event(
     打断时显式传 preempt=True。环境信息应使用 EngineEvent 并显式选择
     AUTO/NEVER，不能复用直接对话的强制语义。
     """
-    history_meta = {
-        "event_kind": "message",
-        "modality": "auditory",
-        "relation": "direct",
-        "identified": True,
-        "source_kind": "game",
-        "trust": "untrusted",
-    }
+    history_meta = copy.deepcopy(MESSAGE_HISTORY)
     history_meta.update(copy.deepcopy(meta or {}))
     return Effect(
         source_id=source_id,
@@ -120,14 +132,7 @@ class BroadcastAdapter:
         保持原键，同一 EngineEvent 的多个投递仍可关联到同一条因果链。
         """
         effects: list[Effect] = []
-        history_meta = {
-            "event_kind": "world_event",
-            "modality": "system",
-            "relation": "observer",
-            "identified": True,
-            "source_kind": "game",
-            "trust": "game",
-        }
+        history_meta = copy.deepcopy(WORLD_HISTORY)
         history_meta.update(copy.deepcopy(event.meta))
         for role_id in self._resolver(event):
             if self._exclude_source and role_id == event.source_id:

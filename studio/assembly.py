@@ -12,31 +12,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from conversation.role.context.builder import ContextBuilder
-from conversation.role.context.sources import (
-    DialogueHistory,
-    GameViewContributor,
-    RoleGoals,
-    RolePersona,
-    RoleStateContributor,
-    WorldLore,
-    dialogue_sources,
-)
-from conversation.role.protocols import (
+from pipeline import (
+    BroadcastAdapter,
+    ChannelPlan,
     ContextContributor,
+    ContextProtocol,
     ContextRolePort,
-    ProviderProtocol,
-    StoreProtocol,
-)
-from conversation.role.types import (
+    GameSession,
     Message,
+    ProviderProtocol,
     RoleCard,
     StabilityTier,
+    StoreProtocol,
     TrustLevel,
+    apply_channel_plan,
+    build_context_builder,
+    build_context_sources,
+    build_game_session,
 )
-from inbound.adapters import BroadcastAdapter
-from pipeline import GameSession, build_game_session
-from pipeline.channels import ChannelPlan, apply_channel_plan
 from studio.game import StudioAdapter
 from studio.ledger import FactLedger
 from studio.profiles import ProfileDefinition
@@ -105,35 +98,45 @@ class KnowledgeContributor:
         return [Message("system", "[你已经知道的信息]\n" + "\n".join(lines))]
 
 
-def build_context_builder(
+def _build_context_builder(
     project: StudioProject,
     profile: ProfileDefinition,
     ledger: FactLedger,
-) -> ContextBuilder:
+) -> ContextProtocol:
     """按策略模板装配全局上下文来源。"""
-    builder = ContextBuilder()
+    bundle = build_context_sources(
+        project.lore,
+        instructions=(
+            StudioInstructions(project.mode) if profile.speech_only else None
+        ),
+    )
     if profile.speech_only:
-        contributors: list[ContextContributor] = [
-            StudioInstructions(project.mode)
-        ]
+        contributors: list[ContextContributor] = [bundle.instructions]
         if project.lore:
-            contributors.append(WorldLore(project.lore))
+            contributors.append(bundle.lore)
         contributors.extend(
             [
-                RolePersona(),
-                RoleGoals(),
+                bundle.persona,
+                bundle.goals,
                 KnowledgeContributor(ledger),
-                DialogueHistory(),
-                GameViewContributor(),
+                bundle.history,
+                bundle.game_view,
+                bundle.role_state,
             ]
         )
     else:
-        contributors = list(dialogue_sources(project.lore))
-        contributors.append(KnowledgeContributor(ledger))
-    contributors.append(RoleStateContributor())
-    for contributor in contributors:
-        builder.register(contributor)
-    return builder
+        contributors = [
+            bundle.instructions,
+            bundle.lore,
+            bundle.persona,
+            bundle.secrets,
+            bundle.goals,
+            bundle.history,
+            bundle.game_view,
+            KnowledgeContributor(ledger),
+            bundle.role_state,
+        ]
+    return build_context_builder(contributors)
 
 
 @dataclass(frozen=True)
@@ -166,8 +169,11 @@ async def build_assembly(
     provider = build_provider(
         project.provider,
         speech_only=profile.speech_only,
+        role_names={
+            role.id: role.name or role.id for role in project.roles
+        },
     )
-    builder = build_context_builder(project, profile, ledger)
+    builder = _build_context_builder(project, profile, ledger)
     channels = ChannelPlan()
     for channel in project.channels:
         channels.add(channel.source, channel.target, **channel.config)
@@ -213,8 +219,8 @@ async def build_assembly(
 def _reconcile_project_role(session: GameSession, role: Any) -> None:
     """以项目为权威校正记录重放出的角色内容与项目配置。
 
-    未保存的 Studio 编辑只活在记录流里；重启后项目文件仍是唯一声明来源，
-    实时角色必须与项目一致，避免 UI 与活角色各显示一版。
+    Studio 编辑会自动写回项目文件；这里仍按项目校正活角色，避免记录流与
+    项目声明在恢复后出现两版内容。
     """
     view = session.get_role_view(role.id)
     if view is None:

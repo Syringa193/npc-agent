@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from conversation.role.types import RoleViewOptions
-from conversation.types import GameView
+from conversation.types import GameView, InspectionSnapshot
 
 if TYPE_CHECKING:
     from conversation.role.manager import RoleManager
@@ -309,6 +309,49 @@ def read_role_game_view(game_input: Any, role_id: str) -> GameView | None:
     if view.role_id != role_id:
         raise ValueError("GameView.role_id 与请求角色不匹配")
     return view
+
+
+def build_inspection_snapshot(runtime: "SingleRuntime") -> InspectionSnapshot:
+    """把 runtime 现有快照投影为稳定观察合同。"""
+    raw = runtime.snapshot()
+    roles: list[dict[str, Any]] = []
+    for role_id in sorted(raw.get("runtimes", {})):
+        item = raw["runtimes"][role_id]
+        pending = item.get("pending")
+        roles.append(
+            {
+                "role_id": role_id,
+                "enabled": bool(item.get("enabled")),
+                "busy": item.get("slot_state") in {"queued", "running"},
+                "slot_state": item.get("slot_state", ""),
+                "phase": item.get("phase", ""),
+                "turn_id": item.get("turn_id", ""),
+                "ticket_id": item.get("ticket_id", ""),
+                "pending": copy.deepcopy(pending),
+                "knowledge_upto": item.get("knowledge_upto", 0),
+            }
+        )
+    graph = raw.get("graph", {})
+    topology = {
+        "members": list(graph.get("members", [])),
+        "edges": copy.deepcopy(graph.get("edges", [])),
+    }
+    scheduler_raw = raw.get("scheduler", {})
+    scheduler = {
+        "limit": scheduler_raw.get("limit", 0),
+        "inflight": len(scheduler_raw.get("inflight", [])),
+        "queued": copy.deepcopy(scheduler_raw.get("queued", [])),
+        "max_queued": scheduler_raw.get("max_queued"),
+        "queue_policy": scheduler_raw.get("queue_policy", ""),
+        "queue_dropped": scheduler_raw.get("queue_dropped", 0),
+    }
+    return InspectionSnapshot(
+        roles=roles,
+        topology=topology,
+        scheduler=scheduler,
+        usage=copy.deepcopy(raw.get("usage", {})),
+        recovery=copy.deepcopy(raw.get("recovery", {})),
+    )
 
 
 @dataclass(frozen=True)

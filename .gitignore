@@ -11,6 +11,9 @@ venv/
 # demo 运行时产生的存档（历史归游戏存档侧，不进版本库）
 tests/examples/saves/
 
+# Studio 工作区中的本地项目与运行记录
+studio/projects/
+
 # IDE
 .idea/
 .vscode/

@@ -4,11 +4,11 @@
 
 `npc-agent` 把游戏输入转换为节点 Effect，管理 NPC 的激活、排队、模型回合、角色间通信和游戏输出。核心只负责稳定机制，具体语义由插件、角色 Hooks、主体会话运行时或 host 扩展实现。
 
-- 当前版本：`0.96.0`
+- 当前版本：`0.98.0`
 - Python：`>= 3.11`
 - 核心依赖：无
 - 真实模型：通过 OpenAI 兼容 Provider 接入，支持能力声明与回退；密钥只读环境变量
-- 离线基线：**473** 项测试、**12/12** 场景、**75** 项 Studio 测试
+- 离线基线：**490** 项测试、**12/12** 场景、**118** 项 Studio 测试
 
 ## 它是什么
 
@@ -278,29 +278,106 @@ python -m tests.examples.story_demo
 ### 2. 启动 Studio 工作台
 
 ```bash
-python -m studio init my-npc-project
-python -m studio serve my-npc-project
+python -m studio serve
 ```
 
-然后访问终端显示的本地地址，默认绑定 `127.0.0.1:8765`。三个内置故事案例可直接运行：
+打开终端显示的本地地址（默认 `127.0.0.1:8765`）即可进入项目首页：新建项目、打开最近
+项目，或从内置示例复制一个可编辑项目。新建/复制对话框会实时显示最终目录名；
+留空按名称生成，纯中文名会回退到带日期的目录（如 `project-20261210`），冲突或
+非法 ID 会在提交前提示。
+工作区默认在 `studio/projects/`，可用 `--workspace` 指定其他目录。每个项目拥有独立目录：
+
+```text
+<workspace>/<project-id>/
+  project.json
+  records.sqlite3
+  run-state.json
+```
+
+也可以直接打开一个项目或只读示例：
 
 ```bash
 python -m studio serve studio/examples/greyhaven.json
 python -m studio serve studio/examples/whisper.json
 python -m studio serve studio/examples/council.json
+python -m studio serve studio/examples/story.json      # 含分支的故事树示例
 ```
 
-Studio 支持角色/场景编辑与增删、场景运行、脚本回放、单步剧情执行、剧本步骤增删改移、
-事实/通道/场景增删、事件追踪、角色变化面板、项目显式保存、整份状态导入导出和
-SSE 自动刷新（断线回退轮询）。剧情脚本可直接使用
-`receive/announce/tell/notify/ask/speak/say` 高层动词，并在界面中选择目标、
-说话者、听众、回应受众、激活、抢占、匿名、传播深度与听众反应。场景也可编辑来源、
-激活、呈现方式、传播深度与听众反应；内置场景默认 `max_depth=0`，避免运行场景时
-沿角色边持续级联。
+工作台分为三种模式：
 
-指定 `save_dir` 时记录写入 SQLite WAL 存档 `records.sqlite3`；UI 快照与事件窗口会按
-敏感字段和已知秘密值脱敏，`export_state` 保留完整记录供恢复；未保存编辑会在顶栏标示，
-输出与事件只展示最近窗口；用量面板展示 token、缓存命中、成本与每角色合计。
+- **设计**：默认进入“编排”工作台。左侧是章 → 幕（场景）故事树，显示分支、
+  当前路径与每章幕数；中央是角色与通道拓扑，点击角色或连线在右侧编辑，拖动节点
+  调整站位；右侧是当前幕、故事节点或角色的属性与节拍编辑器；上方显示当前幕、
+  段/拍进度、运行状态与推进按钮；底部是输出、事件、回合与用量坞。空白项目从零
+  开始，按“角色 → 场景 → 故事树”逐步搭建；中央拓扑自带背景与自动布局工具。
+  资源库仍可进入角色、通道、场景库、事件、事实、世界、检查与帮助；列表支持搜索，
+  角色/事实/事件/场景可复制；
+  通道矩阵可一次勾选多条有向边；新建角色/事实/事件/场景成功后会自动选中并打开
+  新条目；原生多选控件显示 Ctrl/Cmd 提示、已选计数与全选/清空；删除被引用对象时
+  先显示可定位的引用清单；概览可直接切换 mock/scripted/openai、模型、温度与价格表；
+  scripted 响应用“角色名 | 台词”逐行标注说话者（角色显示名需唯一，也可直接用
+  角色 id 标注），多角色示例按角色独立取词；
+  场景编辑器用“段”卡片分组节拍，可增删/排序/复制/合并段，每个节拍仍可单独运行
+  与记录；结束时刻、事实结束条件与段耗尽共同决定幕的终止。故事树节点属性可编辑
+  场景、章分组、可选幕标签与备注，分支子节点默认继承父节点的章/幕标签。
+  角色/事件的开放载荷、事件补丁、世界状态、角色已知视图与价格表都使用统一属性
+  编辑器（对象/数组/标量逐项编辑，支持增删与嵌套），**作者不需要书写 JSON**；
+  完整数据只在调试与导出中只读查看。“世界”页按角色分块编辑已知视图（标题显示
+  名称、ID 次之），支持补齐缺失角色与全部置空，初始世界状态保存后立即写入运行时
+  的适配器。所有编辑应用后会 **自动写入项目文件**，顶栏显示自动保存状态，并常驻
+  “退出”按钮（有未保存修改时先确认）；保存/清空/导出/导入收在“更多”里。直接打开
+  内置示例时不会改写示例文件。旧版项目首次迁移后，顶栏会显示“旧版已迁移”并可
+  查看备份路径。
+- **检查**：汇总故事树为空、角色无通道、场景无段/节拍、事件无文本或未使用、
+  场景未放入故事树、事实无揭示入口等断点，并可一键定位。
+- **运行**：首屏先给当前幕/段、播放输出与分支，完整故事树收进可折叠区域；
+  进度条带节点与段/拍文字。导演视图显示路径面包屑、当前段节拍与分支；玩家预览
+  只显示当前场景与最近对白，不显示 turn/step/输出计数等技术字段。舞台画布展示
+  当前场景的参与者与最近发言者；推进过程中会实时显示当前回合/节拍、目标角色、
+  发言者与刚执行的台词/动作，不必等整轮结束。点击角色打开监控面板，可查看
+  槽位、相位、知识水位、最近上下文、历史与输出，并可跳到完整历史。故事推进到
+  叶子后显示结算页，汇总完成节点、本次输出、累计提交/变化/步骤与已确认事实。
+  “推进本轮”执行
+  当前回合的剩余节拍并结算，“逐拍执行”只走一个最小节拍；轮次结算面板显示执行
+  拍数、提交、输出、事实揭示、角色变化与结束原因，场景切换或故事结束后仍保留。
+  等待分支时改用分支按钮选择；零输出节拍会给出运行摘要；动词显示中文主标签与
+  API 次标签，mock/scripted 模式有常驻提示，mock 台词会按角色产生可区分的固定
+  回复。输出按回合分组，并区分“本次”和“历史”，每条输出可跳到对应回合或请求；
+  本次为 0 时不显示上一轮的“最近一步”。“回到开头（保留记录）”只移动游标，
+  “清空试玩…”才删除记录、历史与输出，两者都收在“更多操作”里。场景内可以运行
+  整场或单个节拍，也可确认后重跑上一拍；故事结束后结算页仍保留最后一拍的重跑入口。
+- **调试**：事件流按 trace 折叠，单回合直接展开，多回合再按 turn 分组；无 trace
+  事件合并显示，不再出现重复 `trace trace:` 前缀。可只看异常；选中事件或输出可跳到
+  所属回合、请求上下文；请求上下文查看最终消息与估算 token，支持复制 Prompt；另有
+  活动（谁在说/谁在等）、拓扑（SVG 节点连线图 + 列表审计）、上下文（每个角色最近
+  一次构建的块与预算）、用量、提交、角色变化与角色历史/记录流。
+
+项目首页支持搜索与排序、复制项目定义和删除项目；项目卡片会显示角色/事件/场景/
+故事规模与当前模型。
+
+项目模型以 **环境事件 + 章/幕/段/节拍 + 故事树** 组织：环境事件可设计 `kind`、开放
+`data`、收件人、回应受众、激活、匿名、传播深度、逐角色 `patch` 与事实揭示；幕
+（场景）由参与者、有序段与结束条件组成，段内是可按顺序执行的最小节拍（对话步骤、
+环境事件或显式结束时刻）；幕可无限长，由结束时刻、事实条件或段耗尽终止。故事树
+的一个节点引用一幕，节点之间的边就是分支；节点的 `chapter` 是章分组（`act` 仅作
+可选幕标签），只影响故事树与结算路径的展示分组。
+项目级 `stage` 保存舞台背景与角色百分比站位；未排布的角色由界面自动布局。
+一个项目只有一棵严格树：从根到叶的路径就是故事线，同一个场景可以在多个节点中复用。
+推进位置（`path / current_node / round_cursor / beat_cursor / awaiting_branch`）保存
+在项目目录的 `run-state.json`；`advance_round` 推进一轮，`run_story_step` 只走一拍；
+结束条件在回合边界判定，显式结束时刻必须是最后一轮最后一拍；场景结束有多条出边时
+等待宿主/Studio 选择分支。旧版线性 `story` 或平铺 `beats` 项目在加载或工作区扫描时
+自动迁移一次（先备份 `project.json.bak`），也可用 `python -m studio migrate` 手动
+转换；旧平铺节拍按“每拍一回合”迁移以保留原推进节奏。新建事件与节拍默认
+`max_depth=0`、`speech_activation=never`：台词只交给游戏，不触发其他角色；
+需要多人接话时显式提高深度，或使用场景详情的传播预设。高层动词
+`receive/announce/tell/notify/ask/speak/say` 仍可直接使用，并支持目标、说话者、听众、
+回应受众、激活、抢占、匿名、传播深度与听众反应。
+
+UI 快照与事件窗口会按敏感字段和已知秘密值脱敏，`export_state` 保留完整记录、知识台账
+与故事树游标供恢复；输出、提交与事件只展示最近窗口；用量面板展示 token、缓存命中、
+成本与每角色合计。事件/快照通过 SSE 推送，断线时回退轮询。宿主可通过
+`GameSession.inspect()` 读取稳定的只读观察快照，无需解析内部结构。
 
 > Studio 没有鉴权，不应直接暴露到公网。
 
@@ -326,22 +403,28 @@ export NPC_LLM_MODEL="你的模型名"
 python -m tests.examples.demo --provider openai
 ```
 
-真实密钥不得写入代码、角色卡、项目文件或提交到 Git。
+在 Studio 中，打开项目的“概览 → 模型与运行”，把 Provider 切到 `openai` 并填写模型名
+即可；面板只显示环境变量是否已设置，不会读取或写入密钥。真实密钥不得写入代码、
+角色卡、项目文件或提交到 Git。
 
 ## 游戏接入
 
 常规接入使用：
 
 ```python
-from conversation.role import RoleCard
-from conversation.types import Activation
-from pipeline import build_game_session
+from pipeline import (
+    Activation,
+    RoleCard,
+    build_context_builder,
+    build_context_sources,
+    build_game_session,
+)
 
 session = build_game_session(
     adapter=game_adapter,
     input_adapter=input_adapter,
     llm_provider=llm_provider,
-    context_builder=context_builder,
+    context_builder=build_context_builder(build_context_sources()),
 )
 ```
 
@@ -360,6 +443,7 @@ await session.open_role(RoleCard(id="elder", name="村长"))
 
 await session.submit_engine_event(engine_event)
 await session.perceive_role("elder", {"text": "你好"}, activation=Activation.FORCE)
+await session.environment("rain", {"text": "下雨了"}, audience="elder")
 
 view = session.get_role_view("elder")
 history = session.get_role_history("elder")
@@ -597,9 +681,9 @@ studio/                   独立项目工作台与本地网页 UI
 tests/                    功能测试、场景、示例与内容资源
 ```
 
-框架包直接位于仓库根，没有额外的 `npc_agent/` 外层；例如
-`from conversation.runtime import SingleRuntime`。更细的文件清单与依赖边界见
-`AGENTS.md` §10 与 §4.3。
+框架包直接位于仓库根，没有额外的 `npc_agent/` 外层。游戏与 Studio 只从
+`pipeline` 导入（例如 `from pipeline import GameSession, build_game_session`）；
+更细的文件清单与依赖边界见 `AGENTS.md` §10 与 §4.3。
 
 ## 测试与验证
 
@@ -614,9 +698,9 @@ python -m tests.scenarios.run_all
 
 当前离线基线（全量回归通过）：
 
-- 全量套件：473 项（功能测试 + 场景验收）；
+- 全量套件：490 项（功能测试 + 场景验收）；
 - 业务场景脚本：12 个（12/12 通过）；
-- Studio 测试：75 项。
+- Studio 测试：118 项。
 
 场景覆盖村庄广播、多轮对话、因果传播、记忆、会议、主动型角色、灰港故事与组合存档。
 灰港五幕的主路径是“镇子得救、守夜灯重亮、镇长认罪、塞拉斯被制服、无死亡”，并

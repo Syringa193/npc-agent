@@ -18,7 +18,9 @@ SYSTEM_INSTRUCTIONS = """你是游戏中的 NPC 对话引擎。根据下面的�
 只输出一个符合下面 JSON Schema 的对象，不要输出任何其他内容：
 {schema}
 say 是 NPC 说的话；如果本回合选择沉默，say 为 null。
-actions 是伴随动作列表，可以为空数组。role_updates 只在 schema 声明时可用。
+actions 是伴随动作列表，可以为空数组；每项必须包含 type 字段，type 取
+[本轮触发] 中 actions 的键，其余字段与该动作的 schema 同层，
+例如 {{"type":"emote","name":"惊讶"}}。role_updates 只在 schema 声明时可用。
 effects 是可选的内部影响列表；未知效果会使本回合解析失败，越权效果在投递时被拒绝。
 tools 是可选的工具调用列表；需要外部信息时只输出 tools（say 为 null），
 工具结果会再次提供给你。没有权限的工具会被拒绝。

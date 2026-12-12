@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from conversation.role.store.record_store import MemoryRecordStore
+from pipeline import open_record_store
 from studio.ledger import FactLedger
 from studio.project import FactSpec
 from studio.records import EVENT_WINDOW, StudioRecorder, SubmissionRecord
@@ -47,7 +47,7 @@ class StudioRecorderTests(unittest.TestCase):
 
     def test_rebuild_restores_submissions_and_reveals(self) -> None:
         """重放同时恢复提交摘要并返回按序揭示。"""
-        store = MemoryRecordStore()
+        store = open_record_store("memory")
         recorder = StudioRecorder(store)
         recorder.reveal("f", ("a",))
         recorder.submission_started("s1", "all", "hello", 1.0)
@@ -72,7 +72,7 @@ class StudioRecorderTests(unittest.TestCase):
 
     def test_rebuild_restores_change_records(self) -> None:
         """字段变化与提交、揭示一样可按记录重放。"""
-        store = MemoryRecordStore()
+        store = open_record_store("memory")
         recorder = StudioRecorder(store)
         recorder.change("r1", "card", {"data": {"mood": "calm"}}, True, "", 1.0)
         recorder.change(
@@ -89,7 +89,7 @@ class StudioRecorderTests(unittest.TestCase):
 
     def test_events_keep_window_and_report_total(self) -> None:
         """事件投影只保留窗口大小，同时返回窗口前总数。"""
-        store = MemoryRecordStore()
+        store = open_record_store("memory")
         recorder = StudioRecorder(store)
         for index in range(EVENT_WINDOW + 5):
             store.append("dummy", {"index": index})
@@ -100,7 +100,7 @@ class StudioRecorderTests(unittest.TestCase):
 
     def test_events_redact_secrets_across_the_window(self) -> None:
         """同一窗口中的秘密字段和后续引用都不会出现在事件投影。"""
-        store = MemoryRecordStore()
+        store = open_record_store("memory")
         store.append("role_snapshot", {"card": {"secrets": ["塔钥匙"]}})
         store.append(
             "model_request",
@@ -113,7 +113,7 @@ class StudioRecorderTests(unittest.TestCase):
 
     def test_steps_use_committed_messages_and_self_observations(self) -> None:
         """步骤面板读取实际提交的台词与自身动作/效果观察。"""
-        store = MemoryRecordStore()
+        store = open_record_store("memory")
         store.append(
             "turn_started",
             {"role_id": "npc", "turn_id": "t1", "turn_seq": 1},
@@ -200,7 +200,7 @@ class StudioRecorderTests(unittest.TestCase):
 
     def test_events_redact_secrets_learned_before_the_window(self) -> None:
         """窗口起点之前学到的秘密值仍会用于当前事件脱敏。"""
-        store = MemoryRecordStore()
+        store = open_record_store("memory")
         secret = store.append(
             "role_snapshot", {"card": {"secrets": ["塔钥匙"]}}
         )
